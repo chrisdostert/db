@@ -371,13 +371,27 @@ where
 
     let BranchAcc {
         leaf_entries,
-        replaced_leaf_cids,
-        replaced_sidecar_cids,
+        mut replaced_leaf_cids,
+        mut replaced_sidecar_cids,
         new_leaf_count,
         collect_matched: _,
         matched,
         graph_deltas,
     } = acc;
+
+    // Only what the new branch no longer names is garbage. Blobs are
+    // content-addressed, so a touched leaf whose history the update left as
+    // it was keeps the very sidecar it had (and an unchanged leaf its CID):
+    // GC deleting it would leave the new root naming a blob that is gone.
+    // (As `replaced_dict_cids` does for dictionaries.)
+    let live_leaves: std::collections::HashSet<&ContentId> =
+        leaf_entries.iter().map(|l| &l.leaf_cid).collect();
+    let live_sidecars: std::collections::HashSet<&ContentId> = leaf_entries
+        .iter()
+        .filter_map(|l| l.sidecar_cid.as_ref())
+        .collect();
+    replaced_leaf_cids.retain(|c| !live_leaves.contains(c));
+    replaced_sidecar_cids.retain(|c| !live_sidecars.contains(c));
 
     let branch_bytes = build_branch_bytes(config.order, config.g_id, &leaf_entries);
     let branch_cid = compute_branch_cid(&branch_bytes);
@@ -851,6 +865,64 @@ mod parity_tests {
         )
         .unwrap();
         (meta, blobs)
+    }
+
+    /// A touched leaf whose history the update leaves as it was keeps the
+    /// same sidecar (content-addressed: same bytes, same CID). That sidecar is
+    /// not garbage: GC deleting it leaves the new root naming a sidecar that
+    /// is gone, and every later incremental build fails on it.
+    #[test]
+    fn a_sidecar_the_new_leaf_keeps_is_not_replaced() {
+        let config = BranchUpdateConfig {
+            pool: Default::default(),
+            order: RunSortOrder::Spot,
+            g_id: 0,
+            zstd_level: 1,
+            leaflet_target_rows: 50,
+            leaf_target_rows: 200,
+            collect_matched: false,
+            history_drop: None,
+        };
+        let mut writer = LeafWriter::new(RunSortOrder::Spot, 50, 200, 1);
+        for s in 0..40 {
+            writer.push_record(rec(s, 1, s as i64, 1)).unwrap();
+        }
+        let mut leaf_map: HashMap<ContentId, Vec<u8>> = HashMap::new();
+        let mut sidecar_map: HashMap<ContentId, Vec<u8>> = HashMap::new();
+        let leaves: Vec<LeafEntry> = writer
+            .finish()
+            .unwrap()
+            .into_iter()
+            .map(|info| {
+                leaf_map.insert(info.leaf_cid.clone(), info.leaf_bytes);
+                LeafEntry {
+                    first_key: info.first_key,
+                    last_key: info.last_key,
+                    row_count: info.total_rows,
+                    leaf_cid: info.leaf_cid,
+                    sidecar_cid: None,
+                }
+            })
+            .collect();
+        let branch0 = build_branch_bytes(RunSortOrder::Spot, 0, &leaves);
+
+        // t=2: retract one value, so the leaf gets history (a sidecar).
+        let (meta1, blobs1) = run_mode(&branch0, &[rec(5, 1, 5, 2)], &[0u8], &config, &leaf_map, &sidecar_map, DrainMode::Serial);
+        for b in blobs1 {
+            leaf_map.insert(b.info.leaf_cid.clone(), b.info.leaf_bytes);
+            if let (Some(cid), Some(bytes)) = (b.info.sidecar_cid, b.info.sidecar_bytes) {
+                sidecar_map.insert(cid, bytes);
+            }
+        }
+        assert!(meta1.leaf_entries.iter().any(|l| l.sidecar_cid.is_some()), "the retraction is history");
+
+        // t=3: a new fact in the same leaf, which supersedes nothing.
+        let (meta2, _) = run_mode(&meta1.branch_bytes, &[rec(20, 2, 7, 3)], &[1u8], &config, &leaf_map, &sidecar_map, DrainMode::Serial);
+        let live: std::collections::HashSet<&ContentId> = meta2.leaf_entries.iter().filter_map(|l| l.sidecar_cid.as_ref()).collect();
+        let deleted: Vec<&ContentId> = meta2.replaced_sidecar_cids.iter().filter(|c| live.contains(c)).collect();
+        assert!(deleted.is_empty(), "sidecars the new branch still names were queued for GC: {deleted:?}");
+        let live: std::collections::HashSet<&ContentId> = meta2.leaf_entries.iter().map(|l| &l.leaf_cid).collect();
+        assert!(!meta2.replaced_leaf_cids.iter().any(|c| live.contains(c)), "a leaf the new branch still names was queued for GC");
     }
 
     /// Novelty handed to a branch with no leaves is an error: there is no leaf
