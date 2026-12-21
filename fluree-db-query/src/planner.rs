@@ -2453,13 +2453,15 @@ const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
 const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
 const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 
-/// The greedy order picks its first triple by the smallest estimate alone,
+/// The greedy order picks its first pattern by the smallest estimate alone,
 /// blind to what that start costs the steps after it: a small class whose
-/// members fan out can lose to a larger but selective start. For a short,
-/// connected group of triples, FILTERs at most beside them
-/// ([`seed_look_ahead_group`]), with nothing
-/// bound on entry, complete the greedy order from each of the cheapest
-/// anchored starting triples ([`anchored`]), today's among them, and keep the
+/// members fan out can lose to a larger but selective start, and a VALUES,
+/// whose rows are exact, wins outright however many rows the triple it binds
+/// then reads (two label properties seeding a scan of every label). For a
+/// short, connected group of triples and VALUES, FILTERs at most beside them
+/// ([`seed_look_ahead_group`]), with nothing bound on entry, complete the
+/// greedy order from each of the cheapest anchored starting triples
+/// ([`anchored`]) and from each VALUES, today's among them, and keep the
 /// order whose steps are estimated to produce the fewest rows in all
 /// ([`chain_rows`]), when that is at most half of today's
 /// ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
@@ -2468,27 +2470,39 @@ const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 /// greedy tie-breaks read the written positions, as they do for today's, and
 /// the FILTERs land where the greedy places them.
 fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
-    let Some(triples) = look_ahead_triples(patterns) else {
+    let Some(group) = look_ahead_group(patterns) else {
         return greedy;
     };
-    let tps: Vec<&TriplePattern> = triples.iter().map(|&(_, tp)| tp).collect();
-    if !connected(&tps) || !tps.iter().all(|tp| has_stats(tp, stats)) {
+    let tps: Vec<&TriplePattern> = group.triples.iter().map(|&(_, tp)| tp).collect();
+    let estimated = |tp: &&TriplePattern| has_stats(tp, stats) || structural(tp, &group);
+    if !connected(&group.join_vars(patterns)) || !tps.iter().all(estimated) {
         return greedy;
     }
     let today = chain_rows(&greedy, stats);
-    let today_start = greedy.iter().find_map(|p| match p {
-        Pattern::Triple(tp) => Some(tp),
-        _ => None,
-    });
-    let none = HashSet::new();
-    let mut starts: Vec<(f64, usize)> = triples
+    let today_start = greedy
         .iter()
-        .filter(|&&(_, tp)| Some(tp) != today_start && anchored(tp))
+        .find(|p| matches!(p, Pattern::Triple(_) | Pattern::Values { .. }));
+    let is_today = |p: &Pattern| today_start.is_some_and(|t| same_join(t, p));
+    let none = HashSet::new();
+    let mut starts: Vec<(f64, usize)> = group
+        .triples
+        .iter()
+        .filter(|&&(i, tp)| !is_today(&patterns[i]) && anchored(tp))
         .map(|&(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
         .collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    starts.truncate(SEED_LOOKAHEAD_CANDIDATES - 1);
+    // Every VALUES is a candidate: its rows are exact, and which of them
+    // seeds is what the greedy race decides blind.
+    starts.extend(
+        group
+            .values
+            .iter()
+            .filter(|&&i| !is_today(&patterns[i]))
+            .map(|&i| (0.0, i)),
+    );
     let mut best: Option<(f64, Vec<Pattern>)> = None;
-    for &(_, start) in starts.iter().take(SEED_LOOKAHEAD_CANDIDATES - 1) {
+    for &(_, start) in &starts {
         let rest: Vec<Pattern> = patterns
             .iter()
             .enumerate()
@@ -2510,15 +2524,31 @@ fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView
 }
 
 /// Whether the seed look-ahead may reorder a group of `patterns`: 3 to 8
-/// triples with only FILTERs beside them. Execution and EXPLAIN both ask
-/// this, so EXPLAIN looks ahead exactly where execution does. Whether the
-/// look-ahead then changes the start rests on the statistics.
+/// triples, or 2 to 8 triples and VALUES with a VALUES among them, with only
+/// FILTERs beside them. Execution and EXPLAIN both ask this, so EXPLAIN looks
+/// ahead exactly where execution does. Whether the look-ahead then changes
+/// the start rests on the statistics.
 pub fn seed_look_ahead_group(patterns: &[Pattern]) -> bool {
-    look_ahead_triples(patterns).is_some()
+    look_ahead_group(patterns).is_some()
 }
 
-/// The triples of a [`seed_look_ahead_group`], each with its position in
-/// `patterns`.
+/// A [`seed_look_ahead_group`]'s triples, each with its position in
+/// `patterns`, and the positions of its VALUES.
+struct LookAheadGroup<'a> {
+    triples: Vec<(usize, &'a TriplePattern)>,
+    values: Vec<usize>,
+}
+
+impl LookAheadGroup<'_> {
+    /// Each join's variables, triples' and VALUES' alike: what connects them.
+    fn join_vars(&self, patterns: &[Pattern]) -> Vec<Vec<VarId>> {
+        let triples = self.triples.iter().map(|&(_, tp)| tp.referenced_vars());
+        let values = self.values.iter().map(|&i| patterns[i].referenced_vars());
+        triples.chain(values).collect()
+    }
+}
+
+/// The triples and VALUES of a [`seed_look_ahead_group`].
 ///
 /// A FILTER the greedy order places once its variables are bound, and the
 /// chain's estimate leaves out, for every candidate alike. Not one that
@@ -2527,17 +2557,23 @@ pub fn seed_look_ahead_group(patterns: &[Pattern]) -> bool {
 /// than the first triple's, which would undo a start the look-ahead chose.
 /// A BIND binds a variable later triples can join on, so the chain would not
 /// start with nothing bound.
-fn look_ahead_triples(patterns: &[Pattern]) -> Option<Vec<(usize, &TriplePattern)>> {
+fn look_ahead_group(patterns: &[Pattern]) -> Option<LookAheadGroup<'_>> {
     let mut triples = Vec::new();
+    let mut values = Vec::new();
     let mut filters = Vec::new();
     for (i, p) in patterns.iter().enumerate() {
         match p {
             Pattern::Triple(tp) => triples.push((i, tp)),
+            Pattern::Values { .. } => values.push(i),
             Pattern::Filter(expr) => filters.push(expr),
             _ => return None,
         }
     }
-    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len()) {
+    let sizes = match values.is_empty() {
+        true => SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES,
+        false => 2..=SEED_LOOKAHEAD_MAX_TRIPLES,
+    };
+    if !sizes.contains(&(triples.len() + values.len())) || triples.is_empty() {
         return None;
     }
     let bounds_an_object = filters.iter().any(|expr| {
@@ -2546,7 +2582,27 @@ fn look_ahead_triples(patterns: &[Pattern]) -> Option<Vec<(usize, &TriplePattern
             .filter_map(|(_, tp)| tp.o.as_var())
             .any(|o| extract_object_bounds_for_var(expr, o).is_some())
     });
-    (!bounds_an_object).then_some(triples)
+    (!bounds_an_object).then_some(LookAheadGroup { triples, values })
+}
+
+/// Whether `tp`'s predicate is a variable, in a group with a VALUES: no
+/// property's statistics estimate it, and the planner's estimate for its
+/// bound positions does (a subject's values, an object's holders), as it
+/// does for the VALUES' rows.
+fn structural(tp: &TriplePattern, group: &LookAheadGroup<'_>) -> bool {
+    matches!(tp.p, Ref::Var(_)) && !group.values.is_empty()
+}
+
+/// Whether two joins of a group are the same one: a triple by its terms, a
+/// VALUES by its variables and rows.
+fn same_join(a: &Pattern, b: &Pattern) -> bool {
+    match (a, b) {
+        (Pattern::Triple(a), Pattern::Triple(b)) => a == b,
+        (Pattern::Values { vars: av, rows: ar }, Pattern::Values { vars: bv, rows: br }) => {
+            av == bv && ar.len() == br.len()
+        }
+        _ => false,
+    }
 }
 
 /// Whether `tp` is anchored by a constant subject or object, so its own
@@ -2573,15 +2629,39 @@ fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
     let mut reached = Reached::default();
     let (mut rows, mut total) = (1.0, 0.0);
     for p in order {
-        if let Pattern::Triple(tp) = p {
-            let corrected = corrected_step_rows(tp, &bound, &reached, stats);
-            reached.record(tp, &bound, stats);
-            rows *= corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
-            total += rows;
+        match p {
+            Pattern::Triple(tp) => {
+                let corrected = corrected_step_rows(tp, &bound, &reached, stats);
+                reached.record(tp, &bound, stats);
+                rows *=
+                    corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
+                total += rows;
+            }
+            Pattern::Values { vars, rows: values } => {
+                rows *= values_step_rows(vars, values.len(), &bound, &reached);
+                total += rows;
+            }
+            _ => {}
         }
         bound.extend(p.produced_vars());
     }
     total
+}
+
+/// A VALUES' rows per input row: its own when none of its variables is bound
+/// yet (a cross product), else the share of the bound values its rows can
+/// match, each at most once.
+fn values_step_rows(vars: &[VarId], rows: usize, bound: &HashSet<VarId>, reached: &Reached) -> f64 {
+    let n = rows as f64;
+    let joined: Vec<&VarId> = vars.iter().filter(|v| bound.contains(v)).collect();
+    if joined.is_empty() {
+        return n;
+    }
+    let domain: f64 = joined
+        .iter()
+        .map(|v| reached.domain.get(v).copied().unwrap_or(n))
+        .product();
+    (n / domain.max(n)).min(1.0)
 }
 
 /// What [`corrected_step_rows`] knows of each variable bound so far.
@@ -2692,17 +2772,21 @@ fn has_stats(tp: &TriplePattern, stats: &StatsView) -> bool {
         || (tp.p.is_rdf_type() && class_count(stats, &tp.o).is_some())
 }
 
-/// Whether the triples form one group joined through shared variables.
-fn connected(triples: &[&TriplePattern]) -> bool {
-    let mut reached: HashSet<VarId> = triples[0].referenced_vars().into_iter().collect();
-    let mut joined = vec![false; triples.len()];
+/// Whether joins, by their variables, form one group joined through shared
+/// variables.
+fn connected(joins: &[Vec<VarId>]) -> bool {
+    let Some(first) = joins.first() else {
+        return true;
+    };
+    let mut reached: HashSet<VarId> = first.iter().copied().collect();
+    let mut joined = vec![false; joins.len()];
     joined[0] = true;
     loop {
         let mut grew = false;
-        for (i, tp) in triples.iter().enumerate() {
-            if !joined[i] && tp.referenced_vars().iter().any(|v| reached.contains(v)) {
+        for (i, vars) in joins.iter().enumerate() {
+            if !joined[i] && vars.iter().any(|v| reached.contains(v)) {
                 joined[i] = true;
-                reached.extend(tp.referenced_vars());
+                reached.extend(vars.iter().copied());
                 grew = true;
             }
         }
@@ -4351,6 +4435,128 @@ mod tests {
     fn the_seed_look_ahead_takes_a_start_at_half_of_todays_rows() {
         assert!(beats_today(50.0, 100.0));
         assert!(!beats_today(50.001, 100.0));
+    }
+
+    /// VALUES of `n` subjects named `{prefix}{i}`, bound to `var`.
+    fn values_of(var: VarId, prefix: &str, n: usize) -> Pattern {
+        Pattern::Values {
+            vars: vec![var],
+            rows: (0..n)
+                .map(|i| {
+                    vec![crate::binding::Binding::sid(Sid::new(
+                        100,
+                        format!("{prefix}{i}"),
+                    ))]
+                })
+                .collect(),
+        }
+    }
+
+    /// Statistics shaped as a public world holds them: two label
+    /// properties of millions of language strings, beside a few others.
+    fn labelled_world() -> StatsView {
+        let mut stats = stats_with(&[("label", 2_000_000, 1_500_000), ("name", 400_000, 300_000)]);
+        for (p, count, ndv_values, ndv_subjects) in [
+            ("label", 2_000_000, 1_500_000, 70_000),
+            ("name", 400_000, 300_000, 70_000),
+            ("countries", 900, 250, 418),
+        ] {
+            stats.properties.insert(
+                Sid::new(100, p),
+                PropertyStatData {
+                    count,
+                    ndv_values,
+                    ndv_subjects,
+                },
+            );
+        }
+        stats
+    }
+
+    /// The labels of the Things some Things link to: the links first, then
+    /// each linked Thing's labels. Seeding from the two label properties
+    /// (the smaller VALUES) read every label of the world before the links
+    /// named any: 200-370 s and 10-13 GB for 96 Things, where this order
+    /// answers in milliseconds.
+    #[test]
+    fn values_of_properties_do_not_seed_a_scan_of_every_value() {
+        let (x, p, o, n, l) = (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        let things = values_of(x, "thing", 96);
+        let labels = Pattern::Values {
+            vars: vec![n],
+            rows: ["label", "name"]
+                .iter()
+                .map(|p| vec![crate::binding::Binding::sid(Sid::new(100, p))])
+                .collect(),
+        };
+        let linked = Pattern::Triple(TriplePattern::new(Ref::Var(x), Ref::Var(p), Term::Var(o)));
+        let named = Pattern::Triple(TriplePattern::new(Ref::Var(o), Ref::Var(n), Term::Var(l)));
+        let iri = Pattern::Filter(crate::ir::Expression::Call {
+            func: crate::ir::Function::IsIri,
+            args: vec![crate::ir::Expression::Var(o)],
+        });
+        let query = vec![things, linked.clone(), iri, labels, named.clone()];
+        let ordered = reorder_patterns(&query, Some(&labelled_world()), &HashSet::new());
+        let at = |want: &Pattern| position_of(&ordered, |q| same_join(q, want));
+        assert!(
+            matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![x]),
+            "the Things seed: {ordered:?}"
+        );
+        assert!(
+            at(&linked) < at(&named),
+            "the links before the labels they name: {ordered:?}"
+        );
+    }
+
+    /// A Thing's holders along the shapes' paths: VALUES of the changed
+    /// Things and of the paths. The paths' VALUES is no seed for a scan of
+    /// every value they hold.
+    #[test]
+    fn values_of_paths_bind_after_the_changed_things() {
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        let changed = values_of(o, "zone", 50);
+        let paths = Pattern::Values {
+            vars: vec![p],
+            rows: ["label", "name", "countries"]
+                .iter()
+                .map(|p| vec![crate::binding::Binding::sid(Sid::new(100, p))])
+                .collect(),
+        };
+        let held = Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
+        let ordered = reorder_patterns(
+            &[changed, paths, held],
+            Some(&labelled_world()),
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![o]),
+            "the changed Things seed: {ordered:?}"
+        );
+    }
+
+    /// What a write holds of its Things, by the predicates it reads: the
+    /// Things seed, and each one's values are read by their predicates.
+    #[test]
+    fn values_of_predicates_follow_the_things_they_read() {
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        let things = values_of(s, "unit", 500);
+        let predicates = Pattern::Values {
+            vars: vec![p],
+            rows: ["label", "name"]
+                .iter()
+                .map(|p| vec![crate::binding::Binding::sid(Sid::new(100, p))])
+                .collect(),
+        };
+        let held = Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
+        let ordered = reorder_patterns(
+            &[things, predicates, held],
+            Some(&labelled_world()),
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![s]),
+            "the Things seed: {ordered:?}"
+        );
     }
 
     fn rdf_type() -> Sid {
