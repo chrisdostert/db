@@ -53,6 +53,8 @@ mod it_pooled_graph_class_stats;
 mod it_reasoning_reindex;
 #[path = "it_reindex_class_stats.rs"]
 mod it_reindex_class_stats;
+#[path = "it_reindex_live.rs"]
+mod it_reindex_live;
 #[path = "it_reindex_pre_build_perf.rs"]
 mod it_reindex_pre_build_perf;
 #[path = "it_reindex_schema.rs"]

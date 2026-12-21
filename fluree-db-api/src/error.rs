@@ -573,10 +573,10 @@ pub enum ApiError {
         last: Box<ApiError>,
     },
 
-    /// Ledger advanced during reindex (conflict)
-    #[error("Ledger advanced during reindex: expected t={expected}, found t={found}")]
+    /// Ledger went back during reindex (conflict)
+    #[error("Ledger went back during reindex: expected t={expected} at least, found t={found}")]
     ReindexConflict {
-        /// Expected commit_t at start of reindex
+        /// The commit_t the reindex rebuilt
         expected: i64,
         /// Actual commit_t found after reindex
         found: i64,

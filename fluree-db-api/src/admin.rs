@@ -2950,13 +2950,16 @@ impl crate::Fluree {
     /// Rebuilds the binary index by replaying all commits. This operation:
     /// 1. Cancels any background indexing
     /// 2. Builds a fresh binary columnar index from the commit chain
-    /// 3. Validates ledger hasn't advanced (conflict detection)
+    /// 3. Validates the ledger hasn't gone back (conflict detection): commits
+    ///    made meanwhile stay novelty above the rebuilt index, as above any
+    ///    index, so a live ledger reindexes without its writes stopping
     /// 4. Publishes new index (allows same t via AdminPublisher)
     /// 5. Evicts the cached ledger so subsequent loads use the rebuilt index
     ///
     /// # Errors
     /// - `NotFound` if ledger doesn't exist or has no commits
-    /// - `ReindexConflict` (409) if ledger advanced during rebuild
+    /// - `ReindexConflict` (409) if the ledger went back during rebuild (its
+    ///   head below the one rebuilt)
     pub async fn reindex(&self, ledger_id: &str, opts: ReindexOptions) -> Result<ReindexResult> {
         let ledger_id = LedgerId::parse(ledger_id)?;
         info!(ledger_id = %ledger_id, "Starting reindex");
@@ -3049,7 +3052,9 @@ impl crate::Fluree {
             "Binary index build complete"
         );
 
-        // 4. Conflict detection: check if ledger advanced during rebuild
+        // 4. Conflict detection: the ledger must not have gone back during
+        // the rebuild (a reset). One that went on is as any indexed ledger
+        // is: what it committed after the rebuilt `t` is novelty above it.
         let final_record = self
             .nameservice()
             .lookup(&ledger_id)
@@ -3058,9 +3063,9 @@ impl crate::Fluree {
                 ApiError::NotFound(format!("Ledger disappeared during reindex: {ledger_id}"))
             })?;
 
-        if final_record.commit_t != initial_commit_t {
+        if final_record.commit_t < record.commit_t.max(initial_commit_t) {
             return Err(ApiError::ReindexConflict {
-                expected: initial_commit_t,
+                expected: record.commit_t.max(initial_commit_t),
                 found: final_record.commit_t,
             });
         }
