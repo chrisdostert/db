@@ -196,20 +196,42 @@ async fn upload_incremental_reverse_tree_core(
     }
     let scheme = existing_branch.key_scheme;
     let format = LeafFormat::for_tree(dict, scheme);
-    let mut prefetched: std::collections::HashMap<usize, Vec<u8>> =
-        std::collections::HashMap::new();
+    // A leaf, read through the leaflet cache as a reader reads it: the
+    // update reads again what counting a write's groups just read, and a
+    // reader resolving a value finds it warm.
     let fetch = |idx: usize| {
         let cid = existing_refs.leaves.get(idx).cloned();
         async move {
             let cid = cid.ok_or_else(|| {
                 IndexerError::StorageRead(format!("reverse leaf index {idx} out of bounds"))
             })?;
-            content_store
+            let key = LeafletCache::cid_cache_key(cid.to_string().as_bytes());
+            if let Some(bytes) = warm_cache.and_then(|cache| cache.get_dict_leaf(key)) {
+                return Ok(bytes.to_vec());
+            }
+            let bytes = content_store
                 .get(&cid)
                 .await
-                .map(fluree_db_core::ContentBytes::into_vec)
-                .map_err(|e| IndexerError::StorageRead(format!("fetch reverse leaf: {e}")))
+                .map_err(|e| IndexerError::StorageRead(format!("fetch reverse leaf: {e}")))?
+                .into_shared();
+            if let Some(cache) = warm_cache {
+                cache.insert_dict_leaf(key, bytes.clone());
+            }
+            Ok::<_, IndexerError>(bytes.to_vec())
         }
+    };
+    // A hashing tree keys new values by its groups as the leaves fill them
+    // (`GroupPlan`), counted in the task, each new value's hash at hand.
+    let keyed = !remove && scheme.reorders();
+    let hash_of: std::collections::HashMap<
+        u64,
+        [u8; fluree_db_binary_index::dict::key_scheme::KEY_HASH_LEN],
+    > = match (keyed, hashes) {
+        (true, Some(h)) => entries
+            .iter()
+            .filter_map(|e| h.get(&(e.id as u32)).map(|hash| (e.id, *hash)))
+            .collect(),
+        _ => Default::default(),
     };
     if remove {
         // A value is held under one of the keys a lookup would try.
@@ -217,22 +239,6 @@ async fn upload_incremental_reverse_tree_core(
             .into_iter()
             .map(|key| ReverseEntry { key, id: 0 })
             .collect();
-    } else if scheme.reorders() {
-        let listed = {
-            let plan = GroupPlan::new(
-                existing_branch.keys(),
-                entries.iter().map(|e| e.key.as_slice()),
-            );
-            for idx in plan.leaves(&existing_branch) {
-                prefetched.insert(idx, fetch(idx).await?);
-            }
-            plan.fill(&existing_branch, |i| prefetched.get(&i).map(Vec::as_slice))
-                .map_err(|e| IndexerError::StorageRead(format!("count hashed keys: {e}")))?
-        };
-        entries = key_new_values(&mut existing_branch, listed, entries, |entry| {
-            hashes.and_then(|h| h.get(&(entry.id as u32)).copied())
-        })
-        .map_err(|e| IndexerError::StorageWrite(format!("key new {dict:?} values: {e}")))?;
     }
 
     // 2. Build address→CID map for existing leaves.
@@ -245,29 +251,36 @@ async fn upload_incremental_reverse_tree_core(
     }
 
     // 3–5. The CoW update, streamed: the blocking task asks for each leaf it
-    // rewrites as it reaches it, and hands over each new leaf as it encodes
-    // it, uploaded at once. A leaf in and a leaf out are held, never the tree:
-    // new strings spread by hash over nearly every leaf of a tree that holds
-    // millions of them. Fetches and uploads stay one at a time, as before.
+    // counts or rewrites as it reaches it, and hands over each new leaf as it
+    // encodes it, uploaded at once. A leaf in and a leaf out are held, never
+    // the tree: new strings spread by hash over nearly every leaf of a tree
+    // that holds millions of them. Fetches and uploads stay one at a time.
     let (want_tx, mut want_rx) = tokio::sync::mpsc::channel::<usize>(1);
     let (leaf_tx, leaf_rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(1);
     let (out_tx, mut out_rx) =
         tokio::sync::mpsc::channel::<fluree_db_binary_index::dict::builder::LeafArtifact>(1);
-    let existing_branch_owned = existing_branch;
+    let mut branch = existing_branch;
     let mut task = tokio::task::spawn_blocking(move || {
         let stopped = || std::io::Error::other("reverse tree update stopped");
         let mut fetch_leaf = |idx: usize| -> std::result::Result<Vec<u8>, std::io::Error> {
-            if let Some(bytes) = prefetched.remove(&idx) {
-                return Ok(bytes);
-            }
             want_tx.blocking_send(idx).map_err(|_| stopped())?;
             leaf_rx.recv().map_err(|_| stopped())?
         };
+        if keyed {
+            let listed = GroupPlan::new(branch.keys(), entries.iter().map(|e| e.key.as_slice()))
+                .fill(&branch, &mut fetch_leaf)
+                .map_err(|e| std::io::Error::other(format!("count hashed keys: {e}")))?;
+            entries = key_new_values(&mut branch, listed, entries, |e| {
+                hash_of.get(&e.id).copied()
+            })
+            .map_err(|e| std::io::Error::other(format!("key new {dict:?} values: {e}")))?;
+        }
+        let existing_branch_owned = &branch;
         let mut emit = |leaf| out_tx.blocking_send(leaf).map_err(|_| stopped());
         if remove {
             let keys: Vec<Vec<u8>> = entries.into_iter().map(|e| e.key).collect();
             fluree_db_binary_index::dict::incremental::remove_from_reverse_tree_into(
-                &existing_branch_owned,
+                existing_branch_owned,
                 &keys,
                 format,
                 &mut fetch_leaf,
@@ -275,7 +288,7 @@ async fn upload_incremental_reverse_tree_core(
             )
         } else {
             fluree_db_binary_index::dict::incremental::update_reverse_tree_into(
-                &existing_branch_owned,
+                existing_branch_owned,
                 &entries,
                 fluree_db_binary_index::dict::builder::DEFAULT_TARGET_LEAF_BYTES,
                 format,
