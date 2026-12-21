@@ -509,6 +509,12 @@ pub struct ExecutionContext<'a> {
     /// corpus-wide IDF and avgdl stats. When absent, falls back to
     /// per-document TF-saturation scoring.
     pub fulltext_providers: Option<&'a FulltextProviders>,
+    /// The predicates the ledger's config full-text indexes in the graph
+    /// the query reads (`f:fullTextDefaults`), by the query store's ids: a
+    /// value of one that no arena holds yet (its property's or language's
+    /// first, in novelty) is scored from novelty alone, as it will be once
+    /// indexed, not left unscored until a build.
+    pub fulltext_configured: Option<Arc<rustc_hash::FxHashSet<u32>>>,
     /// Dict-assigned lang_id for BCP-47 `"en"`, resolved at context
     /// construction time from the binary index's language dict.
     ///
@@ -836,6 +842,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -901,6 +908,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -970,6 +978,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -1032,6 +1041,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -1093,6 +1103,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -1156,6 +1167,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts: None,
             spatial_providers: None,
             fulltext_providers: None,
+            fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
             r2rml_graph_ids: std::collections::HashSet::new(),
@@ -2173,6 +2185,16 @@ impl<'a> ExecutionContext<'a> {
         ids
     }
 
+    /// Whether the ledger's config full-text indexes `p_id` (of the query's
+    /// store; none of another's).
+    pub(crate) fn fulltext_configured(&self, p_id: u32) -> bool {
+        self.reads_query_store()
+            && self
+                .fulltext_configured
+                .as_ref()
+                .is_some_and(|c| c.contains(&p_id))
+    }
+
     /// The language id of `"en"` in the store this context reads
     /// ([`Self::english_lang_id`] is the query's store's).
     pub(crate) fn fulltext_english_lang_id(&self) -> Option<u16> {
@@ -2438,6 +2460,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts: self.runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
+            fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
             remote_service: self.remote_service,
             r2rml_graph_ids: self.r2rml_graph_ids.clone(),
@@ -2554,6 +2577,7 @@ impl<'a> ExecutionContext<'a> {
             runtime_small_dicts,
             spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
+            fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
             remote_service: self.remote_service,
             r2rml_graph_ids: self.r2rml_graph_ids.clone(),

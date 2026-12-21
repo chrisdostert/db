@@ -81,6 +81,10 @@ pub struct ExecutableQuery {
     /// ([`ExecutionContext::graph_policies`]). Settled with the query's other
     /// config defaults, before it is planned.
     pub graph_policies: Option<Arc<crate::policy::GraphPolicies>>,
+    /// The predicates the view's config full-text indexes
+    /// ([`ExecutionContext::fulltext_configured`]), settled with its other
+    /// config defaults when the query calls `fulltext()`.
+    pub fulltext_configured: Option<Arc<rustc_hash::FxHashSet<u32>>>,
 }
 
 impl ExecutableQuery {
@@ -90,6 +94,7 @@ impl ExecutableQuery {
             query,
             reasoning,
             graph_policies: None,
+            fulltext_configured: None,
         }
     }
 
@@ -100,6 +105,7 @@ impl ExecutableQuery {
             query,
             reasoning,
             graph_policies: None,
+            fulltext_configured: None,
         }
     }
 
@@ -1053,6 +1059,9 @@ pub struct ContextConfig<'a, 'b> {
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
     /// each property.
     pub fulltext_providers: Option<&'a FulltextProviders>,
+    /// The predicates the ledger's config full-text indexes
+    /// ([`ExecutionContext::fulltext_configured`]).
+    pub fulltext_configured: Option<Arc<rustc_hash::FxHashSet<u32>>>,
     /// Dict-assigned lang_id for BCP-47 `"en"`, used as the arena-lookup
     /// key for `@fulltext`-datatype values and as the final fallback in
     /// the language-resolution chain for configured full-text properties.
@@ -1314,6 +1323,7 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     if let Some(providers) = config.fulltext_providers {
         ctx = ctx.with_fulltext_providers(providers);
     }
+    ctx.fulltext_configured = config.fulltext_configured.clone();
     ctx.english_lang_id = config.english_lang_id;
     if let Some(executor) = config.remote_service {
         ctx = ctx.with_remote_service(executor);

@@ -2116,6 +2116,9 @@ impl Fluree {
     ) -> Result<GraphDb> {
         let completed = self.complete_config_defaults(db, server_identity).await?;
         let db = &completed;
+        if executable.uses_fulltext() {
+            executable.fulltext_configured = db.fulltext_configured();
+        }
 
         // What the query itself asked for, before the view's and the config's
         // defaults have their say: a mode the config then won't run is

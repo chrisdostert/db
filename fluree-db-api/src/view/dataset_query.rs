@@ -867,6 +867,11 @@ impl Fluree {
         // for queries that don't actually call `fulltext(...)`. Spatial
         // providers keep their current eager-build semantics.
         let uses_fulltext = executable.uses_fulltext();
+        let fulltext_configured = if uses_fulltext && is_single_ledger_dataset {
+            executable.fulltext_configured.clone()
+        } else {
+            None
+        };
         let (binary_store, dict_novelty, spatial_map, fulltext_map, english_lang_id) =
             if is_single_ledger_dataset {
                 let spatial_map = primary
@@ -940,6 +945,7 @@ impl Fluree {
             dict_novelty,
             spatial_providers: spatial_map.as_ref(),
             fulltext_providers: fulltext_map.as_ref(),
+            fulltext_configured: fulltext_configured.clone(),
             english_lang_id,
             remote_service: self.remote_service_executor(),
             from_t,
@@ -1081,6 +1087,11 @@ impl Fluree {
         // for queries that don't actually call `fulltext(...)`. Spatial
         // providers keep their current eager-build semantics.
         let uses_fulltext = executable.uses_fulltext();
+        let fulltext_configured = if uses_fulltext && is_single_ledger_dataset {
+            executable.fulltext_configured.clone()
+        } else {
+            None
+        };
         let (binary_store, dict_novelty, spatial_map, fulltext_map, english_lang_id) =
             if is_single_ledger_dataset {
                 let spatial_map = primary
@@ -1149,6 +1160,7 @@ impl Fluree {
             dict_novelty,
             spatial_providers: spatial_map.as_ref(),
             fulltext_providers: fulltext_map.as_ref(),
+            fulltext_configured: fulltext_configured.clone(),
             english_lang_id,
             remote_service: self.remote_service_executor(),
             from_t,

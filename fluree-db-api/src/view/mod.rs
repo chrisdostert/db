@@ -85,6 +85,7 @@ macro_rules! view_context_config {
         } else {
             None
         };
+        let __fulltext_configured = $executable.fulltext_configured.clone();
         let __english_lang_id = if __uses_fulltext {
             __db.binary_store
                 .as_ref()
@@ -126,6 +127,7 @@ macro_rules! view_context_config {
             dict_novelty: __db.dict_novelty.clone(),
             spatial_providers: __spatial_map.as_ref(),
             fulltext_providers: __fulltext_map.as_ref(),
+            fulltext_configured: __fulltext_configured,
             english_lang_id: __english_lang_id,
             remote_service: $self.remote_service_executor(),
             // Queries follow SPARQL 1.1 §18.5 `Extend`: a BIND/projection/ORDER-BY

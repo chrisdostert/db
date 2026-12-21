@@ -47,7 +47,7 @@ use rustc_hash::FxHashSet;
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
-use crate::eval::fulltext::get_or_prepare;
+use crate::eval::fulltext::{empty_arena, get_or_prepare};
 use crate::fast_path_common::{
     allow_cursor_fast_path, bail_if_cancelled, build_range_cursor, cached_overlay_ops, empty_batch,
     normalize_pred_sid, FastPathOperator,
@@ -413,9 +413,11 @@ type Bucket = (u16, Vec<(u16, Arc<str>)>);
 
 /// The arenas `p_id` is searched in: each language the filter names (a
 /// string without a tag scoring in the English arena, as row by row), or
-/// every one `p_id` has an arena in. None when the pipeline must answer: a
-/// language the index does not hold while novelty holds something, or a
-/// string novelty holds in a language no arena searched scores.
+/// every one `p_id` has an arena in and, of a configured property, every
+/// one novelty holds it in (scored from novelty alone, [`empty_arena`]).
+/// `ops` are novelty's, every one translated, so novelty holds none in a
+/// language the index has no id for. None when the pipeline must answer: a
+/// string novelty holds that no arena searched scores.
 fn buckets(
     ctx: &ExecutionContext<'_>,
     store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
@@ -444,6 +446,26 @@ fn buckets(
                 Some((lang_id, kinds))
             })
             .collect();
+        let mut buckets = buckets;
+        if ctx.fulltext_configured(p_id) {
+            for op in ops {
+                let t = OType::from_u16(op.o_type);
+                let lang_id = match t.lang_id() {
+                    Some(lang_id) if t.is_lang_string() => lang_id,
+                    _ if t == OType::XSD_STRING || t == OType::FULLTEXT => english?,
+                    _ => continue,
+                };
+                if buckets.iter().any(|(l, _)| *l == lang_id) {
+                    continue;
+                }
+                let tag: Arc<str> = Arc::from(store.resolve_language_tag(lang_id)?);
+                let mut kinds = vec![(OType::lang_string(lang_id).as_u16(), tag)];
+                if Some(lang_id) == english {
+                    kinds.extend(untagged());
+                }
+                buckets.push((lang_id, kinds));
+            }
+        }
         let scored = |o_type: u16| {
             buckets
                 .iter()
@@ -461,8 +483,14 @@ fn buckets(
             "" => english,
             tag => store.resolve_lang_id(tag),
         };
+        // A language the index has no id for: novelty holds none of it
+        // either (`ops` translated every one), but a string without a tag
+        // where the index holds no English one.
         let Some(lang_id) = lang_id else {
-            if novelty {
+            let untagged = |op: &&fluree_db_binary_index::read::types::OverlayOp| {
+                op.o_type == OType::XSD_STRING.as_u16() || op.o_type == OType::FULLTEXT.as_u16()
+            };
+            if tag.is_empty() && novelty && ops.iter().any(|op| untagged(&op)) {
                 return None;
             }
             continue;
@@ -502,9 +530,13 @@ fn search_arena(
         .filter(|op| lang_of(op.o_type).is_some())
         .copied()
         .collect();
-    let Some(arena) = ctx.fulltext_arena(g_id, p_id, lang_id) else {
-        // No arena: nothing of it is indexed in this language, unless novelty holds some.
-        return Ok(if ops.is_empty() { Some(vec![]) } else { None });
+    // No arena: nothing of it is indexed in this language. A configured
+    // property's values novelty holds score from novelty alone, as row by
+    // row; another's are the pipeline's.
+    let arena = match ctx.fulltext_arena(g_id, p_id, lang_id) {
+        Some(arena) => arena.as_ref(),
+        None if ctx.fulltext_configured(p_id) => empty_arena(),
+        None => return Ok(if ops.is_empty() { Some(vec![]) } else { None }),
     };
     let prepared = get_or_prepare(ctx, arena, g_id, p_id, lang_id, &spec.query);
     let terms: Vec<QueryTerm> = prepared

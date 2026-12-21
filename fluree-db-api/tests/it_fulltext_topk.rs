@@ -82,10 +82,11 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         @prefix ex: <http://example.org/> .
         GRAPH <urn:fluree:{ledger_id}#config> {{
             <urn:config:main> rdf:type f:LedgerConfig ; f:fullTextDefaults <urn:config:ft> .
-            <urn:config:ft> rdf:type f:FullTextDefaults ; f:property <urn:config:ft:name>, <urn:config:ft:alias>, <urn:config:ft:note> .
+            <urn:config:ft> rdf:type f:FullTextDefaults ; f:property <urn:config:ft:name>, <urn:config:ft:alias>, <urn:config:ft:note>, <urn:config:ft:title> .
             <urn:config:ft:name> rdf:type f:FullTextProperty ; f:target ex:name .
             <urn:config:ft:alias> rdf:type f:FullTextProperty ; f:target ex:alias .
             <urn:config:ft:note> rdf:type f:FullTextProperty ; f:target ex:note .
+            <urn:config:ft:title> rdf:type f:FullTextProperty ; f:target ex:title .
         }}
     "
     );
@@ -316,8 +317,55 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         "the replaced name is found"
     );
 
-    // A language no arena holds, only novelty: the pipeline answers
-    // (row by row it is unscored until an index holds it).
+    // A configured property no index has held a value of: its values,
+    // tagged or not, score from novelty alone, served as any other.
+    let titles: Vec<_> = (0..30)
+        .map(|i| {
+            let title = if i % 3 == 0 {
+                json!(format!("harbour office {i}"))
+            } else {
+                json!({ "@value": format!("harbour view {i} tour"), "@language": "en" })
+            };
+            json!({ "@id": format!("ex:t{i}"), "ex:title": title })
+        })
+        .collect();
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({ "@context": { "ex": "http://example.org/" }, "@graph": titles }),
+        )
+        .await
+        .expect("titles")
+        .ledger;
+    for pattern in [
+        "?s ex:title ?n . FILTER(LANG(?n) = \"en\")",
+        "?s ex:title ?n . FILTER(LANG(?n) = \"\")",
+        "?s ?p ?n . VALUES ?p { ex:title ex:name }",
+    ] {
+        for query in ["harbour", "harb* view", "office"] {
+            let sparql = format!(
+                "PREFIX ex: <http://example.org/> SELECT ?s ?score WHERE {{ {pattern} \
+                 BIND(fulltext(?n, \"{query}\") AS ?score) FILTER(?score > 0) }} ORDER BY DESC(?score) LIMIT 15"
+            );
+            let (events, guard) = support::span_capture::init_test_tracing();
+            let fast = rows(&fluree, &ledger, &sparql).await;
+            drop(guard);
+            assert!(events.has_event(SERVED), "{pattern} {query}: served");
+            fluree_db_api::set_fast_paths_disabled(true);
+            let slow = rows(&fluree, &ledger, &sparql).await;
+            fluree_db_api::set_fast_paths_disabled(false);
+            agree(&fast, &slow, &format!("{pattern} {query}"));
+            // "office" is in the titles without a tag alone.
+            let none = pattern.contains("= \"en\"") && query == "office";
+            assert!(
+                fast.is_empty() == none,
+                "{pattern} {query}: novelty's values found: {fast:?}"
+            );
+        }
+    }
+
+    // A language no index holds, only novelty: the pipeline answers, from
+    // novelty alone as well.
     let ledger = fluree
         .insert(
             ledger,
@@ -331,7 +379,7 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         .expect("inserted")
         .ledger;
     let sparql = "PREFIX ex: <http://example.org/> SELECT ?s ?score WHERE { ?s ?p ?n . VALUES ?p { ex:name ex:note } \
-         BIND(fulltext(?n, \"tour\") AS ?score) FILTER(?score > 0) } ORDER BY DESC(?score) LIMIT 50";
+         BIND(fulltext(?n, \"australie\") AS ?score) FILTER(?score > 0) } ORDER BY DESC(?score) LIMIT 5000";
     let (events, guard) = support::span_capture::init_test_tracing();
     let fast = rows(&fluree, &ledger, sparql).await;
     drop(guard);
@@ -343,4 +391,8 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
     let slow = rows(&fluree, &ledger, sparql).await;
     fluree_db_api::set_fast_paths_disabled(false);
     agree(&fast, &slow, "a language only novelty holds");
+    assert!(
+        fast.iter().any(|(s, _)| s == "ex:p900"),
+        "a language only novelty holds is scored: {fast:?}"
+    );
 }

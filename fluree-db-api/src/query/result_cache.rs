@@ -222,6 +222,8 @@ fn hash_executable<H: Hasher>(
         query,
         reasoning,
         graph_policies,
+        // The view's config's, which the key's view covers.
+        fulltext_configured: _,
     } = executable;
     if reasoning.modes.has_any_enabled() {
         return Err("reasoning");

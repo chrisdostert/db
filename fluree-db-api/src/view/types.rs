@@ -985,6 +985,22 @@ impl GraphDb {
     pub fn resolved_config(&self) -> Option<&ResolvedConfig> {
         self.resolved_config.as_ref()
     }
+
+    /// The predicates this view's config full-text indexes in its graph
+    /// (`f:fullTextDefaults`), by its binary store's ids: what a query's
+    /// `fulltext()` scores from novelty alone where no arena holds a value
+    /// yet. `None` with no config or no binary store.
+    pub(crate) fn fulltext_configured(&self) -> Option<Arc<rustc_hash::FxHashSet<u32>>> {
+        let store = self.binary_store.as_ref()?;
+        let full_text = self.resolved_config()?.full_text.as_ref()?;
+        Some(Arc::new(
+            full_text
+                .properties
+                .iter()
+                .filter_map(|p| store.sid_to_p_id(&store.encode_iri(&p.target)))
+                .collect(),
+        ))
+    }
 }
 
 // ============================================================================

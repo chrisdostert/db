@@ -84,14 +84,22 @@ struct NoveltyDocEntry {
 // Novelty delta cache
 // =============================================================================
 
+/// A bucket's language: its id in the index's language dictionary, or the
+/// tag of one only novelty holds (no index has held a value in it yet).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum LangKey {
+    Id(u16),
+    Tag(Arc<str>),
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct NoveltyCacheKey {
     /// The graph, index, overlay and `t` the delta is built from.
     state: fluree_db_core::ReadState,
     p_id: u32,
-    /// Arena bucket lang_id — deltas are built per (g_id, p_id, lang_id)
+    /// Arena bucket language — deltas are built per (g_id, p_id, language)
     /// because the analyzer and overlay filter both depend on language.
-    lang_id: u16,
+    lang: LangKey,
     analyzer_version: u8,
 }
 
@@ -284,7 +292,8 @@ fn get_or_build_delta(
     ctx: &ExecutionContext<'_>,
     g_id: fluree_db_core::GraphId,
     p_id: u32,
-    lang_id: u16,
+    lang: &LangKey,
+    bucket_lang_tag: &str,
 ) -> Option<Arc<NoveltyFulltextDelta>> {
     if !crate::fast_path_common::overlay_has_novelty(ctx) {
         return None;
@@ -296,17 +305,6 @@ fn get_or_build_delta(
     let pred_iri = binary_store.resolve_predicate_iri(p_id)?;
     let target_p_sid = binary_store.encode_iri(pred_iri);
 
-    // Resolve the bucket's BCP-47 tag once. `lang_id == 0` shouldn't appear
-    // as a bucket key (buckets are always keyed by real dict-assigned IDs),
-    // but if it does we default to English to mirror the arena-build path.
-    let bucket_lang_tag: String = if lang_id == 0 {
-        "en".to_string()
-    } else {
-        binary_store
-            .resolve_language_tag(lang_id)
-            .unwrap_or_else(|| "en".to_string())
-    };
-
     let to_t = ctx.to_t;
     let build = || {
         Arc::new(build_novelty_delta(
@@ -316,7 +314,7 @@ fn get_or_build_delta(
             g_id,
             &target_p_sid,
             to_t,
-            &bucket_lang_tag,
+            bucket_lang_tag,
         ))
     };
     // The binary store is the snapshot's, which the state names by its root.
@@ -327,7 +325,7 @@ fn get_or_build_delta(
     let key = NoveltyCacheKey {
         state,
         p_id,
-        lang_id,
+        lang: lang.clone(),
         analyzer_version: ANALYZER_VERSION,
     };
     Some(NOVELTY_CACHE.get_with(key, build))
@@ -587,7 +585,7 @@ impl PreparedFulltextQuery {
 struct PreparedKey {
     state: fluree_db_core::ReadState,
     p_id: u32,
-    lang_id: u16,
+    lang: LangKey,
     analyzer_version: u8,
     query: Arc<str>,
 }
@@ -629,24 +627,23 @@ pub(crate) fn get_or_prepare(
 ) -> Arc<PreparedFulltextQuery> {
     let prepare = || {
         // Bucket's BCP-47 tag → analyzer; same choice that built the arena.
+        // `lang_id == 0` shouldn't appear as a bucket key (buckets are keyed
+        // by real dict-assigned IDs); it, or a missing tag, is English, as
+        // the arena build has it.
         let bucket_tag: String = ctx
             .binary_store()
+            .filter(|_| lang_id != 0)
             .and_then(|s| s.resolve_language_tag(lang_id))
             .unwrap_or_else(|| "en".to_string());
-        let language = Language::from_bcp47(&bucket_tag);
-        let delta = get_or_build_delta(ctx, g_id, p_id, lang_id);
-        let stems = query_stems(
-            Analyzer::shared(language),
+        prepare_bucket(
+            ctx,
             arena,
-            delta.as_deref(),
+            g_id,
+            p_id,
+            &LangKey::Id(lang_id),
+            &bucket_tag,
             query_str,
-        );
-        Arc::new(PreparedFulltextQuery::compute(
-            arena,
-            delta.as_deref(),
-            language,
-            stems,
-        ))
+        )
     };
     let overlay = ctx.overlay();
     let Some(content_version) = overlay.content_version() else {
@@ -676,7 +673,7 @@ pub(crate) fn get_or_prepare(
             let key = PreparedKey {
                 state,
                 p_id,
-                lang_id,
+                lang: LangKey::Id(lang_id),
                 analyzer_version: ANALYZER_VERSION,
                 query: Arc::clone(query_str),
             };
@@ -690,6 +687,71 @@ pub(crate) fn get_or_prepare(
         *slot.borrow_mut() = Some((probe, Arc::clone(&prepared)));
     });
     prepared
+}
+
+/// The prepared scoring state of one bucket: its analyzer, the novelty
+/// delta of its language, the query's terms and their IDF weights.
+fn prepare_bucket(
+    ctx: &ExecutionContext<'_>,
+    arena: &FulltextArena,
+    g_id: fluree_db_core::GraphId,
+    p_id: u32,
+    lang: &LangKey,
+    bucket_tag: &str,
+    query_str: &Arc<str>,
+) -> Arc<PreparedFulltextQuery> {
+    let language = Language::from_bcp47(bucket_tag);
+    let delta = get_or_build_delta(ctx, g_id, p_id, lang, bucket_tag);
+    let stems = query_stems(
+        Analyzer::shared(language),
+        arena,
+        delta.as_deref(),
+        query_str,
+    );
+    Arc::new(PreparedFulltextQuery::compute(
+        arena,
+        delta.as_deref(),
+        language,
+        stems,
+    ))
+}
+
+/// The arena of a configured property no index has held a value of in a
+/// language: none of its words, so its values score from novelty's alone.
+pub(crate) fn empty_arena() -> &'static FulltextArena {
+    static EMPTY: Lazy<FulltextArena> = Lazy::new(FulltextArena::new);
+    &EMPTY
+}
+
+/// [`get_or_prepare`] for a configured property's values in a language only
+/// novelty holds (`tag`, which no index has a language id for): scored from
+/// novelty alone, against [`empty_arena`].
+fn get_or_prepare_novel(
+    ctx: &ExecutionContext<'_>,
+    g_id: fluree_db_core::GraphId,
+    p_id: u32,
+    tag: &str,
+    query_str: &Arc<str>,
+) -> Arc<PreparedFulltextQuery> {
+    let lang = LangKey::Tag(Arc::from(tag.to_ascii_lowercase()));
+    let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, &lang, tag, query_str);
+    let Some(overlay) = ctx.overlay else {
+        return prepare();
+    };
+    let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, ctx.to_t);
+    match fluree_db_core::ReadState::of(db) {
+        Ok(state) => PREPARED_CACHE.get_with(
+            PreparedKey {
+                state,
+                p_id,
+                lang: lang.clone(),
+                analyzer_version: ANALYZER_VERSION,
+                query: Arc::clone(query_str),
+            },
+            prepare,
+        ),
+        Err(_) => prepare(),
+    }
 }
 
 // =============================================================================
@@ -766,7 +828,13 @@ pub fn eval_fulltext<R: RowAccess>(
                     } else {
                         ctx.fulltext_english_lang_id().unwrap_or(0)
                     };
-                    if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
+                    // A configured property no index has held a value of in
+                    // this language yet: its values score from novelty alone.
+                    let arena = ctx
+                        .fulltext_arena(g_id, *p_id, lookup_lang_id)
+                        .map(AsRef::as_ref)
+                        .or_else(|| ctx.fulltext_configured(*p_id).then(empty_arena));
+                    if let Some(arena) = arena {
                         let prepared =
                             get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
                         if prepared.terms.is_empty() {
@@ -859,16 +927,39 @@ pub fn eval_fulltext<R: RowAccess>(
                 //   1. `@fulltext` datatype (never lang-tagged) → English bucket.
                 //   2. lang-tagged (rdf:langString) → the tag's dict-assigned id.
                 //   3. untagged strings → English bucket.
-                let lookup_lang_id = match dtc.lang_tag() {
-                    Some(tag) => ctx
-                        .binary_store()
-                        .and_then(|s| s.resolve_lang_id(tag))
-                        .unwrap_or(0),
-                    None => ctx.fulltext_english_lang_id().unwrap_or(0),
+                let tag = dtc.lang_tag();
+                let lang_id = match tag {
+                    Some(tag) => ctx.binary_store().and_then(|s| s.resolve_lang_id(tag)),
+                    None => ctx.fulltext_english_lang_id(),
                 };
-                if let Some(arena) = ctx.fulltext_arena(g_id, *p_id, lookup_lang_id) {
-                    let prepared =
-                        get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
+                let indexed =
+                    lang_id.and_then(|l| Some((ctx.fulltext_arena(g_id, *p_id, l)?.as_ref(), l)));
+                // A configured property no index has held a value of in this
+                // language yet (nor, it may be, the language at all): its
+                // values score from novelty alone.
+                let bucket = match indexed {
+                    Some((arena, l)) => Some((
+                        arena,
+                        get_or_prepare(ctx, arena, g_id, *p_id, l, &query_str),
+                    )),
+                    None if ctx.fulltext_configured(*p_id) => Some((
+                        empty_arena(),
+                        match lang_id {
+                            Some(l) => {
+                                get_or_prepare(ctx, empty_arena(), g_id, *p_id, l, &query_str)
+                            }
+                            None => get_or_prepare_novel(
+                                ctx,
+                                g_id,
+                                *p_id,
+                                tag.unwrap_or("en"),
+                                &query_str,
+                            ),
+                        },
+                    )),
+                    None => None,
+                };
+                if let Some((arena, prepared)) = bucket {
                     if prepared.terms.is_empty() {
                         return Ok(Some(ComparableValue::Double(0.0)));
                     }
