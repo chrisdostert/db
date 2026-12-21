@@ -798,11 +798,7 @@ impl Operator for DatasetOperator {
                 // ledgers); its bindings may cross a boundary and be stamped, so
                 // force materialization here too — not only when the active
                 // graphs themselves span ledgers.
-                let multi_ledger = graphs.windows(2).any(|w| w[0].ledger_id != w[1].ledger_id)
-                    || ctx
-                        .dataset
-                        .as_ref()
-                        .is_some_and(|d| d.spans_multiple_ledgers());
+                let multi_ledger = ctx.stamps_provenance();
                 self.needs_provenance = multi_ledger;
 
                 // A `>= 2`-member active set is a default union (named scopes

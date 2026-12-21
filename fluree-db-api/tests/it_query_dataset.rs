@@ -1030,6 +1030,56 @@ async fn sparql_graph_pattern_default_vs_named() {
     );
 }
 
+/// A VALUES table joins the default graph's scans when the dataset also
+/// names another ledger's graph. There the scans stamp their references as
+/// namespace-neutral `IriMatch` though only one graph is active, so the table
+/// must stamp too: a large enough scan plans a hash join, where a raw `Sid`
+/// keyed apart from every scanned row and the join answered nothing.
+#[tokio::test]
+async fn sparql_values_join_default_graph_beside_named_ledger() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "things:main").await;
+    let things: Vec<JsonValue> = (0..1200)
+        .map(|i| json!({"@id": format!("ex:thing{i}"), "@type": "ex:Thing"}))
+        .collect();
+    fluree
+        .insert(
+            ledger0,
+            &json!({"@context": {"ex": "http://example.org/ns/"}, "@graph": things}),
+        )
+        .await
+        .expect("insert should succeed");
+    // Indexed, so the planner has the type counts that choose the hash join.
+    support::rebuild_and_publish_index(&fluree, "things:main").await;
+    let _orgs = seed_orgs_ledger(&fluree, "orgs:main").await;
+
+    let spec = DatasetSpec::new()
+        .with_default(GraphSource::parse("things:main").unwrap())
+        .with_named(GraphSource::parse("orgs:main").unwrap());
+    let dataset = fluree
+        .build_dataset_view(&spec)
+        .await
+        .expect("build should succeed");
+
+    let types = "ex:A ex:B ex:C ex:D ex:E ex:F ex:Thing";
+    for body in [
+        format!("VALUES ?type {{ {types} }} ?thing a ?type"),
+        format!("?thing a ?type VALUES ?type {{ {types} }}"),
+    ] {
+        let sparql =
+            format!("PREFIX ex: <http://example.org/ns/> SELECT ?thing WHERE {{ {body} }}");
+        let result = fluree
+            .query_dataset(&dataset, &sparql)
+            .await
+            .expect("query should succeed");
+        let jsonld = result
+            .to_jsonld(dataset.primary().unwrap().snapshot.as_ref())
+            .expect("to_jsonld");
+        assert_eq!(jsonld.as_array().map(Vec::len), Some(1200), "{body}");
+    }
+}
+
 // =============================================================================
 // JSON-LD GRAPH Pattern Tests
 // =============================================================================
