@@ -115,3 +115,80 @@ async fn incremental_sync_actually_scopes_the_indexing_query() {
         scoped_event.fields
     );
 }
+
+/// A window that touches more subjects than one slice is read and applied a
+/// slice at a time, and comes to the index one apply would: every changed
+/// document upserted, and one that no longer matches removed, whichever
+/// slice it falls in.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wide_sync_reads_and_applies_a_slice_at_a_time() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "bm25/slices:main";
+    let ledger0 = support::genesis_ledger(&fluree, ledger_id).await;
+    let seed = json!({
+        "@context": { "ex":"http://example.org/" },
+        "@graph": [{ "@id":"ex:doc0", "@type":"ex:Doc", "ex:title":"first" }]
+    });
+    let ledger1 = fluree.insert(ledger0, &seed).await.unwrap().ledger;
+    let query = json!({
+        "@context": { "ex":"http://example.org/" },
+        "where": [{ "@id":"?x", "@type":"ex:Doc", "ex:title":"?title" }],
+        "select": { "?x": ["@id", "ex:title"] }
+    });
+    let created = fluree
+        .create_full_text_index(Bm25CreateConfig::new("slices", ledger_id, query))
+        .await
+        .expect("index creation");
+
+    // 2,500 new documents: three slices of a thousand at most.
+    let docs: Vec<_> = (1..=2500)
+        .map(|i| json!({ "@id": format!("ex:doc{i}"), "@type":"ex:Doc", "ex:title": format!("title {i}") }))
+        .collect();
+    let ledger2 = fluree
+        .insert(
+            ledger1,
+            &json!({ "@context": { "ex":"http://example.org/" }, "@graph": docs }),
+        )
+        .await
+        .unwrap()
+        .ledger;
+    let (store, guard) = support::span_capture::init_test_tracing();
+    let sync = fluree
+        .sync_bm25_index(&created.graph_source_id)
+        .await
+        .expect("sync");
+    drop(guard);
+    assert!(!sync.was_full_resync);
+    assert_eq!(
+        (sync.affected_subjects, sync.upserted, sync.removed),
+        (2500, 2500, 0)
+    );
+    let mut slices: Vec<String> = store
+        .find_events(SCOPED)
+        .into_iter()
+        .filter_map(|e| e.fields.get("affected_count").cloned())
+        .collect();
+    slices.sort();
+    assert_eq!(slices, ["1000", "1000", "500"]);
+
+    // One document of each slice no longer matches.
+    let gone = ["ex:doc1", "ex:doc1500", "ex:doc2500"];
+    let mut ledger = ledger2;
+    for g in gone {
+        let delete = json!({
+            "@context": { "ex":"http://example.org/" },
+            "where": { "@id": g, "ex:title":"?t" },
+            "delete": { "@id": g, "ex:title":"?t" }
+        });
+        ledger = fluree.update(ledger, &delete).await.unwrap().ledger;
+    }
+    drop(ledger);
+    let sync = fluree
+        .sync_bm25_index(&created.graph_source_id)
+        .await
+        .expect("sync");
+    assert_eq!(
+        (sync.affected_subjects, sync.upserted, sync.removed),
+        (3, 0, 3)
+    );
+}

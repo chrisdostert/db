@@ -200,6 +200,10 @@ fn scope_indexing_query_to_subjects(
 /// Caps socket pressure and S3 throttling for large indexes with many leaflets.
 const BM25_IO_CONCURRENCY: usize = 32;
 
+/// How many affected subjects an incremental sync reads and applies at a
+/// time, when its indexing query narrows to them: what bounds its memory.
+const SYNC_SLICE: usize = 1_000;
+
 /// Best-effort deletion of old snapshot blobs from storage.
 /// Derives storage addresses from CIDs using the graph source namespace.
 /// Logs warnings on failure but does not propagate errors.
@@ -1448,46 +1452,73 @@ impl crate::Fluree {
         //    Both outcomes log. A decline is correct, not an error, but it is
         //    also invisible: the sync stays O(corpus) and nothing says why. The
         //    reason is the one thing an operator needs to act on it.
-        let scoped = scope_indexing_query_to_subjects(&query, &affected_iris);
-        match &scoped {
-            Ok(_) => debug!(
-                graph_source_id = %graph_source_id,
-                affected_count = affected_iris.len(),
-                "Scoped indexing query to affected subjects"
-            ),
-            Err(reason) => debug!(
-                graph_source_id = %graph_source_id,
-                affected_count = affected_iris.len(),
-                reason = %reason,
-                "Indexing query not narrowed; falling back to the full scan"
-            ),
-        }
-        let scoped_query = scoped.as_ref().unwrap_or(&query);
-        let results = self
-            .execute_bm25_indexing_query(&ledger, scoped_query)
-            .await?;
-
-        // Canonicalise `@id` to full IRIs before touching the index.
         //
-        // `create_full_text_index` does this, and the sync paths did not — so the
-        // first sync to touch a document silently rewrote its key from the full
-        // IRI the build stored to the prefixed form the query returns, leaving one
-        // index holding both spellings and lookups by full IRI missing anything
-        // re-synced. Doing it here makes the document key the same value whichever
-        // path wrote it.
-        //
-        // It also removes the reason the affected set had to carry prefixed
-        // variants: both sides of the match below are now full IRIs.
+        //    A narrowed query runs a slice of the affected subjects at a time
+        //    ([`SYNC_SLICE`]), each slice applied before the next is read: a
+        //    window may touch tens of thousands of subjects (a source ingested
+        //    whole), and their documents, held at once, are the sync's memory.
+        //    Applying a slice upserts what it returned and removes, of that
+        //    slice, what no longer matches: the same index as one apply.
         let context = query
             .get("@context")
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
-        let results = expand_ids_in_results(results, &prefix_map);
+        let mut affected: Vec<Arc<str>> = affected_iris.iter().cloned().collect();
+        affected.sort_unstable();
+        let mut update_result = fluree_db_query::bm25::IncrementalUpdateResult {
+            new_watermark: ledger_t,
+            ..Default::default()
+        };
+        for slice in affected.chunks(SYNC_SLICE) {
+            let slice: HashSet<Arc<str>> = slice.iter().cloned().collect();
+            let scoped = scope_indexing_query_to_subjects(&query, &slice);
+            match &scoped {
+                Ok(_) => debug!(
+                    graph_source_id = %graph_source_id,
+                    affected_count = slice.len(),
+                    "Scoped indexing query to affected subjects"
+                ),
+                Err(reason) => debug!(
+                    graph_source_id = %graph_source_id,
+                    affected_count = affected_iris.len(),
+                    reason = %reason,
+                    "Indexing query not narrowed; falling back to the full scan"
+                ),
+            }
+            let narrowed = scoped.is_ok();
+            // Not narrowed, the full scan runs once, for every affected subject.
+            let (scoped_query, slice) = match &scoped {
+                Ok(q) => (q, &slice),
+                Err(_) => (&query, &affected_iris),
+            };
+            let results = self
+                .execute_bm25_indexing_query(&ledger, scoped_query)
+                .await?;
 
-        // 9. Apply incremental update
-        let mut updater = IncrementalUpdater::new(source_ledger_alias.as_str(), &mut index);
-        let update_result = updater.apply_update(&results, &affected_iris, ledger_t);
+            // Canonicalise `@id` to full IRIs before touching the index.
+            //
+            // `create_full_text_index` does this, and the sync paths did not — so the
+            // first sync to touch a document silently rewrote its key from the full
+            // IRI the build stored to the prefixed form the query returns, leaving one
+            // index holding both spellings and lookups by full IRI missing anything
+            // re-synced. Doing it here makes the document key the same value whichever
+            // path wrote it.
+            //
+            // It also removes the reason the affected set had to carry prefixed
+            // variants: both sides of the match below are now full IRIs.
+            let results = expand_ids_in_results(results, &prefix_map);
+
+            // 9. Apply incremental update
+            let mut updater = IncrementalUpdater::new(source_ledger_alias.as_str(), &mut index);
+            let applied = updater.apply_update(&results, slice, ledger_t);
+            update_result.upserted += applied.upserted;
+            update_result.removed += applied.removed;
+            update_result.unchanged += applied.unchanged;
+            if !narrowed {
+                break;
+            }
+        }
 
         info!(
             graph_source_id = %graph_source_id,
