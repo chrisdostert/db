@@ -2,4 +2,5 @@
 
 pub mod fulltext;
 pub mod numbig;
+pub mod postings;
 pub mod vector;

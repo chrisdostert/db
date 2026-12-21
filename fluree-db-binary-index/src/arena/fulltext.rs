@@ -35,6 +35,8 @@
 //! One content-addressed FTA1 blob per `(g_id, p_id)`.
 
 use std::collections::BTreeMap;
+
+use super::postings::Postings;
 use std::io;
 
 /// Magic bytes for the fulltext arena.
@@ -81,6 +83,8 @@ pub struct FulltextArena {
     docs: BTreeMap<u32, DocBoW>,
     /// Corpus-level BM25 statistics.
     stats: CorpusStats,
+    /// Its inverted index, derived once read ([`Self::postings`]).
+    postings: std::sync::OnceLock<std::sync::Arc<Postings>>,
 }
 
 impl FulltextArena {
@@ -94,7 +98,15 @@ impl FulltextArena {
                 sum_dl: 0,
                 df: Vec::new(),
             },
+            postings: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Its inverted index, for top-k search: derived from its documents the
+    /// first time it is asked for, then kept with it.
+    pub fn postings(&self) -> &Postings {
+        self.postings
+            .get_or_init(|| std::sync::Arc::new(Postings::build(self)))
     }
 
     /// Look up or insert a term, returning its term_id.
@@ -102,6 +114,7 @@ impl FulltextArena {
     /// Terms must be inserted in sorted order during the build phase.
     /// After building, use `term_id()` for read-only lookups.
     pub fn get_or_insert_term(&mut self, term: &str) -> u32 {
+        self.postings = std::sync::OnceLock::new();
         match self.terms.binary_search_by(|t| t.as_str().cmp(term)) {
             Ok(idx) => idx as u32,
             Err(idx) => {
@@ -116,6 +129,7 @@ impl FulltextArena {
     /// `bow` is the analyzed term frequencies: `(term_id, tf)` pairs,
     /// sorted by term_id. Call `get_or_insert_term()` first for each term.
     pub fn inc_string(&mut self, string_id: u32, bow: &[(u32, u16)]) {
+        self.postings = std::sync::OnceLock::new();
         let doc_len: u32 = bow.iter().map(|(_, tf)| *tf as u32).sum();
         self.docs
             .entry(string_id)
@@ -133,6 +147,7 @@ impl FulltextArena {
     ///
     /// Removes the entry entirely if triple_count reaches 0.
     pub fn dec_string(&mut self, string_id: u32) {
+        self.postings = std::sync::OnceLock::new();
         if let Some(doc) = self.docs.get_mut(&string_id) {
             doc.triple_count = doc.triple_count.saturating_sub(1);
             if doc.triple_count == 0 {
@@ -207,6 +222,7 @@ impl FulltextArena {
     /// Caller must ensure term_ids in `doc.terms` are valid for this arena's
     /// term dictionary.
     pub fn insert_doc_raw(&mut self, string_id: u32, doc: DocBoW) {
+        self.postings = std::sync::OnceLock::new();
         self.docs.insert(string_id, doc);
     }
 
@@ -365,6 +381,7 @@ impl FulltextArena {
             terms,
             docs,
             stats: CorpusStats { n, sum_dl, df },
+            postings: std::sync::OnceLock::new(),
         })
     }
 }
