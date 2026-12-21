@@ -21,7 +21,7 @@
 //! and uploads there holds a leaf at a time, never the tree.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 
 use super::branch::{BranchLeafEntry, DictBranch};
@@ -684,23 +684,20 @@ impl<'v> GroupPlan<'v> {
         })
     }
 
-    /// The leaves of `branch` that hold these groups' hashed values.
-    pub fn leaves(&self, branch: &DictBranch) -> BTreeSet<usize> {
-        self.group_leaves(branch)
-            .flat_map(|group| group.leaves)
-            .collect()
-    }
-
     /// The groups the write would take past the cap, each with whether it
-    /// holds hashed keys already, counting those it holds in the leaves
-    /// [`Self::leaves`] names, which `leaf` gives by index. Only each leaf's
-    /// keys in a group's hashed range are read, and none is copied.
-    pub fn fill<'l>(
+    /// holds hashed keys already, counting those it holds in the leaves its
+    /// groups' hashed ranges overlap, which `leaf` reads by index. They are
+    /// read in order, each once, and only the one being counted is held: a
+    /// write's groups may span nearly every leaf of a large tree. Only each
+    /// leaf's keys in a group's hashed range are read, and none is copied.
+    pub fn fill(
         &self,
         branch: &DictBranch,
-        leaf: impl Fn(usize) -> Option<&'l [u8]>,
+        mut leaf: impl FnMut(usize) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<(Vec<u8>, bool)>> {
-        let mut decoded: BTreeMap<usize, ReverseLeaf<'l>> = BTreeMap::new();
+        // Groups and leaves are both in order, so a leaf two groups share is
+        // the one just read.
+        let mut current: Option<(usize, Vec<u8>)> = None;
         let mut listed = Vec::new();
         for GroupLeaves {
             group,
@@ -712,27 +709,19 @@ impl<'v> GroupPlan<'v> {
         {
             let mut held = 0;
             for i in leaves {
-                let leaf = match decoded.entry(i) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        let bytes = leaf(i).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "reverse leaf {i} holding a group's hashed keys was not read"
-                                ),
-                            )
-                        })?;
-                        e.insert(ReverseLeaf::from_bytes(bytes)?)
-                    }
+                let bytes = match current.take() {
+                    Some((at, bytes)) if at == i => bytes,
+                    _ => leaf(i)?,
                 };
+                let read = ReverseLeaf::from_bytes(&bytes)?;
                 held += match &end {
-                    Some(end) => leaf.count_range(&start, end),
-                    None => leaf
+                    Some(end) => read.count_range(&start, end),
+                    None => read
                         .iter()
                         .filter(|(k, _)| k.as_ref() >= start.as_slice())
                         .count(),
                 };
+                current = Some((i, bytes));
             }
             if held + added > self.scheme.cap() {
                 listed.push((group.to_vec(), held > 0));
@@ -1774,14 +1763,16 @@ mod tests {
                 })
                 .collect();
             let plan = GroupPlan::new(self.branch.keys(), values.iter().map(|e| e.key.as_slice()));
-            let held: std::collections::HashMap<usize, Vec<u8>> = plan
-                .leaves(&self.branch)
-                .into_iter()
-                .map(|i| (i, self.leaf(i).unwrap()))
-                .collect();
+            // Counted as the indexer counts, a leaf at a time: each read
+            // once, in order.
+            let mut read: Vec<usize> = Vec::new();
             let listed = plan
-                .fill(&self.branch, |i| held.get(&i).map(Vec::as_slice))
+                .fill(&self.branch, |i| {
+                    read.push(i);
+                    self.leaf(i)
+                })
                 .unwrap();
+            assert!(read.windows(2).all(|w| w[0] < w[1]), "leaves read {read:?}");
             let mut branch = self.branch.clone();
             let entries = key_new_values(&mut branch, listed, values, |_| None).unwrap();
             let result =
