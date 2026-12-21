@@ -728,11 +728,11 @@ fn literal_value(val: &FlakeValue) -> Result<Option<LiteralValue>> {
         FlakeValue::Boolean(b) => LiteralValue::Boolean(*b),
         FlakeValue::Json(json) => LiteralValue::String(Arc::from(json.as_str())),
         FlakeValue::Null => return Ok(None),
-        FlakeValue::Vector(_) => {
-            return Err(FormatError::InvalidBinding(
-                "CONSTRUCT formatting does not support fluree:vector literals yet".to_string(),
-            ))
-        }
+        // RDF has no array literal: a vector's lexical form is its JSON array,
+        // as the SPARQL results formats write it, its datatype kept.
+        FlakeValue::Vector(v) => LiteralValue::String(Arc::from(
+            serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()),
+        )),
         // Invariant: a literal never holds a reference.
         FlakeValue::Ref(_) => {
             return Err(FormatError::InvalidBinding(
@@ -779,9 +779,8 @@ fn flake_value_to_ir_term(val: &FlakeValue) -> Result<Option<IrTerm>> {
         FlakeValue::DayTimeDuration(_) => Datatype::from_iri(xsd::DAY_TIME_DURATION),
         FlakeValue::Duration(_) => Datatype::from_iri(xsd::DURATION),
         FlakeValue::GeoPoint(_) => Datatype::from_iri(geo::WKT_LITERAL),
-        FlakeValue::Vector(_) | FlakeValue::Null | FlakeValue::Ref(_) => {
-            return literal_value(val).map(|_| None)
-        }
+        FlakeValue::Vector(_) => Datatype::from_iri(fluree_vocab::fluree::EMBEDDING_VECTOR),
+        FlakeValue::Null | FlakeValue::Ref(_) => return literal_value(val).map(|_| None),
         FlakeValue::TripleTerm(_) => {
             Datatype::from_iri(format!("{}tripleTerm", fluree_vocab::fluree::DB))
         }
@@ -814,6 +813,27 @@ mod tests {
             } => {
                 assert!(matches!(value, LiteralValue::String(s) if s.as_ref() == "hello"));
                 assert!(datatype.is_xsd_string());
+                assert!(language.is_none());
+            }
+            _ => panic!("Expected literal"),
+        }
+    }
+
+    #[test]
+    fn a_vector_is_a_literal_of_its_json_array() {
+        let v = FlakeValue::Vector(vec![1.0, -2.5].into());
+        let result = flake_value_to_ir_term(&v).unwrap().unwrap();
+        match result {
+            IrTerm::Literal {
+                value,
+                datatype,
+                language,
+            } => {
+                assert!(
+                    matches!(&value, LiteralValue::String(s) if s.as_ref() == "[1.0,-2.5]"),
+                    "{value:?}"
+                );
+                assert_eq!(datatype.as_iri(), fluree_vocab::fluree::EMBEDDING_VECTOR);
                 assert!(language.is_none());
             }
             _ => panic!("Expected literal"),

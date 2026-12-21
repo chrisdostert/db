@@ -403,6 +403,50 @@ async fn sparql_construct_default_format_yields_jsonld_graph() {
     );
 }
 
+/// A vector (`f:embeddingVector`, `@vector`) is a literal like any other to
+/// CONSTRUCT: its lexical form its JSON array, as the SPARQL results formats
+/// write it, its datatype kept. It was refused, so any CONSTRUCT reaching
+/// a node with an embedding failed whole.
+#[tokio::test]
+async fn sparql_construct_writes_a_vector_literal() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = support::genesis_ledger(&fluree, "it/construct-vector:main").await;
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": {"ex": "http://example.org/"},
+                "@graph": [{"@id": "ex:a", "ex:name": "A", "ex:embedding": {"@value": [0.5, -1.25], "@type": "@vector"}}]
+            }),
+        )
+        .await
+        .expect("insert")
+        .ledger;
+    let db = support::graphdb_from_ledger(&ledger);
+    let out = db
+        .query(&fluree)
+        .sparql("PREFIX ex: <http://example.org/> CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }")
+        .execute_formatted()
+        .await
+        .expect("a CONSTRUCT over a vector is answered");
+    let graph = out
+        .get("@graph")
+        .and_then(JsonValue::as_array)
+        .expect("a JSON-LD @graph");
+    let a = graph
+        .iter()
+        .find(|n| n["@id"] == "http://example.org/a" || n["@id"] == "ex:a")
+        .unwrap_or_else(|| panic!("ex:a in {out}"));
+    let embedding = &a["ex:embedding"];
+    let embedding = embedding.as_array().map_or(embedding, |v| &v[0]);
+    assert_eq!(embedding["@value"], json!("[0.5,-1.25]"), "{a}");
+    assert_eq!(
+        embedding["@type"],
+        json!("https://ns.flur.ee/db#embeddingVector"),
+        "{a}"
+    );
+}
+
 /// PR-W2 regression: a SPARQL CONSTRUCT whose template contains a blank node
 /// must instantiate a FRESH blank node per solution row — shared by every
 /// template triple within the row, distinct across rows. Before the fix,
