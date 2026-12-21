@@ -244,56 +244,63 @@ async fn upload_incremental_reverse_tree_core(
         }
     }
 
-    // 3. Pre-fetch the other leaves that will receive novelty.
-    let affected_indices = compute_affected_leaf_indices(&entries, &existing_branch.leaves);
-    for &idx in &affected_indices {
-        if let std::collections::hash_map::Entry::Vacant(slot) = prefetched.entry(idx) {
-            slot.insert(fetch(idx).await?);
-        }
-    }
-
-    // 4. CPU-bound CoW update in spawn_blocking.
+    // 3–5. The CoW update, streamed: the blocking task asks for each leaf it
+    // rewrites as it reaches it, and hands over each new leaf as it encodes
+    // it, uploaded at once. A leaf in and a leaf out are held, never the tree:
+    // new strings spread by hash over nearly every leaf of a tree that holds
+    // millions of them. Fetches and uploads stay one at a time, as before.
+    let (want_tx, mut want_rx) = tokio::sync::mpsc::channel::<usize>(1);
+    let (leaf_tx, leaf_rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(1);
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::channel::<fluree_db_binary_index::dict::builder::LeafArtifact>(1);
     let existing_branch_owned = existing_branch;
-    let tree_result = tokio::task::spawn_blocking(move || {
+    let mut task = tokio::task::spawn_blocking(move || {
+        let stopped = || std::io::Error::other("reverse tree update stopped");
         let mut fetch_leaf = |idx: usize| -> std::result::Result<Vec<u8>, std::io::Error> {
-            prefetched
-                .remove(&idx)
-                .ok_or_else(|| std::io::Error::other(format!("reverse leaf {idx} not prefetched")))
+            if let Some(bytes) = prefetched.remove(&idx) {
+                return Ok(bytes);
+            }
+            want_tx.blocking_send(idx).map_err(|_| stopped())?;
+            leaf_rx.recv().map_err(|_| stopped())?
         };
+        let mut emit = |leaf| out_tx.blocking_send(leaf).map_err(|_| stopped());
         if remove {
             let keys: Vec<Vec<u8>> = entries.into_iter().map(|e| e.key).collect();
-            fluree_db_binary_index::dict::incremental::remove_from_reverse_tree(
+            fluree_db_binary_index::dict::incremental::remove_from_reverse_tree_into(
                 &existing_branch_owned,
                 &keys,
                 format,
                 &mut fetch_leaf,
+                &mut emit,
             )
         } else {
-            fluree_db_binary_index::dict::incremental::update_reverse_tree(
+            fluree_db_binary_index::dict::incremental::update_reverse_tree_into(
                 &existing_branch_owned,
                 &entries,
                 fluree_db_binary_index::dict::builder::DEFAULT_TARGET_LEAF_BYTES,
                 format,
                 &mut fetch_leaf,
+                &mut emit,
             )
         }
-    })
-    .await
-    .map_err(|e| IndexerError::from_join("reverse tree task", e))?
-    .map_err(|e| IndexerError::StorageWrite(format!("incremental reverse tree: {e}")))?;
+    });
 
-    // 5. Async upload new leaf artifacts.
-    //
     // Use CID strings as the "address" placeholder fed into `finalize_branch`
     // since the CAS layer is content-addressed only — there is no distinct
     // storage address.
     let mut hash_to_address: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for leaf_art in &tree_result.new_leaves {
+    let upload = |leaf_art: fluree_db_binary_index::dict::builder::LeafArtifact| async move {
         let cid = content_store
             .put(kind, &leaf_art.bytes)
             .await
             .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+        Ok::<_, IndexerError>((cid, leaf_art))
+    };
+    let mut uploaded = |(cid, leaf_art): (
+        ContentId,
+        fluree_db_binary_index::dict::builder::LeafArtifact,
+    )| {
         let cid_str = cid.to_string();
         // Warm-on-write (co-located): seed the just-written reverse-dict leaf so
         // a reader resolving a newly-added IRI/string hits the cache instead of
@@ -305,8 +312,27 @@ async fn upload_incremental_reverse_tree_core(
             );
         }
         address_to_cid.insert(cid_str.clone(), cid);
-        hash_to_address.insert(leaf_art.hash.clone(), cid_str);
-    }
+        hash_to_address.insert(leaf_art.hash, cid_str);
+    };
+    let tree_result = loop {
+        tokio::select! {
+            Some(idx) = want_rx.recv() => {
+                let bytes = fetch(idx).await.map_err(|e| std::io::Error::other(e.to_string()));
+                // The task waits for this answer alone: never full.
+                let _ = leaf_tx.try_send(bytes);
+            }
+            Some(leaf_art) = out_rx.recv() => uploaded(upload(leaf_art).await?),
+            done = &mut task => {
+                // What the task handed over before it ended.
+                while let Ok(leaf_art) = out_rx.try_recv() {
+                    uploaded(upload(leaf_art).await?);
+                }
+                break done
+                    .map_err(|e| IndexerError::from_join("reverse tree task", e))?
+                    .map_err(|e| IndexerError::StorageWrite(format!("incremental reverse tree: {e}")))?;
+            }
+        }
+    };
 
     // 6. Finalize branch (replace pending:hash → real addresses).
     let (finalized_branch, finalized_bytes, _) =
@@ -349,41 +375,4 @@ async fn upload_incremental_reverse_tree_core(
         },
         replaced_cids,
     })
-}
-
-/// Compute which leaf indices in a reverse tree branch are affected by new entries.
-///
-/// Uses the same half-open interval logic as the internal `slice_entries_to_leaves`:
-/// leaf `i` owns keys in `[leaf[i].first_key, leaf[i+1].first_key)`, and the last
-/// leaf owns `[leaf[last].first_key, +∞)`.
-fn compute_affected_leaf_indices(
-    entries: &[fluree_db_binary_index::dict::reverse_leaf::ReverseEntry],
-    leaves: &[fluree_db_binary_index::dict::branch::BranchLeafEntry],
-) -> Vec<usize> {
-    let n = leaves.len();
-    if n == 0 || entries.is_empty() {
-        return Vec::new();
-    }
-
-    let mut affected = Vec::new();
-    let mut start = 0;
-
-    for i in 0..n {
-        if i == n - 1 {
-            // Last leaf: anything remaining goes here.
-            if start < entries.len() {
-                affected.push(i);
-            }
-        } else {
-            let next_key = &leaves[i + 1].first_key;
-            let end = start
-                + entries[start..].partition_point(|e| e.key.as_slice() < next_key.as_slice());
-            if end > start {
-                affected.push(i);
-            }
-            start = end;
-        }
-    }
-
-    affected
 }
