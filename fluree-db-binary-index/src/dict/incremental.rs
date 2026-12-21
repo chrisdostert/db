@@ -15,6 +15,10 @@
 //! their existing CAS addresses. Produces a new DTB1 branch with mixed
 //! old (real) and new (`pending:hash`) addresses — caller finalizes via
 //! [`super::builder::finalize_branch`] after CAS upload.
+//!
+//! The `_into` forms stream: each leaf is fetched as the update reaches it and
+//! each new leaf handed to a sink as it is encoded, so a caller that fetches
+//! and uploads there holds a leaf at a time, never the tree.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -320,7 +324,8 @@ pub struct IncrementalTreeResult {
     pub branch_bytes: Vec<u8>,
     /// SHA-256 hex hash of branch bytes.
     pub branch_hash: String,
-    /// New/modified leaf artifacts (need CAS upload).
+    /// New/modified leaf artifacts (need CAS upload); none from an `_into`
+    /// form, which hands each to its sink instead.
     pub new_leaves: Vec<LeafArtifact>,
     /// Indices of leaves in the original branch that were replaced.
     pub replaced_leaf_indices: Vec<usize>,
@@ -345,9 +350,42 @@ pub fn update_reverse_tree(
     format: LeafFormat,
     fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
 ) -> io::Result<IncrementalTreeResult> {
+    let mut new_leaves = Vec::new();
+    let mut result = update_reverse_tree_into(
+        existing_branch,
+        new_entries,
+        target_leaf_bytes,
+        format,
+        fetch_leaf,
+        &mut |leaf| {
+            new_leaves.push(leaf);
+            Ok(())
+        },
+    )?;
+    result.new_leaves = new_leaves;
+    Ok(result)
+}
+
+/// [`update_reverse_tree`], handing each new leaf to `emit` as it is encoded:
+/// the result's `new_leaves` is empty. Leaves are fetched and emitted in
+/// branch order, one at a time.
+pub fn update_reverse_tree_into(
+    existing_branch: &DictBranch,
+    new_entries: &[ReverseEntry],
+    target_leaf_bytes: usize,
+    format: LeafFormat,
+    fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
+) -> io::Result<IncrementalTreeResult> {
     // Empty branch: build from scratch using new entries only
     if existing_branch.leaves.is_empty() {
-        return build_fresh_tree(new_entries, target_leaf_bytes, format, existing_branch);
+        return build_fresh_tree(
+            new_entries,
+            target_leaf_bytes,
+            format,
+            existing_branch,
+            emit,
+        );
     }
 
     if new_entries.is_empty() {
@@ -358,8 +396,8 @@ pub fn update_reverse_tree(
     let slices = slice_entries_to_leaves(new_entries, &existing_branch.leaves);
 
     let mut branch_entries: Vec<BranchLeafEntry> = Vec::new();
-    let mut new_leaves: Vec<LeafArtifact> = Vec::new();
     let mut replaced_indices: Vec<usize> = Vec::new();
+    let mut emitted = 0usize;
 
     for (i, existing_leaf) in existing_branch.leaves.iter().enumerate() {
         let slice = slices[i];
@@ -382,11 +420,12 @@ pub fn update_reverse_tree(
                 let pieces = estimated_bytes.div_ceil(target_leaf_bytes).max(2);
                 for k in 0..pieces {
                     let piece = &merged[k * merged.len() / pieces..(k + 1) * merged.len() / pieces];
-                    branch_entries.push(encode_and_track(piece, format, &mut new_leaves));
+                    branch_entries.push(encode_and_emit(piece, format, emit)?);
+                    emitted += 1;
                 }
             } else {
-                let entry = encode_and_track(&merged, format, &mut new_leaves);
-                branch_entries.push(entry);
+                branch_entries.push(encode_and_emit(&merged, format, emit)?);
+                emitted += 1;
             }
 
             replaced_indices.push(i);
@@ -404,7 +443,7 @@ pub fn update_reverse_tree(
     tracing::debug!(
         total_leaves = existing_branch.leaves.len(),
         touched = replaced_indices.len(),
-        new_leaf_artifacts = new_leaves.len(),
+        new_leaf_artifacts = emitted,
         output_leaves = branch.leaves.len(),
         new_entries = new_entries.len(),
         "reverse tree update complete"
@@ -414,7 +453,7 @@ pub fn update_reverse_tree(
         branch,
         branch_bytes,
         branch_hash,
-        new_leaves,
+        new_leaves: vec![],
         replaced_leaf_indices: replaced_indices,
     })
 }
@@ -431,6 +470,25 @@ pub fn remove_from_reverse_tree(
     format: LeafFormat,
     fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
 ) -> io::Result<IncrementalTreeResult> {
+    let mut new_leaves = Vec::new();
+    let mut result =
+        remove_from_reverse_tree_into(existing_branch, keys, format, fetch_leaf, &mut |leaf| {
+            new_leaves.push(leaf);
+            Ok(())
+        })?;
+    result.new_leaves = new_leaves;
+    Ok(result)
+}
+
+/// [`remove_from_reverse_tree`], handing each new leaf to `emit` as it is
+/// encoded: the result's `new_leaves` is empty.
+pub fn remove_from_reverse_tree_into(
+    existing_branch: &DictBranch,
+    keys: &[Vec<u8>],
+    format: LeafFormat,
+    fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
+) -> io::Result<IncrementalTreeResult> {
     if keys.is_empty() || existing_branch.leaves.is_empty() {
         return Ok(unchanged_tree(existing_branch));
     }
@@ -445,7 +503,6 @@ pub fn remove_from_reverse_tree(
     let touched = touched_groups(existing_branch, keys);
 
     let mut branch_entries: Vec<BranchLeafEntry> = Vec::new();
-    let mut new_leaves: Vec<LeafArtifact> = Vec::new();
     let mut replaced_indices: Vec<usize> = Vec::new();
     // Each leaf read, by its place in the new branch, with the keys it keeps
     // under a touched group: all the pruning needs, and nothing when the
@@ -491,7 +548,7 @@ pub fn remove_from_reverse_tree(
             if !touched.is_empty() {
                 read.insert(branch_entries.len(), under_touched(&kept));
             }
-            branch_entries.push(encode_and_track(&kept, format, &mut new_leaves));
+            branch_entries.push(encode_and_emit(&kept, format, emit)?);
         }
         replaced_indices.push(i);
     }
@@ -508,7 +565,7 @@ pub fn remove_from_reverse_tree(
         branch,
         branch_bytes,
         branch_hash,
-        new_leaves,
+        new_leaves: vec![],
         replaced_leaf_indices: replaced_indices,
     })
 }
@@ -840,12 +897,12 @@ fn estimate_leaf_bytes(entries: &[ReverseEntry]) -> usize {
     8 + entries.len() * 4 + entries.iter().map(|e| 12 + e.key.len()).sum::<usize>()
 }
 
-/// Encode entries to a leaf in `format`, compute hash, add to artifacts, return branch entry.
-fn encode_and_track(
+/// Encode entries to a leaf in `format`, compute hash, hand it to `emit`, return branch entry.
+fn encode_and_emit(
     entries: &[ReverseEntry],
     format: LeafFormat,
-    artifacts: &mut Vec<LeafArtifact>,
-) -> BranchLeafEntry {
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
+) -> io::Result<BranchLeafEntry> {
     let leaf_bytes = format.encode(entries);
     let hash = fluree_db_core::sha256_hex(&leaf_bytes);
 
@@ -853,17 +910,18 @@ fn encode_and_track(
     let last_key = entries.last().unwrap().key.clone();
     let entry_count = entries.len() as u32;
 
-    artifacts.push(LeafArtifact {
-        hash: hash.clone(),
+    let address = format!("pending:{hash}");
+    emit(LeafArtifact {
+        hash,
         bytes: leaf_bytes,
-    });
+    })?;
 
-    BranchLeafEntry {
+    Ok(BranchLeafEntry {
         first_key,
         last_key,
         entry_count,
-        address: format!("pending:{hash}"),
-    }
+        address,
+    })
 }
 
 /// Build a fresh tree from entries (when existing branch is empty).
@@ -872,6 +930,7 @@ fn build_fresh_tree(
     target_leaf_bytes: usize,
     format: LeafFormat,
     existing_branch: &DictBranch,
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
 ) -> io::Result<IncrementalTreeResult> {
     let mut tree = super::builder::build_reverse_tree_as(
         entries.to_vec(),
@@ -880,12 +939,15 @@ fn build_fresh_tree(
         existing_branch.key_scheme,
     )?;
     tree.branch.raw_groups = existing_branch.raw_groups.clone();
+    for leaf in tree.leaves {
+        emit(leaf)?;
+    }
     let branch_bytes = tree.branch.encode();
     Ok(IncrementalTreeResult {
         branch_hash: fluree_db_core::sha256_hex(&branch_bytes),
         branch: tree.branch,
         branch_bytes,
-        new_leaves: tree.leaves,
+        new_leaves: vec![],
         replaced_leaf_indices: vec![],
     })
 }
@@ -1139,6 +1201,64 @@ mod tests {
         let leaf = ReverseLeaf::from_bytes(&result.new_leaves[0].bytes).unwrap();
         assert_eq!(leaf.lookup(b"hello"), Some(1));
         assert_eq!(leaf.lookup(b"world"), Some(2));
+    }
+
+    /// The streamed update holds a leaf at a time: each leaf it rewrites is
+    /// handed over before the next is fetched, and the tree it makes is the
+    /// one the collected update makes.
+    #[test]
+    fn a_streamed_update_hands_over_each_leaf_before_fetching_the_next() {
+        let entries: Vec<ReverseEntry> = (0..400)
+            .map(|i| make_reverse_entry(&format!("key_{:04}", i * 2), i))
+            .collect();
+        let built = build_reverse_tree(entries, 600).unwrap();
+        let leaf_bytes: Vec<Vec<u8>> = built.leaves.iter().map(|l| l.bytes.clone()).collect();
+        let mut branch = built.branch;
+        for (i, leaf) in branch.leaves.iter_mut().enumerate() {
+            leaf.address = format!("leaf_{i}");
+        }
+        assert!(branch.leaves.len() > 10, "{} leaves", branch.leaves.len());
+        // One new key between each pair: every leaf takes novelty.
+        let added: Vec<ReverseEntry> = (0..400)
+            .map(|i| make_reverse_entry(&format!("key_{:04}", i * 2 + 1), 1_000 + i))
+            .collect();
+
+        let held = std::cell::Cell::new(0usize);
+        let most = std::cell::Cell::new(0usize);
+        let mut emitted = Vec::new();
+        let streamed = update_reverse_tree_into(
+            &branch,
+            &added,
+            600,
+            LeafFormat::Plain,
+            &mut |idx| {
+                held.set(held.get() + 1);
+                most.set(most.get().max(held.get()));
+                Ok(leaf_bytes[idx].clone())
+            },
+            &mut |leaf| {
+                held.set(0);
+                emitted.push(leaf);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            most.get(),
+            1,
+            "a leaf fetched before the last was handed over"
+        );
+        assert_eq!(held.get(), 0);
+        assert!(streamed.new_leaves.is_empty());
+
+        let collected = update_reverse_tree(&branch, &added, 600, LeafFormat::Plain, &mut |idx| {
+            Ok(leaf_bytes[idx].clone())
+        })
+        .unwrap();
+        assert_eq!(streamed.branch_bytes, collected.branch_bytes);
+        let hashes =
+            |leaves: &[LeafArtifact]| leaves.iter().map(|l| l.hash.clone()).collect::<Vec<_>>();
+        assert_eq!(hashes(&emitted), hashes(&collected.new_leaves));
     }
 
     #[test]
