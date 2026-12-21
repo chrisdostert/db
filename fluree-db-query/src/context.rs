@@ -1730,6 +1730,25 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
+    /// Whether this scope's scans stamp their reference bindings as
+    /// `IriMatch` (namespace-neutral) rather than ledger-local `Sid`s: inside
+    /// a cross-ledger SERVICE body, and in a dataset that spans ledgers even
+    /// when one graph is active (a default graph beside another ledger's
+    /// named graph). Every binding producer that joins with scans in such a
+    /// scope must stamp too, or equal IRIs compare apart.
+    pub(crate) fn stamps_provenance(&self) -> bool {
+        match self.active_graphs() {
+            ActiveGraphs::Single => self.scan_provenance_ledger.is_some(),
+            ActiveGraphs::Many(graphs) => {
+                graphs.windows(2).any(|w| w[0].ledger_id != w[1].ledger_id)
+                    || self
+                        .dataset
+                        .as_ref()
+                        .is_some_and(|d| d.spans_multiple_ledgers())
+            }
+        }
+    }
+
     /// Get active graphs for scanning
     ///
     /// Returns `Single` when no dataset is present (callers should use `ctx.active_snapshot`),
