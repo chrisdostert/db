@@ -2493,7 +2493,18 @@ fn walk_predicate_overlay_ops(
                 Err(e) => {
                     translate_failed = true;
                     translate_fail_count = translate_fail_count.saturating_add(1);
-                    if translate_fail_count == 1 {
+                    // `Unsupported` is what the index cannot encode yet (a
+                    // language tag only novelty holds): the raw flake path
+                    // answers it, as the probes' own fallbacks do. Anything
+                    // else is a flake the overlay could not read.
+                    if translate_fail_count == 1 && e.kind() == std::io::ErrorKind::Unsupported {
+                        tracing::debug!(
+                            error = %e,
+                            s = %flake.s,
+                            p = %flake.p,
+                            "fast-path cursor: overlay flake not yet in the index; using the raw flake path"
+                        );
+                    } else if translate_fail_count == 1 {
                         tracing::warn!(
                             error = %e,
                             s = %flake.s,
