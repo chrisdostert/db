@@ -2154,6 +2154,25 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
+    /// The languages `(g_id, p_id)` has a full-text arena in, in the store
+    /// this context reads (as [`Self::fulltext_arena`] finds them), in order.
+    pub(crate) fn fulltext_lang_ids(&self, g_id: GraphId, p_id: u32) -> Vec<u16> {
+        let mut ids = if self.reads_query_store() {
+            self.fulltext_providers.map_or_else(Vec::new, |map| {
+                map.keys()
+                    .filter(|(g, p, _)| *g == g_id && *p == p_id)
+                    .map(|(_, _, lang_id)| *lang_id)
+                    .collect()
+            })
+        } else {
+            self.terms
+                .store()
+                .map_or_else(Vec::new, |store| store.fulltext_lang_ids(g_id, p_id))
+        };
+        ids.sort_unstable();
+        ids
+    }
+
     /// The language id of `"en"` in the store this context reads
     /// ([`Self::english_lang_id`] is the query's store's).
     pub(crate) fn fulltext_english_lang_id(&self) -> Option<u16> {

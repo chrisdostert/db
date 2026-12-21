@@ -388,19 +388,104 @@ fn analyze_and_dedup_query_with(analyzer: &Analyzer, query_text: &str) -> Vec<St
     terms
 }
 
+/// The most terms one prefix stands for: the most frequent of those it
+/// begins, as Lucene bounds a prefix query's rewrite.
+const PREFIX_TERMS: usize = 128;
+
+/// A query's words and its prefixes: a word ending in `*` (`aus*`) stands
+/// for every term that begins with it, tokenized and lowercased (a word
+/// being typed is no word to stem; [`query_stems`] also tries it as the
+/// language analyzes it, which folds what its stemmer folds, `ö` to `o`).
+fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
+    let mut words = String::new();
+    let mut prefixes = Vec::new();
+    for token in query_text.split_whitespace() {
+        match token.strip_suffix('*').filter(|t| !t.is_empty()) {
+            Some(prefix) => {
+                let mut parts = Analyzer::shared(Language::Unknown).analyze_to_strings(prefix);
+                // Its last part is the one typed so far; any before it are words.
+                if let Some(last) = parts.pop() {
+                    prefixes.push(last);
+                }
+                for part in parts {
+                    words.push_str(&part);
+                    words.push(' ');
+                }
+            }
+            None => {
+                words.push_str(token);
+                words.push(' ');
+            }
+        }
+    }
+    (words, prefixes)
+}
+
+/// The query's terms: its words analyzed, and each prefix's terms, those of
+/// the arena and those only novelty holds, the most frequent first.
+fn query_stems(
+    analyzer: &Analyzer,
+    arena: &FulltextArena,
+    delta: Option<&NoveltyFulltextDelta>,
+    query_text: &str,
+) -> Vec<String> {
+    let (words, prefixes) = words_and_prefixes(query_text);
+    let mut stems = analyze_and_dedup_query_with(analyzer, &words);
+    for prefix in prefixes {
+        // As typed, and as the language analyzes it.
+        let mut forms = vec![prefix.clone()];
+        forms.extend(
+            analyzer
+                .analyze_to_strings(&prefix)
+                .into_iter()
+                .filter(|f| *f != prefix),
+        );
+        let mut terms: Vec<(i64, &str)> = Vec::new();
+        for form in &forms {
+            terms.extend(arena.terms_with_prefix(form).map(|id| {
+                (
+                    arena.stats().df[id as usize] as i64,
+                    arena.terms()[id as usize].as_str(),
+                )
+            }));
+            if let Some(d) = delta {
+                terms.extend(
+                    d.delta_df
+                        .iter()
+                        .filter(|(t, df)| {
+                            t.starts_with(form.as_str()) && **df > 0 && arena.term_id(t).is_none()
+                        })
+                        .map(|(t, df)| (*df, t.as_str())),
+                );
+            }
+        }
+        terms.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        terms.dedup_by(|a, b| a.1 == b.1);
+        stems.extend(
+            terms
+                .into_iter()
+                .take(PREFIX_TERMS)
+                .map(|(_, t)| t.to_string()),
+        );
+    }
+    stems.sort();
+    stems.dedup();
+    stems
+}
+
 // =============================================================================
 // Prepared per-query scoring
 // =============================================================================
 
 /// One analyzed query stem with its precomputed scoring inputs.
-struct PreparedTerm {
+pub(crate) struct PreparedTerm {
     /// The analyzed stem — used to probe novelty-doc term freqs.
     stem: String,
     /// Arena term id, if the stem is indexed — used to probe DocBoW.
-    arena_term_id: Option<u32>,
+    pub(crate) arena_term_id: Option<u32>,
     /// Effective-IDF weight: `ln((N' - df' + 0.5) / (df' + 0.5) + 1)`,
     /// where `N'`/`df'` are arena stats merged with the novelty delta.
-    idf: f64,
+    pub(crate) idf: f64,
 }
 
 /// Query-invariant scoring state for one `(arena bucket, query string)` pair.
@@ -410,16 +495,16 @@ struct PreparedTerm {
 /// weights, effective corpus stats — depends only on the bucket and the
 /// query string. Computed once and cached (`PREPARED_CACHE`), so scoring a
 /// row reduces to a `doc_bow` probe plus one binary search per query term.
-struct PreparedFulltextQuery {
+pub(crate) struct PreparedFulltextQuery {
     /// Bucket language — needed again only on the fallback path where an
     /// unindexed document's text must be analyzed per row.
-    language: Language,
+    pub(crate) language: Language,
     /// One entry per distinct query stem, in sorted stem order (the order
     /// the analyze+dedup produces, so score accumulation matches the
     /// unprepared reference formula term-for-term).
-    terms: Vec<PreparedTerm>,
+    pub(crate) terms: Vec<PreparedTerm>,
     /// Effective average document length (arena + novelty delta).
-    avgdl: f64,
+    pub(crate) avgdl: f64,
 }
 
 impl PreparedFulltextQuery {
@@ -461,7 +546,7 @@ impl PreparedFulltextQuery {
 
     /// Score an indexed doc from its arena BoW — no text analysis, no
     /// string hashing: one `u32` binary search per query term.
-    fn score_indexed(&self, doc_bow: &DocBoW) -> f64 {
+    pub(crate) fn score_indexed(&self, doc_bow: &DocBoW) -> f64 {
         let dl = doc_bow.doc_len as f64;
         let mut score = 0.0;
         for term in &self.terms {
@@ -478,7 +563,11 @@ impl PreparedFulltextQuery {
     }
 
     /// Score an unindexed (novelty/decoded) doc from analyzed term freqs.
-    fn score_novelty_doc(&self, doc_term_freqs: &HashMap<String, u32>, doc_len: u32) -> f64 {
+    pub(crate) fn score_novelty_doc(
+        &self,
+        doc_term_freqs: &HashMap<String, u32>,
+        doc_len: u32,
+    ) -> f64 {
         let dl = doc_len as f64;
         let mut score = 0.0;
         for term in &self.terms {
@@ -530,7 +619,7 @@ thread_local! {
 
 /// Get (or compute and cache) the prepared scoring state for one arena
 /// bucket and query string.
-fn get_or_prepare(
+pub(crate) fn get_or_prepare(
     ctx: &ExecutionContext<'_>,
     arena: &FulltextArena,
     g_id: fluree_db_core::GraphId,
@@ -545,8 +634,13 @@ fn get_or_prepare(
             .and_then(|s| s.resolve_language_tag(lang_id))
             .unwrap_or_else(|| "en".to_string());
         let language = Language::from_bcp47(&bucket_tag);
-        let stems = analyze_and_dedup_query_with(Analyzer::shared(language), query_str);
         let delta = get_or_build_delta(ctx, g_id, p_id, lang_id);
+        let stems = query_stems(
+            Analyzer::shared(language),
+            arena,
+            delta.as_deref(),
+            query_str,
+        );
         Arc::new(PreparedFulltextQuery::compute(
             arena,
             delta.as_deref(),

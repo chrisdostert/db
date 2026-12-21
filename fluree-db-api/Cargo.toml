@@ -653,6 +653,12 @@ required-features = ["shacl"]
 name = "it_bm25_sync_scoping"
 path = "tests/it_bm25_sync_scoping.rs"
 
+# Own test binary: toggles the process-global fast-path kill switch and
+# asserts, by its captured event, that the top-k fulltext fast path served.
+[[test]]
+name = "it_fulltext_topk"
+path = "tests/it_fulltext_topk.rs"
+
 # Standalone (not in grp_misc): its process-scoped tracing capture + the
 # process-global callsite-interest cache require being the only test in its
 # process to avoid parallel-interleaving flake. Same convention as the span-

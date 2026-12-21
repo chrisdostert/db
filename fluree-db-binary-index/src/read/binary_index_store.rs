@@ -3946,6 +3946,17 @@ impl BinaryIndexStore {
             .get(&(p_id, lang_id))
     }
 
+    /// The languages `(g_id, p_id)` has a full-text arena in.
+    pub fn fulltext_lang_ids(&self, g_id: GraphId, p_id: u32) -> Vec<u16> {
+        self.graph_indexes.get(&g_id).map_or_else(Vec::new, |gi| {
+            gi.fulltext
+                .keys()
+                .filter(|(p, _)| *p == p_id)
+                .map(|(_, lang_id)| *lang_id)
+                .collect()
+        })
+    }
+
     /// Returns the IRI prefix for a namespace code.
     pub fn namespace_prefix(&self, ns_code: u16) -> io::Result<String> {
         self.dicts

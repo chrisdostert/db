@@ -48,6 +48,7 @@ pub mod exists;
 pub mod explain;
 pub(crate) mod fast_count;
 pub(crate) mod fast_exists_join_count_distinct_object;
+pub(crate) mod fast_fulltext_topk;
 pub(crate) mod fast_group_count_firsts;
 pub(crate) mod fast_label_regex_type;
 pub(crate) mod fast_lead_walk;

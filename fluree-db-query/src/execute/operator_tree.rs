@@ -3163,6 +3163,19 @@ fn build_operator_tree_inner(
         }
     }
 
+    // Fast-path: top-k fulltext search (`bind ?score fulltext(?o, "q")` over
+    // one predicate in one language, ranked and limited), served from the
+    // language arena's postings (Block-Max WAND) instead of scoring every row.
+    if enable_fused_fast_paths {
+        if let Some(spec) = crate::fast_fulltext_topk::detect_fulltext_topk(query) {
+            let fallback = build_operator_tree_inner(query, stats.clone(), false, planning)?;
+            return Ok(crate::fast_fulltext_topk::fulltext_topk_operator(
+                spec,
+                Some(fallback),
+            ));
+        }
+    }
+
     // Fast-path: flat-rank vector scoring (`bind ?score dotProduct(?vec, C)`
     // over a single vector predicate, optional threshold/order/limit), served
     // by a direct scan of the packed f32 vector arena instead of driving
