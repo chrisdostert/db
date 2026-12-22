@@ -330,8 +330,10 @@ pub struct FullTextDefaults {
     /// plain-string values on configured properties. `None` falls back to
     /// English at resolution time.
     pub default_language: Option<String>,
-    /// `f:property` — one entry per property to full-text index.
-    pub properties: Vec<FullTextProperty>,
+    /// `f:property` — one entry per property to full-text index. Shared: a
+    /// view's effective config is resolved for each query, and a ledger may
+    /// index hundreds.
+    pub properties: std::sync::Arc<[FullTextProperty]>,
     /// Override control for this setting group; `None` when it names none.
     pub override_control: Option<OverrideControl>,
 }

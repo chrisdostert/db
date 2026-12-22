@@ -981,7 +981,7 @@ pub fn configured_fulltext_properties_for_indexer(
         .map(|ft| ft.properties.iter().map(|p| p.target.as_str()).collect())
         .unwrap_or_default();
     if let Some(ref ft) = config.full_text {
-        for prop in &ft.properties {
+        for prop in ft.properties.iter() {
             out.push(ConfiguredFulltextProperty {
                 scope: ConfiguredFulltextScope::AnyGraph,
                 property_iri: prop.target.clone(),
@@ -1561,8 +1561,8 @@ impl MergeableGroup for FullTextDefaults {
     /// Duplicate `target` IRIs resolve to a single entry with per-graph winning,
     /// which leaves room for future per-property knobs (language, boost, …).
     fn merge_over(&self, base: &Self) -> Self {
-        let mut properties = base.properties.clone();
-        for entry in &self.properties {
+        let mut properties = base.properties.to_vec();
+        for entry in self.properties.iter() {
             if let Some(slot) = properties.iter_mut().find(|p| p.target == entry.target) {
                 *slot = entry.clone();
             } else {
@@ -1574,7 +1574,7 @@ impl MergeableGroup for FullTextDefaults {
                 .default_language
                 .clone()
                 .or(base.default_language.clone()),
-            properties,
+            properties: properties.into(),
             override_control: OverrideControl::merge_per_graph(
                 base.override_control.as_ref(),
                 self.override_control.as_ref(),
@@ -2701,7 +2701,7 @@ async fn read_fulltext_fields(
 
     Ok(FullTextDefaults {
         default_language,
-        properties,
+        properties: properties.into(),
         override_control,
     })
 }
