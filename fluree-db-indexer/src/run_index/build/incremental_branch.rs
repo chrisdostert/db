@@ -907,22 +907,56 @@ mod parity_tests {
         let branch0 = build_branch_bytes(RunSortOrder::Spot, 0, &leaves);
 
         // t=2: retract one value, so the leaf gets history (a sidecar).
-        let (meta1, blobs1) = run_mode(&branch0, &[rec(5, 1, 5, 2)], &[0u8], &config, &leaf_map, &sidecar_map, DrainMode::Serial);
+        let (meta1, blobs1) = run_mode(
+            &branch0,
+            &[rec(5, 1, 5, 2)],
+            &[0u8],
+            &config,
+            &leaf_map,
+            &sidecar_map,
+            DrainMode::Serial,
+        );
         for b in blobs1 {
             leaf_map.insert(b.info.leaf_cid.clone(), b.info.leaf_bytes);
             if let (Some(cid), Some(bytes)) = (b.info.sidecar_cid, b.info.sidecar_bytes) {
                 sidecar_map.insert(cid, bytes);
             }
         }
-        assert!(meta1.leaf_entries.iter().any(|l| l.sidecar_cid.is_some()), "the retraction is history");
+        assert!(
+            meta1.leaf_entries.iter().any(|l| l.sidecar_cid.is_some()),
+            "the retraction is history"
+        );
 
         // t=3: a new fact in the same leaf, which supersedes nothing.
-        let (meta2, _) = run_mode(&meta1.branch_bytes, &[rec(20, 2, 7, 3)], &[1u8], &config, &leaf_map, &sidecar_map, DrainMode::Serial);
-        let live: std::collections::HashSet<&ContentId> = meta2.leaf_entries.iter().filter_map(|l| l.sidecar_cid.as_ref()).collect();
-        let deleted: Vec<&ContentId> = meta2.replaced_sidecar_cids.iter().filter(|c| live.contains(c)).collect();
-        assert!(deleted.is_empty(), "sidecars the new branch still names were queued for GC: {deleted:?}");
-        let live: std::collections::HashSet<&ContentId> = meta2.leaf_entries.iter().map(|l| &l.leaf_cid).collect();
-        assert!(!meta2.replaced_leaf_cids.iter().any(|c| live.contains(c)), "a leaf the new branch still names was queued for GC");
+        let (meta2, _) = run_mode(
+            &meta1.branch_bytes,
+            &[rec(20, 2, 7, 3)],
+            &[1u8],
+            &config,
+            &leaf_map,
+            &sidecar_map,
+            DrainMode::Serial,
+        );
+        let live: std::collections::HashSet<&ContentId> = meta2
+            .leaf_entries
+            .iter()
+            .filter_map(|l| l.sidecar_cid.as_ref())
+            .collect();
+        let deleted: Vec<&ContentId> = meta2
+            .replaced_sidecar_cids
+            .iter()
+            .filter(|c| live.contains(c))
+            .collect();
+        assert!(
+            deleted.is_empty(),
+            "sidecars the new branch still names were queued for GC: {deleted:?}"
+        );
+        let live: std::collections::HashSet<&ContentId> =
+            meta2.leaf_entries.iter().map(|l| &l.leaf_cid).collect();
+        assert!(
+            !meta2.replaced_leaf_cids.iter().any(|c| live.contains(c)),
+            "a leaf the new branch still names was queued for GC"
+        );
     }
 
     /// Novelty handed to a branch with no leaves is an error: there is no leaf

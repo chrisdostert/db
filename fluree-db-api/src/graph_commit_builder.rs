@@ -25,7 +25,9 @@ use crate::graph::Graph;
 use crate::ledger_view::CommitRef;
 use crate::{ApiError, Result};
 use fluree_db_core::commit::codec::read_commit;
-use fluree_db_core::{ContentId, ContentStore, FlakeValue, OverlayProvider, Tracker};
+use fluree_db_core::{
+    ContentId, ContentStore, FlakeValue, NamespaceTable, OverlayProvider, Sid, Tracker,
+};
 use fluree_db_novelty::Commit;
 use fluree_db_query::QueryPolicyEnforcer;
 use fluree_graph_json_ld::ParsedContext;
@@ -212,6 +214,27 @@ fn serialize_prefixes<S: Serializer>(
     }))
 }
 
+/// A triple a commit asserted or retracted, by its full IRIs: see
+/// [`CommitBuilder::touched`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchedTriple {
+    pub s: Arc<str>,
+    pub p: Arc<str>,
+    /// The object, where it is a node.
+    pub o: Option<Arc<str>>,
+    /// Asserted, not retracted.
+    pub asserted: bool,
+}
+
+/// A commit fetched and decoded, and what its IRIs are read with.
+struct ReadCommit {
+    id: ContentId,
+    /// The size of its blob, in bytes.
+    size: usize,
+    commit: Commit,
+    namespaces: Arc<NamespaceTable>,
+}
+
 // ============================================================================
 // Builder
 // ============================================================================
@@ -301,7 +324,68 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
     }
 
     /// Execute: fetch the commit blob, decode it, resolve IRIs, return detail.
-    pub async fn execute(self) -> Result<CommitDetail> {
+    pub async fn execute(mut self) -> Result<CommitDetail> {
+        // IRI compactor: user-supplied context, or namespace-derived prefixes
+        // only. The ledger's stored default context is no longer auto-applied
+        // here — callers that want it must pass it via `context(...)`.
+        let context = self.user_context.take();
+        let read = self.read().await?;
+        let compactor = match &context {
+            Some(ctx) => IriCompactor::new(read.namespaces, ctx),
+            None => IriCompactor::from_namespaces(read.namespaces),
+        };
+        build_commit_detail(&read.commit, &read.id, read.size, &compactor)
+    }
+
+    /// Which triples the commit asserted or retracted in the default graph:
+    /// each one's subject and predicate, and its object where that is a node,
+    /// as full IRIs. For a caller that asks what a commit touched, which
+    /// needs no value written out as [`Self::execute`] does.
+    pub async fn touched(self) -> Result<Vec<TouchedTriple>> {
+        let read = self.read().await?;
+        let compactor = IriCompactor::from_namespaces(read.namespaces);
+        // A commit names few predicates, and a subject's triples together.
+        let mut predicates: HashMap<&Sid, Arc<str>> = HashMap::new();
+        let mut subject: Option<(&Sid, Arc<str>)> = None;
+        let decode = |sid: &Sid| {
+            compactor
+                .decode_sid_shared(sid)
+                .map_err(|e| ApiError::internal(format!("Failed to resolve commit IRI: {e}")))
+        };
+        let mut touched = Vec::with_capacity(read.commit.flakes.len());
+        for flake in read.commit.flakes.iter().filter(|f| f.g.is_none()) {
+            let s = match &subject {
+                Some((sid, iri)) if **sid == flake.s => Arc::clone(iri),
+                _ => {
+                    let iri = decode(&flake.s)?;
+                    subject = Some((&flake.s, Arc::clone(&iri)));
+                    iri
+                }
+            };
+            let p = match predicates.get(&flake.p) {
+                Some(iri) => Arc::clone(iri),
+                None => {
+                    let iri = decode(&flake.p)?;
+                    predicates.insert(&flake.p, Arc::clone(&iri));
+                    iri
+                }
+            };
+            let o = match &flake.o {
+                FlakeValue::Ref(sid) => Some(decode(sid)?),
+                _ => None,
+            };
+            touched.push(TouchedTriple {
+                s,
+                p,
+                o,
+                asserted: flake.op,
+            });
+        }
+        Ok(touched)
+    }
+
+    /// Fetch and decode the commit, its flakes those the governance allows.
+    async fn read(self) -> Result<ReadCommit> {
         // 1. Load the ledger to get namespace_codes for IRI resolution. A
         // commit belongs to the whole ledger, so a graph or pin in the handle's
         // address does not narrow it.
@@ -313,17 +397,7 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
         // 2. Resolve commit reference to a full CID
         let commit_id = snapshot.resolve_commit(self.commit_ref).await?;
 
-        // 3. Build IRI compactor: user-supplied context, or namespace-derived
-        //    prefixes only. The ledger's stored default context is no longer
-        //    auto-applied here — callers that want it must pass it via
-        //    `with_context(...)` on the builder.
-        let compactor = if let Some(ctx) = &self.user_context {
-            IriCompactor::new(namespace_codes, ctx)
-        } else {
-            IriCompactor::from_namespaces(namespace_codes)
-        };
-
-        // 4. Fetch commit blob from content-addressed storage
+        // 3. Fetch commit blob from content-addressed storage
         let content_store = self
             .graph
             .fluree
@@ -339,11 +413,11 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
         })?;
         let blob_size = blob.len();
 
-        // 5. Decode the commit
+        // 4. Decode the commit
         let mut commit = read_commit(&blob)
             .map_err(|e| ApiError::internal(format!("Failed to decode commit {commit_id}: {e}")))?;
 
-        // 6. Apply policy filtering when governance or identity/class is supplied.
+        // 5. Apply policy filtering when governance or identity/class is supplied.
         //    Calls policy_builder and enforcer directly to preserve ApiError
         //    variants (query vs internal) instead of losing them through
         //    BlockFetchError's stringified intermediary.
@@ -386,8 +460,12 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
             }
         }
 
-        // 7. Build the response
-        build_commit_detail(&commit, &commit_id, blob_size, &compactor)
+        Ok(ReadCommit {
+            id: commit_id,
+            size: blob_size,
+            commit,
+            namespaces: namespace_codes,
+        })
     }
 }
 

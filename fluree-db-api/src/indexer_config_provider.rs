@@ -26,14 +26,16 @@ use fluree_db_nameservice::NameServiceLookup;
 
 use crate::StorageBackend;
 
-/// Provider backed by this connection's storage + nameservice. Loads the
-/// target ledger on each call and resolves its indexing config against the
-/// current state. Failures log + return the default — a bad config read
-/// should never block indexing.
+/// Provider backed by this connection's storage + nameservice. Resolves the
+/// ledger's indexing config against the state this process holds, or, where it
+/// holds none as new as the record, against one loaded for the call. Failures
+/// log + return the default — a bad config read should never block indexing.
 pub(crate) struct ApiLedgerConfigProvider {
     pub(crate) backend: StorageBackend,
     pub(crate) nameservice: Arc<dyn NameServiceLookup>,
     pub(crate) leaflet_cache: Arc<fluree_db_binary_index::LeafletCache>,
+    /// The ledgers this process holds; empty for an indexer apart.
+    pub(crate) held: crate::indexer_warm_cache::LedgerManagerCell,
 }
 
 impl std::fmt::Debug for ApiLedgerConfigProvider {
@@ -43,6 +45,52 @@ impl std::fmt::Debug for ApiLedgerConfigProvider {
 }
 
 impl ApiLedgerConfigProvider {
+    /// The config as the ledger this process holds has it, if it holds every
+    /// commit of `record`: read once per change of the config graph
+    /// (`Novelty::config_write_t`), where a load reads the index root and
+    /// replays every unindexed commit at each build.
+    async fn resolve_held(
+        &self,
+        record: &fluree_db_nameservice::NsRecord,
+    ) -> Result<Option<LedgerIndexingConfig>, String> {
+        let Some(manager) = self.held.get() else {
+            return Ok(None);
+        };
+        let Some(handle) = manager.get_loaded_handle(&record.ledger_id).await else {
+            return Ok(None);
+        };
+        // A ledger dropped and created again under its name is another one.
+        if handle.is_other_activation(record).await {
+            return Ok(None);
+        }
+        // Waits for a commit under way: one published is in the state.
+        let view = handle.snapshot().await;
+        if view.t < record.commit_t {
+            return Ok(None);
+        }
+        let key = view.novelty.config_write_t;
+        let config = match handle.config_cache_get(key).await {
+            Some(config) => config,
+            None => {
+                let config = crate::config_resolver::resolve_ledger_config(
+                    &view.snapshot,
+                    view.novelty.as_ref(),
+                    view.t,
+                )
+                .await
+                .map_err(|e| format!("resolve_ledger_config: {e}"))?
+                .map(Arc::new);
+                handle.config_cache_put(key, config.clone()).await;
+                config
+            }
+        };
+        Ok(Some(
+            config
+                .map(|c| crate::config_resolver::indexing_config_for_indexer(&c))
+                .unwrap_or_default(),
+        ))
+    }
+
     async fn resolve(&self, ledger_id: &str) -> Result<LedgerIndexingConfig, String> {
         // 0. Envelope-only short-circuit.
         //
@@ -79,6 +127,9 @@ impl ApiLedgerConfigProvider {
             .await
             .map_err(|e| format!("nameservice lookup: {e}"))?;
         if let Some(record) = &record {
+            if let Some(config) = self.resolve_held(record).await? {
+                return Ok(config);
+            }
             if let Some(head_id) = record.commit_head_id.as_ref() {
                 let cs = if record.source_branch.is_some() {
                     let branched = fluree_db_nameservice::build_branched_store(

@@ -213,7 +213,7 @@ pub use garbage::{
 };
 pub use graph::Graph;
 pub use graph_commit_builder::{
-    CommitBuilder, CommitDetail, ResolvedFlake, ResolvedTriple, ResolvedValue,
+    CommitBuilder, CommitDetail, ResolvedFlake, ResolvedTriple, ResolvedValue, TouchedTriple,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use graph_import::graph_import_target;
@@ -3811,6 +3811,7 @@ impl FlureeBuilder {
                 backend: backend.clone(),
                 nameservice: ns_for_provider,
                 leaflet_cache: Arc::new(fluree_db_binary_index::LeafletCache::with_max_mb(64)),
+                held: Arc::clone(ledger_manager_cell),
             }) as Arc<dyn fluree_db_indexer::LedgerConfigProvider>;
             // Warm-on-write (co-located only): let the background build seed the
             // query server's shared read cache with the leaflets it just wrote.
@@ -4857,6 +4858,10 @@ impl Fluree {
             backend: self.backend.clone(),
             nameservice: self.nameservice_mode.as_arc_reader(),
             leaflet_cache: Arc::clone(&self.leaflet_cache),
+            held: Arc::new(match &self.ledger_manager {
+                Some(manager) => std::sync::OnceLock::from(Arc::clone(manager)),
+                None => std::sync::OnceLock::new(),
+            }),
         })
     }
 

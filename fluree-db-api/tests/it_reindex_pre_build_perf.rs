@@ -565,3 +565,42 @@ async fn config_provider_reads_no_commit_the_index_covers() {
         "ex:title, configured at t=4, read without commit 2"
     );
 }
+
+/// A ledger this process holds answers for its own config: no commit is read
+/// back for it, and a config written after an answer is in the next one.
+#[tokio::test]
+async fn config_provider_answers_from_the_ledger_held() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/provider-held:main";
+    let ledger = seed_no_config_commits(&fluree, ledger_id, 3).await;
+    let provider = fluree.ledger_config_provider();
+    // Held from here on.
+    fluree.ledger_cached(ledger_id).await.expect("hold it");
+    let before = provider.indexing_config(ledger_id).await;
+    assert!(before.fulltext_properties.is_empty());
+
+    let _ledger = write_fulltext_config(&fluree, ledger, ledger_id).await;
+    let held = fluree.ledger_cached(ledger_id).await.expect("held");
+    held.snapshot().await;
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .expect("ns lookup")
+        .expect("ns record");
+    assert_eq!(held.t().await, record.commit_t, "holds the config commit");
+    // With its commits gone, nothing but the state held can answer.
+    let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
+    let mut next = record.commit_head_id.clone();
+    while let Some(id) = next {
+        let commit = load_commit_by_id(cs.as_ref(), &id).await.expect("commit");
+        cs.release(&id).await.expect("drop it");
+        next = commit.parents.first().cloned();
+    }
+    let config = provider.indexing_config(ledger_id).await;
+    assert_eq!(
+        config.fulltext_properties.len(),
+        1,
+        "ex:title, configured since the first answer"
+    );
+}

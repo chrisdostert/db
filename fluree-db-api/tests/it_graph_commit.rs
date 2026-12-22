@@ -517,3 +517,84 @@ async fn transact_through_time_pinned_graph_is_refused() {
     let head = fluree.ledger(ledger_id).await.expect("load").t();
     assert_eq!(head, t2);
 }
+
+/// `touched` names what `execute` lists of the default graph: each triple's
+/// subject and predicate, its object where that is a node, asserted or
+/// retracted alike.
+#[tokio::test]
+async fn touched_names_the_triples_execute_lists() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/graph-commit-touched:main";
+    fluree
+        .create_ledger(ledger_id)
+        .await
+        .expect("create ledger");
+    let write = |sparql: &'static str| {
+        let fluree = &fluree;
+        async move {
+            fluree
+                .graph(ledger_id)
+                .transact()
+                .sparql_update(sparql)
+                .commit()
+                .await
+                .expect("write")
+                .receipt
+                .t
+        }
+    };
+    write(
+        "INSERT DATA { <http://x.example/a> <http://x.example/knows> <http://y.example/b> ; \
+         <http://x.example/age> 3 ; <http://x.example/name> \"A\"@en . \
+         <http://y.example/b> <http://x.example/name> \"B\" . \
+         GRAPH <http://x.example/g> { <http://x.example/c> <http://x.example/name> \"C\" } }",
+    )
+    .await;
+    let t = write(
+        "DELETE { ?s <http://x.example/age> ?o } \
+         INSERT { ?s <http://x.example/knows> <http://x.example/c> } \
+         WHERE { ?s <http://x.example/age> ?o }",
+    )
+    .await;
+
+    for t in [t - 1, t] {
+        let detail = fluree
+            .graph(ledger_id)
+            .commit_t(t)
+            .execute()
+            .await
+            .expect("execute");
+        let mut listed: Vec<_> = detail
+            .flakes
+            .into_iter()
+            .filter(|f| f.graph.is_none())
+            .map(|f| {
+                let o = match (f.dt.as_str(), f.o) {
+                    ("@id", fluree_db_api::ResolvedValue::String(iri)) => Some(iri),
+                    _ => None,
+                };
+                (f.s, f.p, o, f.op)
+            })
+            .collect();
+        let mut touched: Vec<_> = fluree
+            .graph(ledger_id)
+            .commit_t(t)
+            .touched()
+            .await
+            .expect("touched")
+            .into_iter()
+            .map(|c| {
+                (
+                    c.s.to_string(),
+                    c.p.to_string(),
+                    c.o.map(|o| o.to_string()),
+                    c.asserted,
+                )
+            })
+            .collect();
+        listed.sort();
+        touched.sort();
+        assert!(!touched.is_empty());
+        assert_eq!(touched, listed);
+    }
+}
