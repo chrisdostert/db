@@ -2350,6 +2350,18 @@ impl LedgerManager {
         }
     }
 
+    /// The ledger `record` names as held here, if every commit of the record
+    /// is in it: what a load would answer, without reading the index root and
+    /// replaying every unindexed commit. Waits for a commit under way: one
+    /// published is in the state.
+    pub(crate) async fn held_as_of(&self, record: &NsRecord) -> Option<(LedgerHandle, LedgerView)> {
+        let handle = self.get_loaded_handle(&record.ledger_id).await?;
+        let view = handle.snapshot().await;
+        // A ledger dropped and created again under its name is another one.
+        let held = !other_activation(view.ns_record.as_ref(), record) && view.t >= record.commit_t;
+        held.then_some((handle, view))
+    }
+
     /// Get cached handle or load from nameservice
     ///
     /// Uses single-flight pattern: concurrent requests for same ledger ID

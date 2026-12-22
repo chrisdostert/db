@@ -240,6 +240,100 @@ async fn vector_sync_indexes_new_documents() {
     assert_eq!(idx.len(), 3, "loaded index should have 3 vectors");
 }
 
+/// A sync reads what changed, not the ledger: one held is not loaded again,
+/// and the index it leaves is the one a rebuild makes, whether a document
+/// came, changed or went.
+#[tokio::test]
+async fn vector_sync_reads_what_changed_from_the_ledger_held() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "vector/held:main";
+    let doc = |id: &str, v: [f64; 3]| json!({ "@id": id, "ex:embedding": { "@value": v, "@type": "@vector" } });
+    let graph = |docs: Vec<serde_json::Value>| json!({ "@context": { "ex": "http://example.org/" }, "@graph": docs });
+    let ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    let docs = ["ex:a", "ex:b", "ex:c"].map(|id| doc(id, [0.5, 0.5, 0.0]));
+    fluree.insert(ledger, &graph(docs.to_vec())).await.unwrap();
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let query = json!({
+        "@context": { "ex": "http://example.org/" },
+        "where": [{ "@id": "?x", "ex:embedding": "?v" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let config = VectorCreateConfig::new("held", ledger_id, query, "ex:embedding", 3);
+    let index = fluree.create_vector_index(config).await.unwrap();
+
+    // Held from here on; what it was loaded from goes.
+    let held = fluree.ledger_cached(ledger_id).await.unwrap();
+    let record = fluree
+        .nameservice()
+        .lookup(ledger_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let gone = record.index_head_id.clone().expect("an index root");
+    let ledger = held.snapshot().await.to_ledger_state();
+    let ledger = fluree
+        .upsert(
+            ledger,
+            &graph(vec![
+                doc("ex:a", [0.0, 0.0, 1.0]),
+                doc("ex:d", [0.0, 1.0, 0.0]),
+            ]),
+        )
+        .await
+        .unwrap()
+        .ledger;
+    let delete = json!({
+        "@context": { "ex": "http://example.org/" },
+        "where": { "@id": "ex:b", "ex:embedding": "?v" },
+        "delete": { "@id": "ex:b", "ex:embedding": "?v" }
+    });
+    let ledger = fluree.update(ledger, &delete).await.unwrap().ledger;
+    assert_eq!(held.t().await, ledger.t(), "holds both commits");
+    let cs = fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap());
+    let root = cs.get(&gone).await.unwrap();
+    cs.release(&gone).await.unwrap();
+
+    let (store, guard) = support::span_capture::init_test_tracing();
+    let synced = fluree
+        .sync_vector_index(&index.graph_source_id)
+        .await
+        .unwrap();
+    drop(guard);
+    let scoped = store.find_events("Scoped indexing query to affected subjects");
+    let read: Vec<_> = scoped
+        .iter()
+        .filter_map(|e| e.fields.get("affected_count"))
+        .collect();
+    assert_eq!(read, ["3"], "one read, of the three that changed");
+    assert!(!synced.was_full_resync);
+    assert_eq!((synced.upserted, synced.removed), (2, 1));
+    assert_eq!(synced.new_watermark, ledger.t());
+
+    let nearest = |found: Vec<fluree_db_query::vector::usearch::VectorSearchResult>| {
+        let mut found: Vec<_> = found
+            .iter()
+            .map(|r| (r.iri.to_string(), (r.score * 1e4).round() as i64))
+            .collect();
+        found.sort();
+        found
+    };
+    let read = || async {
+        let index = fluree
+            .load_vector_index(&index.graph_source_id)
+            .await
+            .unwrap();
+        nearest(index.search(&[0.0, 0.0, 1.0], 10).unwrap())
+    };
+    let after_sync = read().await;
+    cs.put_with_id(&gone, &root).await.unwrap();
+    fluree
+        .resync_vector_index(&index.graph_source_id)
+        .await
+        .unwrap();
+    assert_eq!(after_sync, read().await);
+    assert_eq!(after_sync.len(), 3);
+}
+
 /// Test vector index sync updates head snapshot (head-only, no time-travel)
 #[tokio::test]
 async fn vector_sync_updates_head_snapshot() {

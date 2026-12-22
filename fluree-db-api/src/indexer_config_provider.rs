@@ -56,18 +56,9 @@ impl ApiLedgerConfigProvider {
         let Some(manager) = self.held.get() else {
             return Ok(None);
         };
-        let Some(handle) = manager.get_loaded_handle(&record.ledger_id).await else {
+        let Some((handle, view)) = manager.held_as_of(record).await else {
             return Ok(None);
         };
-        // A ledger dropped and created again under its name is another one.
-        if handle.is_other_activation(record).await {
-            return Ok(None);
-        }
-        // Waits for a commit under way: one published is in the state.
-        let view = handle.snapshot().await;
-        if view.t < record.commit_t {
-            return Ok(None);
-        }
         let key = view.novelty.config_write_t;
         let config = match handle.config_cache_get(key).await {
             Some(config) => config,

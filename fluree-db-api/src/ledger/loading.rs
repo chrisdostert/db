@@ -106,6 +106,22 @@ impl Fluree {
         self.load_ledger_uncached(ledger_id).await
     }
 
+    /// The ledger's current state for a read of its own: as this process holds
+    /// it where that has every published commit, loaded for the call otherwise
+    /// ([`Self::ledger`]).
+    pub(crate) async fn ledger_held(&self, ledger_id: &str) -> Result<LedgerState> {
+        if let Some(manager) = &self.ledger_manager {
+            // A dropped ledger is not answered from what is held of it.
+            let record = self.nameservice().lookup(ledger_id).await?;
+            if let Some(record) = record.filter(|r| !r.retracted) {
+                if let Some((_, view)) = manager.held_as_of(&record).await {
+                    return Ok(view.to_ledger_state());
+                }
+            }
+        }
+        self.ledger(ledger_id).await
+    }
+
     /// Load a ledger's state straight from the nameservice and storage,
     /// touching no ledger-manager state: no cache read, no cache populate, and
     /// — the load-bearing part — **no lock acquisition**.

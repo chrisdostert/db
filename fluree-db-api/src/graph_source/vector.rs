@@ -16,6 +16,8 @@ use crate::graph_source::result::{
     VectorCreateResult, VectorDropResult, VectorStalenessCheck, VectorSyncResult,
 };
 #[cfg(feature = "vector")]
+use crate::graph_source::scope::scoped_to_subjects;
+#[cfg(feature = "vector")]
 use crate::graph_source::source_instance::{
     check_source_instance, instance_of, is_suspended, SOURCE_INSTANCE,
 };
@@ -515,7 +517,7 @@ impl crate::Fluree {
             .clone();
 
         // 2. Load source ledger to get current state
-        let ledger = self.ledger(&source_ledger_alias).await?;
+        let ledger = self.ledger_held(&source_ledger_alias).await?;
         check_source_instance(
             &record,
             &source_ledger_alias,
@@ -560,9 +562,8 @@ impl crate::Fluree {
 
         // 4. Get head commit CID for tracing
         let head_commit_id = ledger
-            .ns_record
-            .as_ref()
-            .and_then(|r| r.commit_head_id.clone())
+            .head_commit_id
+            .clone()
             .ok_or_else(|| crate::ApiError::NotFound("No commit head for ledger".to_string()))?;
 
         // 5. Decide whether this query can be synced incrementally at all —
@@ -667,32 +668,30 @@ impl crate::Fluree {
             "Found affected subjects for incremental update"
         );
 
-        // 8. Re-run indexing query and filter to affected subjects
-        let results = self.execute_vector_indexing_query(&ledger, &query).await?;
-
-        // Expand prefix map for @id fields and property names
+        // 8. Re-run the indexing query over the affected subjects.
         let context = query
             .get("@context")
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
-        let results = expand_ids_in_results(results, &prefix_map);
-        let results = expand_properties_in_results(results, &prefix_map);
+        let mut update_result = fluree_db_query::vector::usearch::IncrementalVectorUpdateResult {
+            new_watermark: ledger_t,
+            ..Default::default()
+        };
+        for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
+            let results = self.execute_vector_indexing_query(&ledger, &query).await?;
+            // Full IRIs, as the index and the affected subjects have them.
+            let results = expand_ids_in_results(results, &prefix_map);
+            let results = expand_properties_in_results(results, &prefix_map);
 
-        let mut affected_iris_expanded = affected_iris.clone();
-        for full_iri in &affected_iris {
-            for (prefix, ns) in &prefix_map {
-                if full_iri.starts_with(ns.as_str()) {
-                    let local = &full_iri[ns.len()..];
-                    let prefixed = format!("{prefix}:{local}");
-                    affected_iris_expanded.insert(Arc::from(prefixed));
-                }
-            }
+            // 9. Apply incremental update
+            let mut updater =
+                IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &mut index);
+            let applied = updater.apply_update(&results, &subjects, ledger_t);
+            update_result.upserted += applied.upserted;
+            update_result.removed += applied.removed;
+            update_result.skipped += applied.skipped;
         }
-
-        // 9. Apply incremental update
-        let mut updater = IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &mut index);
-        let update_result = updater.apply_update(&results, &affected_iris_expanded, ledger_t);
 
         info!(
             graph_source_id = %graph_source_id,

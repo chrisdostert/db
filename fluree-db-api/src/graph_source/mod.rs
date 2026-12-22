@@ -298,6 +298,7 @@ pub(crate) mod dependency_index;
 pub(crate) mod helpers;
 mod provider;
 mod result;
+mod scope;
 mod source_instance;
 
 #[cfg(feature = "vector")]
