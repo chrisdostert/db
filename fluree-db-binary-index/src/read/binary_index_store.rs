@@ -5469,6 +5469,9 @@ struct LoadedArenas {
     fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
 }
 
+/// Full-text arenas fetched at once by a load.
+const FULLTEXT_FETCH_WIDTH: usize = 64;
+
 /// Load per-graph specialty arenas from GraphArenaRefs.
 async fn load_per_graph_arenas(
     cs: Arc<dyn ContentStore>,
@@ -5597,12 +5600,28 @@ async fn load_per_graph_arenas(
             spatial.insert(sp_ref.p_id, provider);
         }
 
-        let mut fulltext = HashMap::new();
-        for ft_ref in &ga.fulltext {
-            let bytes = cs.get(&ft_ref.arena_cid).await.map_err(storage_io_error)?;
-            let arena = crate::arena::fulltext::FulltextArena::decode(&bytes)?;
-            fulltext.insert((ft_ref.p_id, ft_ref.lang_id), Arc::new(arena));
-        }
+        // One arena per property and language: a ledger of text in many
+        // languages has hundreds, each small, so they are fetched at once.
+        let fulltext = {
+            use futures::stream::{StreamExt, TryStreamExt};
+            let fetches: Vec<_> = ga
+                .fulltext
+                .iter()
+                .map(|ft_ref| {
+                    let cs = Arc::clone(&cs);
+                    let (key, cid) = ((ft_ref.p_id, ft_ref.lang_id), ft_ref.arena_cid.clone());
+                    async move {
+                        let bytes = cs.get(&cid).await.map_err(storage_io_error)?;
+                        let arena = crate::arena::fulltext::FulltextArena::decode(&bytes)?;
+                        Ok::<_, io::Error>((key, Arc::new(arena)))
+                    }
+                })
+                .collect();
+            futures::stream::iter(fetches)
+                .buffer_unordered(FULLTEXT_FETCH_WIDTH)
+                .try_collect::<HashMap<_, _>>()
+                .await?
+        };
 
         result.insert(
             ga.g_id,
@@ -6799,6 +6818,56 @@ pub(crate) mod tests {
         fn supports_ranged_reads(&self) -> bool {
             self.ranged && self.inner.supports_ranged_reads()
         }
+    }
+
+    /// A property has a full-text arena per language, so a ledger of many
+    /// languages has hundreds: a load fetches them together, not in turn.
+    #[tokio::test]
+    async fn a_load_fetches_fulltext_arenas_at_once() {
+        use crate::format::wire_helpers::{FulltextArenaRef, GraphArenaRefs};
+        const ARENAS: u16 = 64;
+        let delay = Duration::from_millis(50);
+        let store = CountingContentStore::with_get_delay(delay);
+        let mut fulltext = Vec::new();
+        for lang_id in 0..ARENAS {
+            let mut arena = crate::arena::fulltext::FulltextArena::new();
+            let term = arena.get_or_insert_term(&format!("term{lang_id}"));
+            arena.inc_string(u32::from(lang_id), &[(term, 1)]);
+            arena.finalize_stats();
+            let arena_cid = store
+                .put(ContentKind::IndexLeaf, &arena.encode())
+                .await
+                .unwrap();
+            fulltext.push(FulltextArenaRef {
+                p_id: 7,
+                lang_id,
+                arena_cid,
+            });
+        }
+        let refs = GraphArenaRefs {
+            g_id: 0,
+            numbig: Vec::new(),
+            vectors: Vec::new(),
+            spatial: Vec::new(),
+            fulltext,
+        };
+        let started = Instant::now();
+        let loaded = load_per_graph_arenas(Arc::new(store.clone()), &[refs], None)
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(store.get_calls(), usize::from(ARENAS));
+        let arenas = &loaded[&0].fulltext;
+        assert_eq!(arenas.len(), usize::from(ARENAS));
+        for lang_id in 0..ARENAS {
+            let arena = &arenas[&(7, lang_id)];
+            assert_eq!(arena.doc_count(), 1);
+            assert!(
+                arena.term_id(&format!("term{lang_id}")).is_some(),
+                "each under its own language"
+            );
+        }
+        assert!(took < delay * u32::from(ARENAS) / 4, "one by one: {took:?}");
     }
 
     /// A root written before tag normalization holds tags as authored. The
