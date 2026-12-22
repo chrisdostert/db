@@ -19,7 +19,7 @@
 //! use fluree_db_storage_aws::dynamodb::{DynamoDbNameService, DynamoDbConfig};
 //!
 //! // Load AWS SDK config
-//! let sdk_config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+//! let sdk_config = sdk_config().await;
 //!
 //! // Create S3 storage (works with both standard and Express buckets)
 //! let s3_config = S3Config {
@@ -39,6 +39,8 @@
 //! ```
 
 pub mod error;
+#[cfg(any(feature = "s3", feature = "dynamodb"))]
+mod per_runtime;
 
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -48,6 +50,8 @@ pub mod dynamodb;
 
 // Re-export main types
 pub use error::{AwsStorageError, Result};
+#[cfg(any(feature = "s3", feature = "dynamodb"))]
+pub use per_runtime::sdk_config;
 
 #[cfg(feature = "s3")]
 pub use s3::{ListResult, S3Config, S3Storage};

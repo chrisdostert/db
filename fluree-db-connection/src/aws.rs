@@ -231,7 +231,7 @@ pub async fn get_or_init_sdk_config() -> Result<&'static aws_config::SdkConfig> 
     }
 
     // Load new config
-    let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let config = fluree_db_storage_aws::sdk_config().await;
 
     // Try to set it (another thread may have beaten us)
     let _ = SDK_CONFIG.set(config);

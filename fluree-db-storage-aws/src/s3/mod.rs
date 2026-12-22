@@ -28,6 +28,7 @@
 pub mod address;
 
 use crate::error::{AwsStorageError, Result};
+use crate::per_runtime::PerRuntime;
 use address::{address_to_key, key_to_address, normalize_etag};
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::ByteStream;
@@ -73,7 +74,8 @@ pub struct S3Config {
     pub retry_base_delay_ms: Option<u64>,
     /// Max backoff for retries in milliseconds
     pub retry_max_delay_ms: Option<u64>,
-    /// Maximum concurrent S3 SDK operations per storage instance.
+    /// Maximum concurrent S3 SDK operations per storage instance, from each
+    /// runtime calling it.
     ///
     /// This bounds in-flight reads/writes/deletes so retry storms cannot create
     /// an unbounded queue inside the SDK HTTP layer.
@@ -97,9 +99,15 @@ pub struct S3Storage {
     prefix: Option<String>,
     /// Per-request send timeout (from `S3Config::timeout_ms`, or default 35s)
     send_timeout: Duration,
-    /// Storage-level bulkhead for all S3 SDK operations from this instance.
-    request_semaphore: Arc<Semaphore>,
+    /// Bulkhead for the S3 SDK operations of this instance, one for each
+    /// runtime calling.
+    request_semaphore: Arc<PerRuntime<Arc<Semaphore>>>,
     max_concurrent_requests: usize,
+}
+
+/// `at_once` turns for each runtime calling.
+fn turns(at_once: usize) -> Arc<PerRuntime<Arc<Semaphore>>> {
+    Arc::new(PerRuntime::new(move || Arc::new(Semaphore::new(at_once))))
 }
 
 impl Debug for S3Storage {
@@ -198,7 +206,7 @@ impl S3Storage {
             bucket: config.bucket,
             prefix: config.prefix,
             send_timeout,
-            request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
+            request_semaphore: turns(max_concurrent_requests),
             max_concurrent_requests,
         })
     }
@@ -210,7 +218,7 @@ impl S3Storage {
             bucket,
             prefix,
             send_timeout: Duration::from_secs(35),
-            request_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
+            request_semaphore: turns(DEFAULT_MAX_CONCURRENT_REQUESTS),
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
         }
     }
@@ -260,7 +268,7 @@ impl S3Storage {
         &self,
     ) -> std::result::Result<OwnedSemaphorePermit, CoreError> {
         self.request_semaphore
-            .clone()
+            .get()
             .acquire_owned()
             .await
             .map_err(|_| CoreError::io("S3 request limiter closed"))
@@ -268,7 +276,7 @@ impl S3Storage {
 
     async fn acquire_request_permit_ext(&self) -> StorageExtResult<OwnedSemaphorePermit> {
         self.request_semaphore
-            .clone()
+            .get()
             .acquire_owned()
             .await
             .map_err(|_| StorageExtError::io("S3 request limiter closed"))
