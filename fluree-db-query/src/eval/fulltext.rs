@@ -43,7 +43,7 @@ use fluree_db_binary_index::FulltextArena;
 use fluree_db_core::comparator::IndexType;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::value_id::ObjKind;
-use fluree_db_core::{FlakeValue, OverlayProvider, Sid};
+use fluree_db_core::{Flake, FlakeValue, OverlayProvider, Sid};
 use fluree_vocab::namespaces::FLUREE_DB;
 
 /// BM25 parameters
@@ -71,11 +71,46 @@ struct NoveltyFulltextDelta {
     delta_sum_dl: i64,
 }
 
-struct NoveltyDocEntry {
+/// A text analyzed: what scoring reads of a value no arena holds.
+pub(crate) struct AnalyzedText {
     /// Analyzed term → frequency for this string.
-    term_freqs: HashMap<String, u32>,
+    pub(crate) term_freqs: HashMap<String, u32>,
     /// Total term count (sum of all TF values).
-    doc_len: u32,
+    pub(crate) doc_len: u32,
+}
+
+/// The most texts [`analyzed`] keeps, by the bytes of their text and terms.
+const ANALYZED_BYTES: u64 = 32 << 20;
+
+/// Each text's analysis, by its language and itself.
+type AnalyzedCache = SyncCache<(Language, Arc<str>), Arc<AnalyzedText>>;
+
+static ANALYZED: Lazy<AnalyzedCache> = Lazy::new(|| {
+    SyncCache::builder()
+        .max_capacity(ANALYZED_BYTES)
+        .weigher(|(_, text): &(Language, Arc<str>), a: &Arc<AnalyzedText>| {
+            let terms: usize = a.term_freqs.keys().map(|t| t.len() + 48).sum();
+            u32::try_from(text.len() + terms + 128).unwrap_or(u32::MAX)
+        })
+        .build()
+});
+
+/// `text` as `language` analyzes it, kept across queries: a value novelty
+/// holds is scored by every search, and counted again after every commit,
+/// until an index holds it.
+pub(crate) fn analyzed(language: Language, text: &str) -> Arc<AnalyzedText> {
+    ANALYZED.get_with((language, Arc::from(text)), || {
+        let term_freqs = Analyzer::shared(language).analyze_to_term_freqs(text);
+        let doc_len = term_freqs.values().sum();
+        Arc::new(AnalyzedText {
+            term_freqs,
+            doc_len,
+        })
+    })
+}
+
+struct NoveltyDocEntry {
+    text: Arc<AnalyzedText>,
     /// Net assertions - retractions for this string_id (after de-staling).
     triple_count_delta: i64,
 }
@@ -111,6 +146,8 @@ static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyFulltextDelta>>
 pub(crate) fn clear_novelty_deltas() {
     NOVELTY_CACHE.invalidate_all();
     NOVELTY_CACHE.run_pending_tasks();
+    ANALYZED.invalidate_all();
+    ANALYZED.run_pending_tasks();
 }
 
 // =============================================================================
@@ -135,12 +172,10 @@ pub(crate) fn clear_novelty_deltas() {
 /// language, the analyzer is fixed for the whole scan.
 ///
 /// De-stales overlay ops: keeps only the latest op (by `t`) per triple
-/// `(subject, string_id, list_index)`, so re-assertions and retractions
+/// `(subject, text, list_index)`, so re-assertions and retractions
 /// are counted correctly.
 fn build_novelty_delta(
     overlay: &dyn OverlayProvider,
-    binary_store: &fluree_db_binary_index::BinaryIndexStore,
-    dict_novelty: Option<&fluree_db_core::DictNovelty>,
     g_id: fluree_db_core::GraphId,
     target_p_sid: &Sid,
     to_t: i64,
@@ -151,19 +186,24 @@ fn build_novelty_delta(
     let bucket_is_english = bucket_language == Language::English;
 
     // Phase 1: Scan overlay and de-stale — keep latest op per triple.
-    // Triple key: (subject Sid, string_id, list_index) — collision-free.
+    // Triple key: (subject Sid, text, list_index) — collision-free.
     // List index distinguishes multiple values of the same string on one subject
     // (e.g., JSON-LD arrays where the same text appears at different positions).
-    // Value: (t, op, string_text)
-    type TripleKey = (Sid, u32, Option<fluree_db_core::list_index::ListPlace>);
-    let mut latest_ops: HashMap<TripleKey, (i64, bool, String)> = HashMap::new();
+    // Value: (t, op)
+    type TripleKey = (Sid, String, Option<fluree_db_core::list_index::ListPlace>);
+    let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
+
+    // The predicate's own flakes alone: a search asks this of every property
+    // it reads, after every commit.
+    let first = Flake::min_for_predicate(target_p_sid.clone());
+    let last = Flake::max_for_predicate(target_p_sid.clone());
 
     overlay.for_each_overlay_flake(
         g_id,
         IndexType::Psot,
-        None,
-        None,
-        true,
+        Some(&first),
+        Some(&last),
+        false,
         to_t,
         &mut |flake| {
             // Filter by predicate (Sid comparison)
@@ -195,36 +235,25 @@ fn build_novelty_delta(
                 _ => return,
             };
 
-            // Resolve string_id
-            let string_id = resolve_string_id(binary_store, dict_novelty, &text);
-            let Some(string_id) = string_id else {
-                tracing::debug!(text = %text, "fulltext delta: could not resolve string_id");
-                return;
-            };
-
             // Include the list place for multi-valued properties
             let list_idx = flake.m.as_ref().and_then(fluree_db_core::FlakeMeta::place);
-            let triple_key = (flake.s.clone(), string_id, list_idx);
+            let triple_key = (flake.s.clone(), text, list_idx);
 
-            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op, text);
+            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op);
         },
     );
 
     // Phase 2: Build per-doc entries from de-staled ops.
-    // Group by string_id, accumulate triple_count_delta per string_id.
-    let analyzer = Analyzer::for_language(bucket_language);
-    let mut doc_entries: HashMap<u32, NoveltyDocEntry> = HashMap::new();
+    // Group by text, accumulate triple_count_delta per text.
+    let mut doc_entries: HashMap<&str, NoveltyDocEntry> = HashMap::new();
 
-    for ((_, string_id, _), (_t, op, text)) in &latest_ops {
-        let entry = doc_entries.entry(*string_id).or_insert_with(|| {
-            let term_freqs = analyzer.analyze_to_term_freqs(text);
-            let doc_len = term_freqs.values().sum::<u32>();
-            NoveltyDocEntry {
-                term_freqs,
-                doc_len,
+    for ((_, text, _), (_t, op)) in &latest_ops {
+        let entry = doc_entries
+            .entry(text.as_str())
+            .or_insert_with(|| NoveltyDocEntry {
+                text: analyzed(bucket_language, text),
                 triple_count_delta: 0,
-            }
-        });
+            });
         if *op {
             entry.triple_count_delta += 1;
         } else {
@@ -237,12 +266,12 @@ fn build_novelty_delta(
     let mut delta_sum_dl: i64 = 0;
 
     // Remove entries with zero net delta (no-ops)
-    doc_entries.retain(|_string_id, entry| {
+    doc_entries.retain(|_text, entry| {
         if entry.triple_count_delta == 0 {
             return false;
         }
         delta_n += entry.triple_count_delta;
-        delta_sum_dl += entry.triple_count_delta * entry.doc_len as i64;
+        delta_sum_dl += entry.triple_count_delta * entry.text.doc_len as i64;
         true
     });
 
@@ -250,7 +279,7 @@ fn build_novelty_delta(
     // This makes per-row scoring O(query_terms) instead of O(query_terms × novelty_docs).
     let mut delta_df: HashMap<String, i64> = HashMap::new();
     for entry in doc_entries.values() {
-        for term in entry.term_freqs.keys() {
+        for term in entry.text.term_freqs.keys() {
             *delta_df.entry(term.clone()).or_insert(0) += entry.triple_count_delta;
         }
     }
@@ -309,8 +338,6 @@ fn get_or_build_delta(
     let build = || {
         Arc::new(build_novelty_delta(
             overlay,
-            binary_store,
-            ctx.dict_novelty().map(Arc::as_ref),
             g_id,
             &target_p_sid,
             to_t,
@@ -857,10 +884,9 @@ pub fn eval_fulltext<R: RowAccess>(
                                 *lang_id,
                                 *arena_g_id,
                             ) {
-                                let doc_term_freqs = Analyzer::shared(prepared.language)
-                                    .analyze_to_term_freqs(&text);
-                                let doc_len = doc_term_freqs.values().sum::<u32>();
-                                let score = prepared.score_novelty_doc(&doc_term_freqs, doc_len);
+                                let doc = analyzed(prepared.language, &text);
+                                let score =
+                                    prepared.score_novelty_doc(&doc.term_freqs, doc.doc_len);
                                 return Ok(Some(ComparableValue::Double(score)));
                             }
                         }
@@ -980,10 +1006,8 @@ pub fn eval_fulltext<R: RowAccess>(
 
                     // Genuinely unindexed value (novelty doc): analyze and
                     // score with unified BM25.
-                    let doc_term_freqs =
-                        Analyzer::shared(prepared.language).analyze_to_term_freqs(text);
-                    let doc_len = doc_term_freqs.values().sum::<u32>();
-                    let score = prepared.score_novelty_doc(&doc_term_freqs, doc_len);
+                    let doc = analyzed(prepared.language, text);
+                    let score = prepared.score_novelty_doc(&doc.term_freqs, doc.doc_len);
                     return Ok(Some(ComparableValue::Double(score)));
                 }
             }
@@ -1039,20 +1063,19 @@ fn score_tf_saturation(doc_text: &str, query_text: &str) -> f64 {
 /// Keep the op that holds for `key` (the highest `t`; at one `t` the assert,
 /// `fluree_db_core::same_t`), whatever order the overlay yields them in.
 fn keep_latest_op<K: std::hash::Hash + Eq>(
-    latest: &mut HashMap<K, (i64, bool, String)>,
+    latest: &mut HashMap<K, (i64, bool)>,
     key: K,
     t: i64,
     op: bool,
-    text: String,
 ) {
     match latest.entry(key) {
         std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert((t, op, text));
+            e.insert((t, op));
         }
         std::collections::hash_map::Entry::Occupied(mut e) => {
-            let &(t0, op0, _) = e.get();
+            let &(t0, op0) = e.get();
             if fluree_db_core::same_t::supersedes((t, op), (t0, op0)) {
-                e.insert((t, op, text));
+                e.insert((t, op));
             }
         }
     }
@@ -1067,13 +1090,13 @@ mod tests {
     #[test]
     fn keep_latest_op_holds_the_assertion_at_one_t() {
         for ops in [[false, true], [true, false]] {
-            let mut latest: HashMap<u32, (i64, bool, String)> = HashMap::new();
+            let mut latest: HashMap<u32, (i64, bool)> = HashMap::new();
             for op in ops {
-                keep_latest_op(&mut latest, 7, 5, op, "text".to_string());
+                keep_latest_op(&mut latest, 7, 5, op);
             }
             assert!(latest[&7].1, "ops {ops:?}");
-            keep_latest_op(&mut latest, 7, 6, false, "text".to_string());
-            assert_eq!(latest[&7], (6, false, "text".to_string()));
+            keep_latest_op(&mut latest, 7, 6, false);
+            assert_eq!(latest[&7], (6, false));
         }
     }
 
@@ -1373,7 +1396,7 @@ mod tests {
         // Two assertions of the same string on the same subject but at different
         // list indices should be counted as separate triples (triple_count_delta = +2).
         //
-        // This tests the de-staling key shape: (Sid, string_id, list place).
+        // This tests the de-staling key shape: (Sid, text, list place).
         // Without list_index in the key, these would collapse to a single entry.
         use fluree_db_core::flake::{Flake, FlakeMeta};
 
@@ -1413,13 +1436,13 @@ mod tests {
         };
 
         // Build the de-staling map the same way build_novelty_delta does
-        type TripleKey = (Sid, u32, Option<fluree_db_core::list_index::ListPlace>);
-        let mut latest_ops: HashMap<TripleKey, (i64, bool, String)> = HashMap::new();
+        type TripleKey = (Sid, String, Option<fluree_db_core::list_index::ListPlace>);
+        let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
 
         for flake in [&flake_i0, &flake_i1] {
             let list_idx = flake.m.as_ref().and_then(fluree_db_core::FlakeMeta::place);
-            let triple_key = (flake.s.clone(), 42_u32, list_idx); // string_id = 42 (mock)
-            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op, text.clone());
+            let triple_key = (flake.s.clone(), text.clone(), list_idx);
+            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op);
         }
 
         // With list_index in the key, we should have 2 separate entries

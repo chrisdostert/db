@@ -14,14 +14,16 @@
 //! — each predicate's arena in each language searched, or in every one it
 //! holds when no filter names them (a row scores in its
 //! own language's arena, as row by row) from its postings ([`Postings::top_k`]: Block-Max
-//! WAND) rather than scoring every row: the strings that can rank, then the
-//! rows that hold them, by an exact POST range per string. What novelty holds
+//! WAND) rather than scoring every row: the strings that can rank, best first
+//! across every arena, and the rows that hold them, by an exact POST range
+//! per string, until the page is full. What novelty holds
 //! is reconciled as the string-prefix count reconciles it: a base row any
 //! novelty op touches is replaced by the op's final state, and each string
 //! novelty asserts is scored as row-by-row scoring scores it (indexed from
 //! its bag of words, else from its text). Scores are those `fulltext()`
 //! gives a row: the same prepared query (its terms, prefixes and IDF
-//! weights), summed in the same order. Ties go to the lower subject id.
+//! weights), summed in the same order. Ties go to the lower subject id, but at
+//! the page's end, where which of the rows tied make it is not said.
 //!
 //! Declines to the generic pipeline (`Ok(None)`) on anything else: no
 //! positive threshold (rows scoring 0 would then be answers), a language or
@@ -30,15 +32,15 @@
 //!
 //! [`Postings::top_k`]: fluree_db_binary_index::arena::postings::Postings::top_k
 
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
-use fluree_db_binary_index::analyzer::Analyzer;
 use fluree_db_binary_index::arena::postings::QueryTerm;
 use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::run_record::{RunSortOrder, LIST_INDEX_NONE};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
-use fluree_db_binary_index::{BinaryFilter, ColumnProjection, ColumnSet};
+use fluree_db_binary_index::{BinaryFilter, ColumnProjection, ColumnSet, FulltextArena};
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{FlakeValue, GraphId, Sid};
@@ -47,7 +49,7 @@ use rustc_hash::FxHashSet;
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
-use crate::eval::fulltext::{empty_arena, get_or_prepare};
+use crate::eval::fulltext::{analyzed, empty_arena, get_or_prepare, PreparedFulltextQuery};
 use crate::fast_path_common::{
     allow_cursor_fast_path, bail_if_cancelled, build_range_cursor, cached_overlay_ops, empty_batch,
     normalize_pred_sid, FastPathOperator,
@@ -81,6 +83,18 @@ pub struct FulltextTopKSpec {
     pub threshold: (f64, bool),
     pub limit: usize,
     pub offset: usize,
+}
+
+impl FulltextTopKSpec {
+    /// Whether a row scoring `score` is an answer.
+    fn passes(&self, score: f64) -> bool {
+        let (k, strict) = self.threshold;
+        if strict {
+            score > k
+        } else {
+            score >= k
+        }
+    }
 }
 
 fn const_to_f64(e: &Expression) -> Option<f64> {
@@ -309,7 +323,7 @@ fn search(
     let g_id: GraphId = ctx.binary_g_id;
     let novelty = crate::fast_path_common::overlay_has_novelty(ctx);
     let mut found = Vec::new();
-    let mut arenas = 0;
+    let mut arenas = Vec::new();
     for pred in &spec.preds {
         let pred_sid = normalize_pred_sid(store.as_ref(), pred)?;
         // A predicate only novelty holds: the pipeline's.
@@ -326,11 +340,53 @@ fn search(
             return Ok(None);
         };
         for (lang_id, kinds) in &buckets {
-            arenas += 1;
-            match search_arena(ctx, store, spec, p_id, *lang_id, kinds, &ops, need)? {
-                Some(rows) => found.extend(rows),
+            match Searched::open(ctx, store, spec, p_id, *lang_id, kinds, &ops, need)? {
+                Some((arena, novel)) => {
+                    found.extend(novel);
+                    arenas.push(arena);
+                }
                 None => return Ok(None),
             }
+        }
+    }
+    // The best string of any arena next, its rows read, until the page is
+    // full of rows that score no less.
+    let mut best = BinaryHeap::with_capacity(need.saturating_add(1).min(1 << 16));
+    let keep = |best: &mut BinaryHeap<Reverse<Score>>, score: f64| {
+        best.push(Reverse(Score(score)));
+        if best.len() > need {
+            best.pop();
+        }
+    };
+    for f in &found {
+        keep(&mut best, f.score);
+    }
+    let mut strings = 0;
+    loop {
+        bail_if_cancelled(&ctx.cancellation)?;
+        let mut next: Option<(usize, u32, f64)> = None;
+        for (i, arena) in arenas.iter_mut().enumerate() {
+            if let Some((string_id, score)) = arena.peek(spec) {
+                if next.is_none_or(|(_, _, s)| score > s) {
+                    next = Some((i, string_id, score));
+                }
+            }
+        }
+        let Some((i, string_id, score)) = next else {
+            break;
+        };
+        if best.len() >= need
+            && best
+                .peek()
+                .is_none_or(|Reverse(Score(least))| *least >= score)
+        {
+            break;
+        }
+        strings += 1;
+        arenas[i].at += 1;
+        for row in arenas[i].rows(ctx, store, g_id, string_id, score)? {
+            keep(&mut best, score);
+            found.push(row);
         }
     }
     found.sort_by(|a, b| {
@@ -345,7 +401,12 @@ fn search(
         .skip(spec.offset)
         .take(spec.limit)
         .collect();
-    tracing::debug!(rows = page.len(), arenas, "fulltext top-k served");
+    tracing::debug!(
+        rows = page.len(),
+        arenas = arenas.len(),
+        strings,
+        "fulltext top-k served"
+    );
     if page.is_empty() {
         return Ok(Some(empty_batch(Arc::clone(schema))?));
     }
@@ -504,123 +565,190 @@ fn buckets(
     Some(buckets)
 }
 
-/// The best `need` rows of `p_id` in arena `lang_id`, by the query's score,
-/// at least those that pass its threshold; none when the pipeline must
-/// answer.
-#[allow(clippy::too_many_arguments)]
-fn search_arena(
-    ctx: &ExecutionContext<'_>,
-    store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
-    spec: &FulltextTopKSpec,
-    p_id: u32,
-    lang_id: u16,
-    kinds: &[(u16, Arc<str>)],
-    ops: &[fluree_db_binary_index::read::types::OverlayOp],
-    need: usize,
-) -> Result<Option<Vec<Found>>> {
-    let g_id: GraphId = ctx.binary_g_id;
-    let lang_of = |o_type: u16| {
-        kinds
-            .iter()
-            .find(|(t, _)| *t == o_type)
-            .map(|(_, tag)| Arc::clone(tag))
-    };
-    let ops: Vec<_> = ops
-        .iter()
-        .filter(|op| lang_of(op.o_type).is_some())
-        .copied()
-        .collect();
-    // No arena: nothing of it is indexed in this language. A configured
-    // property's values novelty holds score from novelty alone, as row by
-    // row; another's are the pipeline's.
-    let arena = match ctx.fulltext_arena(g_id, p_id, lang_id) {
-        Some(arena) => arena.as_ref(),
-        None if ctx.fulltext_configured(p_id) => empty_arena(),
-        None => return Ok(if ops.is_empty() { Some(vec![]) } else { None }),
-    };
-    let prepared = get_or_prepare(ctx, arena, g_id, p_id, lang_id, &spec.query);
-    let terms: Vec<QueryTerm> = prepared
-        .terms
-        .iter()
-        .filter_map(|t| {
-            Some(QueryTerm {
-                term_id: t.arena_term_id?,
-                idf: t.idf,
-            })
-        })
-        .collect();
-    let (k, strict) = spec.threshold;
-    let passes = |score: f64| if strict { score > k } else { score >= k };
+/// A score, ordered.
+#[derive(PartialEq)]
+struct Score(f64);
 
-    // What novelty holds: each fact it touched, and each string it asserted,
-    // scored as a row of it would be.
-    let touched: FxHashSet<(u64, u64, u64)> =
-        ops.iter().map(|op| (op.s_id, op.o_key, op.o_i)).collect();
-    let mut scores: HashMap<u64, f64> = HashMap::new();
-    for op in ops.iter().filter(|op| op.op) {
-        if scores.contains_key(&op.o_key) {
-            continue;
-        }
-        let Ok(id) = u32::try_from(op.o_key) else {
-            return Ok(None);
-        };
-        let score = match arena.doc_bow(id) {
-            Some(bow) => prepared.score_indexed(bow),
-            None => {
-                let Ok(text) = string_text(ctx, store, op.o_key) else {
-                    return Ok(None);
-                };
-                let freqs = Analyzer::shared(prepared.language).analyze_to_term_freqs(&text);
-                let len = freqs.values().sum::<u32>();
-                prepared.score_novelty_doc(&freqs, len)
-            }
-        };
-        scores.insert(op.o_key, score);
+impl Eq for Score {}
+
+impl PartialOrd for Score {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
-    let novel: Vec<Found> = ops
-        .iter()
-        .filter(|op| op.op)
-        .map(|op| Found {
-            s_id: op.s_id,
-            string_id: op.o_key,
-            o_type: op.o_type,
-            lang: lang_of(op.o_type).unwrap_or_default(),
-            score: scores[&op.o_key],
-        })
-        .filter(|f| passes(f.score))
-        .collect();
+}
 
-    // The strings that can rank, widened until their rows fill the page.
-    let mut strings = need.max(16).saturating_mul(2);
-    let found = loop {
-        bail_if_cancelled(&ctx.cancellation)?;
-        let top = arena.postings().top_k(&terms, prepared.avgdl, strings);
-        let mut found = novel.clone();
-        for &(string_id, score) in &top {
-            if !passes(score) {
-                break;
+impl Ord for Score {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// An arena searched: its best strings, read as far as the page needs.
+struct Searched<'a> {
+    arena: &'a FulltextArena,
+    prepared: Arc<PreparedFulltextQuery>,
+    terms: Vec<QueryTerm>,
+    p_id: u32,
+    kinds: Vec<(u16, Arc<str>)>,
+    /// Each fact novelty touched, which its final state replaces.
+    touched: FxHashSet<(u64, u64, u64)>,
+    /// The best strings of the postings, best first: the `asked` best, all
+    /// of them when fewer.
+    top: Vec<(u32, f64)>,
+    asked: usize,
+    /// The next of `top`.
+    at: usize,
+}
+
+impl<'a> Searched<'a> {
+    /// Arena `lang_id` of `p_id`, and the rows novelty holds of it that pass
+    /// the query's threshold; none when the pipeline must answer.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        ctx: &'a ExecutionContext<'_>,
+        store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
+        spec: &FulltextTopKSpec,
+        p_id: u32,
+        lang_id: u16,
+        kinds: &[(u16, Arc<str>)],
+        ops: &[fluree_db_binary_index::read::types::OverlayOp],
+        need: usize,
+    ) -> Result<Option<(Self, Vec<Found>)>> {
+        let g_id: GraphId = ctx.binary_g_id;
+        let lang_of = |o_type: u16| {
+            kinds
+                .iter()
+                .find(|(t, _)| *t == o_type)
+                .map(|(_, tag)| Arc::clone(tag))
+        };
+        let ops: Vec<_> = ops
+            .iter()
+            .filter(|op| lang_of(op.o_type).is_some())
+            .copied()
+            .collect();
+        // No arena: nothing of it is indexed in this language. A configured
+        // property's values novelty holds score from novelty alone, as row by
+        // row; another's are the pipeline's.
+        let arena = match ctx.fulltext_arena(g_id, p_id, lang_id) {
+            Some(arena) => arena.as_ref(),
+            None if ctx.fulltext_configured(p_id) => empty_arena(),
+            None if ops.is_empty() => empty_arena(),
+            None => return Ok(None),
+        };
+        let prepared = get_or_prepare(ctx, arena, g_id, p_id, lang_id, &spec.query);
+        let terms: Vec<QueryTerm> = prepared
+            .terms
+            .iter()
+            .filter_map(|t| {
+                Some(QueryTerm {
+                    term_id: t.arena_term_id?,
+                    idf: t.idf,
+                })
+            })
+            .collect();
+        // What novelty holds: each fact it touched, and each string it asserted,
+        // scored as a row of it would be.
+        let touched: FxHashSet<(u64, u64, u64)> =
+            ops.iter().map(|op| (op.s_id, op.o_key, op.o_i)).collect();
+        let mut scores: HashMap<u64, f64> = HashMap::new();
+        for op in ops.iter().filter(|op| op.op) {
+            if scores.contains_key(&op.o_key) {
+                continue;
             }
-            for (o_type, lang) in kinds {
-                let o_type = *o_type;
-                for (s_id, o_i) in rows_of(ctx, store, g_id, p_id, o_type, u64::from(string_id))? {
-                    if !touched.contains(&(s_id, u64::from(string_id), o_i)) {
-                        found.push(Found {
-                            s_id,
-                            string_id: u64::from(string_id),
-                            o_type,
-                            lang: Arc::clone(lang),
-                            score,
-                        });
-                    }
+            let Ok(id) = u32::try_from(op.o_key) else {
+                return Ok(None);
+            };
+            let score = match arena.doc_bow(id) {
+                Some(bow) => prepared.score_indexed(bow),
+                None => {
+                    let Ok(text) = string_text(ctx, store, op.o_key) else {
+                        return Ok(None);
+                    };
+                    let doc = analyzed(prepared.language, &text);
+                    prepared.score_novelty_doc(&doc.term_freqs, doc.doc_len)
+                }
+            };
+            scores.insert(op.o_key, score);
+        }
+        let novel: Vec<Found> = ops
+            .iter()
+            .filter(|op| op.op)
+            .map(|op| Found {
+                s_id: op.s_id,
+                string_id: op.o_key,
+                o_type: op.o_type,
+                lang: lang_of(op.o_type).unwrap_or_default(),
+                score: scores[&op.o_key],
+            })
+            .filter(|f| spec.passes(f.score))
+            .collect();
+
+        let searched = Self {
+            arena,
+            prepared,
+            terms,
+            p_id,
+            kinds: kinds.to_vec(),
+            touched,
+            top: Vec::new(),
+            asked: 0,
+            at: 0,
+        };
+        Ok(Some((searched.widened(need.max(16)), novel)))
+    }
+
+    /// With the `asked` best strings of the postings read.
+    fn widened(mut self, asked: usize) -> Self {
+        self.widen(asked);
+        self
+    }
+
+    fn widen(&mut self, asked: usize) {
+        self.asked = asked;
+        self.top = self
+            .arena
+            .postings()
+            .top_k(&self.terms, self.prepared.avgdl, asked);
+    }
+
+    /// The next string and its score, if it passes the query's threshold.
+    fn peek(&mut self, spec: &FulltextTopKSpec) -> Option<(u32, f64)> {
+        while self.at >= self.top.len() {
+            if self.top.len() < self.asked {
+                return None;
+            }
+            self.widen(self.asked.saturating_mul(4));
+        }
+        Some(self.top[self.at]).filter(|(_, score)| spec.passes(*score))
+    }
+
+    /// The indexed rows that hold string `string_id`, but those novelty
+    /// touched.
+    fn rows(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        store: &Arc<fluree_db_binary_index::BinaryIndexStore>,
+        g_id: GraphId,
+        string_id: u32,
+        score: f64,
+    ) -> Result<Vec<Found>> {
+        let string_id = u64::from(string_id);
+        let mut found = Vec::new();
+        for (o_type, lang) in &self.kinds {
+            for (s_id, o_i) in rows_of(ctx, store, g_id, self.p_id, *o_type, string_id)? {
+                if !self.touched.contains(&(s_id, string_id, o_i)) {
+                    found.push(Found {
+                        s_id,
+                        string_id,
+                        o_type: *o_type,
+                        lang: Arc::clone(lang),
+                        score,
+                    });
                 }
             }
         }
-        if found.len() >= need || top.len() < strings {
-            break found;
-        }
-        strings = strings.saturating_mul(4);
-    };
-    Ok(Some(found))
+        Ok(found)
+    }
 }
 
 /// The indexed rows of `p_id` whose object is string `string_id` in
