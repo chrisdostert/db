@@ -1118,8 +1118,7 @@ async fn a_build_from_the_commit_index_reads_the_rebased_line() {
         .unwrap()
         .unwrap();
     let pending = fluree
-        .branch_admin()
-        .unwrap()
+        .nameservice()
         .pending_commit_cids("rb:dev", record.index_t)
         .await
         .unwrap();

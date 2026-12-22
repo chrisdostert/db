@@ -632,6 +632,27 @@ pub trait NameServiceLookup:
             .filter(|record| !record.retracted)
             .map(LiveHead::from))
     }
+
+    /// Return commit CIDs with `t > since_t`, sorted ascending by `t`, when the
+    /// backend maintains a commit-CID index.
+    ///
+    /// This lets incremental indexing skip the serial commit-DAG walk (one
+    /// envelope round-trip per commit to chase parent pointers) and instead
+    /// discover the chain in a single lookup, then fetch bodies in parallel.
+    ///
+    /// `Ok(None)` means the backend keeps no such index; callers MUST fall
+    /// back to the serial DAG walk. `Ok(Some(v))` is the gap-free set of
+    /// commits after `since_t`. The caller independently validates coverage
+    /// before trusting it, so a stale or partial index is never a correctness
+    /// hazard — only a missed optimization.
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> Result<Option<Vec<(i64, fluree_db_core::ContentId)>>> {
+        let _ = (ledger_id, since_t);
+        Ok(None)
+    }
 }
 
 /// Branch writes outside publication: non-monotonic head reset and the
@@ -664,27 +685,6 @@ pub trait BranchLifecycle: Debug + Send + Sync {
         basis: WriteBasis,
         snapshot: NsRecordSnapshot,
     ) -> Result<()>;
-
-    /// Return commit CIDs with `t > since_t`, sorted ascending by `t`, when the
-    /// backend maintains a commit-CID index.
-    ///
-    /// This lets incremental indexing skip the serial commit-DAG walk (one
-    /// envelope round-trip per commit to chase parent pointers) and instead
-    /// discover the chain in a single lookup, then fetch bodies in parallel.
-    ///
-    /// `Ok(None)` means the backend keeps no such index; callers MUST fall
-    /// back to the serial DAG walk. `Ok(Some(v))` is the gap-free set of
-    /// commits after `since_t`. The caller independently validates coverage
-    /// before trusting it, so a stale or partial index is never a correctness
-    /// hazard — only a missed optimization.
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> Result<Option<Vec<(i64, fluree_db_core::ContentId)>>> {
-        let _ = (ledger_id, since_t);
-        Ok(None)
-    }
 
     /// Compact the commit-CID index, dropping entries with `t <= up_to_t`.
     ///
@@ -1856,6 +1856,14 @@ where
     async fn live_head(&self, ledger_id: &str) -> Result<Option<LiveHead>> {
         (**self).live_head(ledger_id).await
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> Result<Option<Vec<(i64, ContentId)>>> {
+        (**self).pending_commit_cids(ledger_id, since_t).await
+    }
 }
 
 #[async_trait]
@@ -1870,14 +1878,6 @@ where
         snapshot: NsRecordSnapshot,
     ) -> Result<()> {
         (**self).reset_head_fenced(ledger_id, basis, snapshot).await
-    }
-
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> Result<Option<Vec<(i64, ContentId)>>> {
-        (**self).pending_commit_cids(ledger_id, since_t).await
     }
 
     async fn prune_commit_index(&self, ledger_id: &str, up_to_t: i64) -> Result<()> {

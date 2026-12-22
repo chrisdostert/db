@@ -760,6 +760,54 @@ impl crate::NameServiceLookup for FileNameService {
         let records = BranchRecordStore::all_raw_records(self).await?;
         crate::read_all_resolved(self, records).await
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> Result<Option<Vec<(i64, ContentId)>>> {
+        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
+        let path = self.commits_path(&ledger_name, &branch)?;
+
+        // No file = old ledger predating the index; signal fallback to the walk.
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(NameServiceError::storage(e.to_string())),
+        };
+
+        // Dedup by (t, cid) pair since appends are idempotent, but preserve
+        // distinct commits that share the same t (possible in merge DAGs where
+        // two branches independently increment t from the same base). Keying
+        // on t alone would silently drop one of them, letting an incomplete
+        // pending list pass the coverage check in the indexer.
+        let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
+        let mut out: Vec<(i64, ContentId)> = Vec::new();
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let entry: CommitIndexEntry = match serde_json::from_str(line) {
+                Ok(e) => e,
+                // A torn/partial trailing line can't be trusted; treat the
+                // whole index as unusable and fall back to the serial walk.
+                Err(_) => return Ok(None),
+            };
+            if entry.t <= since_t {
+                continue;
+            }
+            let Ok(cid) = entry.cid.parse::<ContentId>() else {
+                return Ok(None);
+            };
+            if seen.insert((entry.t, entry.cid)) {
+                out.push((entry.t, cid));
+            }
+        }
+        out.sort_by_key(|(t, _)| *t);
+
+        Ok(Some(out))
+    }
 }
 
 /// The format marker at `path`, if the store has one.
@@ -1096,54 +1144,6 @@ impl crate::BranchLifecycle for FileNameService {
         }
 
         Ok(())
-    }
-
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> Result<Option<Vec<(i64, ContentId)>>> {
-        let (ledger_name, branch) = split_ledger_id(ledger_id)?;
-        let path = self.commits_path(&ledger_name, &branch)?;
-
-        // No file = old ledger predating the index; signal fallback to the walk.
-        let content = match tokio::fs::read_to_string(&path).await {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(NameServiceError::storage(e.to_string())),
-        };
-
-        // Dedup by (t, cid) pair since appends are idempotent, but preserve
-        // distinct commits that share the same t (possible in merge DAGs where
-        // two branches independently increment t from the same base). Keying
-        // on t alone would silently drop one of them, letting an incomplete
-        // pending list pass the coverage check in the indexer.
-        let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
-        let mut out: Vec<(i64, ContentId)> = Vec::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let entry: CommitIndexEntry = match serde_json::from_str(line) {
-                Ok(e) => e,
-                // A torn/partial trailing line can't be trusted; treat the
-                // whole index as unusable and fall back to the serial walk.
-                Err(_) => return Ok(None),
-            };
-            if entry.t <= since_t {
-                continue;
-            }
-            let Ok(cid) = entry.cid.parse::<ContentId>() else {
-                return Ok(None);
-            };
-            if seen.insert((entry.t, entry.cid)) {
-                out.push((entry.t, cid));
-            }
-        }
-        out.sort_by_key(|(t, _)| *t);
-
-        Ok(Some(out))
     }
 
     async fn prune_commit_index(&self, ledger_id: &str, up_to_t: i64) -> Result<()> {

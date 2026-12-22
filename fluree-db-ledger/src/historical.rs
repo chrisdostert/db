@@ -35,7 +35,7 @@ use fluree_db_nameservice::NameServiceLookup;
 
 use fluree_db_novelty::{
     generate_commit_flakes, stamp_commit_flakes_dropping_forgeries,
-    trace_first_parent_commits_by_id, warn_if_forged_commit_flakes_dropped, Novelty,
+    trace_first_parent_commits_ahead, warn_if_forged_commit_flakes_dropped, Novelty,
 };
 use fluree_vocab::namespaces::{JSON_LD, RDF, XSD};
 use fluree_vocab::{rdf_names, xsd_names};
@@ -149,13 +149,14 @@ impl HistoricalLedgerView {
 
         // For branched ledgers, build a recursive content store that falls
         // back through the branch ancestry DAG.
+        let listed = crate::listed_commits(ns, &record, record.index_t).await;
         if record.source_branch.is_some() {
             let store = LedgerState::build_branched_store(ns, &record, backend).await?;
-            return Self::load_at_with_store(store, record, target_t, head).await;
+            return Self::load_at_with_store(store, record, listed, target_t, head).await;
         }
 
         let store = backend.content_store(&record.storage_namespace());
-        Self::load_at_with_store(store, record, target_t, head).await
+        Self::load_at_with_store(store, record, listed, target_t, head).await
     }
 
     /// Load a historical view using a given content store.
@@ -164,6 +165,7 @@ impl HistoricalLedgerView {
     async fn load_at_with_store<C: ContentStore + Clone + 'static>(
         store: C,
         record: fluree_db_nameservice::NsRecord,
+        listed: Vec<(i64, ContentId)>,
         target_t: i64,
         head: Option<HeadDrops<'_>>,
     ) -> Result<Self> {
@@ -228,6 +230,7 @@ impl HistoricalLedgerView {
                 let novelty = Self::load_novelty_range(
                     store,
                     head_cid,
+                    listed,
                     index_t,
                     target_t,
                     &record.ledger_id,
@@ -280,6 +283,7 @@ impl HistoricalLedgerView {
     async fn load_novelty_range<C: ContentStore + Clone + 'static>(
         store: C,
         head_cid: &ContentId,
+        listed: Vec<(i64, ContentId)>,
         index_t: i64,
         target_t: i64,
         ledger_id: &str,
@@ -310,7 +314,7 @@ impl HistoricalLedgerView {
         // Collect (data flakes + commit-meta flakes, deferred txn-meta, t) per commit.
         let mut commit_batches: Vec<(Vec<Flake>, Option<DeferredTxnMeta>, i64)> = Vec::new();
 
-        let stream = trace_first_parent_commits_by_id(store, head_cid.clone(), index_t);
+        let stream = trace_first_parent_commits_ahead(store, head_cid.clone(), index_t, listed);
         futures::pin_mut!(stream);
 
         // Every walked commit's graph lifecycle, those after `target_t`

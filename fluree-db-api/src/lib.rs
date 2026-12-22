@@ -805,6 +805,17 @@ impl fluree_db_nameservice::NameServiceLookup for NameServiceMode {
     > {
         self.reader().live_head(ledger_id).await
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> std::result::Result<
+        Option<Vec<(i64, fluree_db_core::ContentId)>>,
+        fluree_db_nameservice::NameServiceError,
+    > {
+        self.reader().pending_commit_cids(ledger_id, since_t).await
+    }
 }
 
 // No `BranchLifecycle` impl for `NameServiceMode`: read-only modes can't

@@ -18,7 +18,7 @@ pub mod codec;
 use crate::error::{Error, Result};
 use crate::{CommitId, ContentId, ContentStore, Flake, GraphId};
 use codec::format::CommitSignature;
-use futures::stream::{self, Stream};
+use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -984,14 +984,69 @@ pub fn trace_first_parent_commits_by_id<C: ContentStore + Clone + 'static>(
     head_id: ContentId,
     stop_at_t: i64,
 ) -> impl Stream<Item = Result<Commit>> {
-    // State: the next commit to load, plus the `t` of the one just yielded.
-    // `None` ends the stream: the lineage is exhausted, the stop point is
-    // reached, or an error has already surfaced.
-    stream::unfold(Some((head_id, None::<i64>)), move |state| {
+    trace_first_parent_commits_ahead(store, head_id, stop_at_t, Vec::new())
+}
+
+/// Commits read ahead of a walk at once ([`trace_first_parent_commits_ahead`]).
+const READ_AHEAD: usize = 64;
+
+/// [`trace_first_parent_commits_by_id`], reading ahead the commits `listed`
+/// says the lineage holds, as a nameservice's commit-CID index lists them
+/// (ascending by `t`): a round trip for each [`READ_AHEAD`] commits rather
+/// than for each one.
+///
+/// The walk still follows each commit's first parent, and takes a commit
+/// read ahead only where it is that parent. From the first that is not (the
+/// list is stale, has a gap, or names another line) it reads on one at a
+/// time, so what it yields never depends on `listed`.
+pub fn trace_first_parent_commits_ahead<C: ContentStore + Clone + 'static>(
+    store: C,
+    head_id: ContentId,
+    stop_at_t: i64,
+    listed: Vec<(i64, ContentId)>,
+) -> impl Stream<Item = Result<Commit>> {
+    let from = store.clone();
+    // A list whose newest is not the head (one published since it was read)
+    // is still good from the head down.
+    let ahead = listed
+        .into_iter()
+        .rev()
+        .skip_while({
+            let head_id = head_id.clone();
+            move |(_, cid)| *cid != head_id
+        })
+        .filter(move |(t, _)| *t > stop_at_t);
+    let ahead = stream::iter(ahead)
+        .map(move |(_, cid)| {
+            let store = from.clone();
+            async move {
+                let commit = load_commit_by_id(&store, &cid).await;
+                (cid, commit)
+            }
+        })
+        .buffered(READ_AHEAD)
+        .boxed();
+    // State: the next commit to load, plus the `t` of the one just yielded,
+    // and what is read ahead while it is on the lineage. `None` ends the
+    // stream: the lineage is exhausted, the stop point is reached, or an
+    // error has already surfaced.
+    let start = (head_id, None::<i64>, Some(ahead));
+    stream::unfold(Some(start), move |state| {
         let store = store.clone();
         async move {
-            let (cid, child_t) = state?;
-            let commit = match load_commit_by_id(&store, &cid).await {
+            let (cid, child_t, mut ahead) = state?;
+            let read = match ahead.as_mut() {
+                Some(a) => a.next().await.filter(|(at, _)| *at == cid),
+                None => None,
+            };
+            let loaded = match read {
+                Some((_, commit)) => commit,
+                None => {
+                    ahead = None;
+                    load_commit_by_id(&store, &cid).await
+                }
+            };
+            let commit = match loaded {
                 Ok(commit) => commit,
                 Err(e) => return Some((Err(e), None)),
             };
@@ -1017,7 +1072,7 @@ pub fn trace_first_parent_commits_by_id<C: ContentStore + Clone + 'static>(
                     .parents
                     .first()
                     .cloned()
-                    .map(|parent| (parent, Some(commit.t)))
+                    .map(|parent| (parent, Some(commit.t), ahead))
             } else {
                 None
             };
@@ -2886,6 +2941,61 @@ mod tests {
         // Only the merge commit has two parents; nothing from branch_b streamed.
         assert_eq!(commits[0].parents.len(), 2);
         assert!(commits[1..].iter().all(|c| c.parents.len() <= 1));
+    }
+
+    /// Commits read ahead by a list are the ones a walk without it yields,
+    /// whatever the list says, and the reads overlap when it is right.
+    #[cfg(feature = "credential")]
+    #[tokio::test]
+    async fn test_a_walk_reading_ahead_yields_the_lineage_whatever_the_list_says() {
+        use futures::StreamExt;
+
+        let store = MemoryContentStore::new();
+        let mut listed: Vec<(i64, ContentId)> = Vec::new();
+        for t in 1..=200 {
+            let mut commit = Commit::new(t, vec![make_test_flake(1, 1, t, t)]);
+            if let Some((_, parent)) = listed.last() {
+                commit = commit.with_parent(parent.clone());
+            }
+            listed.push((t, store_commit(&store, &commit).await));
+        }
+        let off = store_commit(
+            &store,
+            &Commit::new(100, vec![make_test_flake(9, 9, 9, 100)]),
+        )
+        .await;
+        let head = listed.last().unwrap().1.clone();
+
+        let mut gap = listed.clone();
+        gap.remove(120);
+        let mut other_line = listed.clone();
+        other_line[99].1 = off;
+        let newer = [listed.clone(), vec![(201, listed[0].1.clone())]].concat();
+        let missing = ContentId::new(crate::ContentKind::Commit, b"never stored");
+        let mut unstored = listed.clone();
+        unstored[50].1 = missing;
+        let stale = listed[..150].to_vec();
+        for (name, list) in [
+            ("whole", listed.clone()),
+            ("none", vec![]),
+            ("a gap", gap),
+            ("another line's commit", other_line),
+            ("one past the head", newer),
+            ("one never stored", unstored),
+            ("ending before the head", stale),
+        ] {
+            let walked: Vec<Commit> =
+                trace_first_parent_commits_ahead(store.clone(), head.clone(), 10, list)
+                    .map(|c| c.unwrap())
+                    .collect()
+                    .await;
+            let ts: Vec<i64> = walked.iter().map(|c| c.t).collect();
+            assert_eq!(ts, (11..=200).rev().collect::<Vec<_>>(), "{name}");
+            let on_line = walked
+                .iter()
+                .all(|c| c.id.as_ref() == Some(&listed[c.t as usize - 1].1));
+            assert!(on_line, "{name}: every commit is the lineage's");
+        }
     }
 
     /// The walk reports the newest commit staged by value, read from each

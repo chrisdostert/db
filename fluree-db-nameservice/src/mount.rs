@@ -223,6 +223,18 @@ impl NameServiceLookup for CompositeNameService {
             None => self.local.live_head(ledger_id).await,
         }
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> Result<Option<Vec<(i64, ContentId)>>> {
+        if self.mount_for(ledger_id).is_some() {
+            // No commit-CID index for mounts; callers fall back to the DAG walk.
+            return Ok(None);
+        }
+        self.local.pending_commit_cids(ledger_id, since_t).await
+    }
 }
 
 #[async_trait]
@@ -371,18 +383,6 @@ impl BranchLifecycle for CompositeNameService {
         self.local
             .reset_head_fenced(ledger_id, basis, snapshot)
             .await
-    }
-
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> Result<Option<Vec<(i64, ContentId)>>> {
-        if self.mount_for(ledger_id).is_some() {
-            // No commit-CID index for mounts; callers fall back to the DAG walk.
-            return Ok(None);
-        }
-        self.local.pending_commit_cids(ledger_id, since_t).await
     }
 
     async fn prune_commit_index(&self, ledger_id: &str, up_to_t: i64) -> Result<()> {

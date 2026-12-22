@@ -47,9 +47,9 @@ pub use by_value::ByValueOp;
 pub use commit::{
     collect_dag_cids, collect_first_parent_cids, collect_first_parent_cids_with_split_mode,
     find_common_ancestor, load_commit_by_id, load_commit_envelope_by_id,
-    trace_commit_envelopes_by_id, trace_commits_by_id, trace_first_parent_commits_by_id, Commit,
-    CommitEnvelope, CommonAncestor, TxnMetaEntry, TxnMetaValue, TxnSignature, MAX_TXN_META_BYTES,
-    MAX_TXN_META_ENTRIES,
+    trace_commit_envelopes_by_id, trace_commits_by_id, trace_first_parent_commits_ahead,
+    trace_first_parent_commits_by_id, Commit, CommitEnvelope, CommonAncestor, TxnMetaEntry,
+    TxnMetaValue, TxnSignature, MAX_TXN_META_BYTES, MAX_TXN_META_ENTRIES,
 };
 pub use commit_flakes::{
     drop_forged_commit_flakes, generate_commit_flakes, is_forged_commit_flake, iso_to_epoch_ms_opt,

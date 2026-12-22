@@ -40,7 +40,7 @@ use fluree_db_core::{
 use fluree_db_nameservice::{NameServiceLookup, NsRecord};
 use fluree_db_novelty::{
     drop_forged_commit_flakes, generate_commit_flakes, stamp_commit_flakes_dropping_forgeries,
-    stamp_graph_on_commit_flakes, trace_first_parent_commits_by_id,
+    stamp_graph_on_commit_flakes, trace_first_parent_commits_ahead,
     warn_if_forged_commit_flakes_dropped, Commit, Novelty,
 };
 use futures::StreamExt;
@@ -342,6 +342,26 @@ pub(crate) async fn window_lifecycles<C: ContentStore + ?Sized>(
     Ok(lifecycles)
 }
 
+/// The commits of `record`'s ledger after `since_t`, as `ns` lists them, for
+/// a load to read ahead. None listed when only one is due, or the list can't
+/// be read: the load then reads them one at a time.
+pub(crate) async fn listed_commits(
+    ns: &dyn NameServiceLookup,
+    record: &NsRecord,
+    since_t: i64,
+) -> Vec<(i64, ContentId)> {
+    if record.commit_t - since_t < 2 {
+        return Vec::new();
+    }
+    match ns.pending_commit_cids(&record.ledger_id, since_t).await {
+        Ok(listed) => listed.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(ledger_id = %record.ledger_id, error = %e, "commits not listed: reading them one at a time");
+            Vec::new()
+        }
+    }
+}
+
 impl LedgerState {
     /// Load a ledger from nameservice
     ///
@@ -412,13 +432,14 @@ impl LedgerState {
         // back through the branch ancestry DAG. This avoids copying the
         // commit chain when creating a branch — reads fall through to
         // ancestor namespaces for pre-branch-point content.
+        let listed = listed_commits(ns, &record, record.index_t).await;
         if record.source_branch.is_some() {
             let store = Self::build_branched_store(ns, &record, backend).await?;
-            return Self::load_with_store_decoding_root(store, record, decode).await;
+            return Self::load_listed(store, record, listed, decode).await;
         }
 
         let store = backend.content_store(&record.storage_namespace());
-        Self::load_with_store_decoding_root(store, record, decode).await
+        Self::load_listed(store, record, listed, decode).await
     }
 
     /// Build a recursive `BranchedContentStore` by walking the branch ancestry.
@@ -457,6 +478,17 @@ impl LedgerState {
         record: NsRecord,
         decode: impl FnOnce(&ContentId, Vec<u8>) -> Result<(LedgerSnapshot, R)> + Send,
     ) -> Result<(Self, Option<DecodedIndexRoot<R>>)> {
+        Self::load_listed(store, record, Vec::new(), decode).await
+    }
+
+    /// [`Self::load_with_store_decoding_root`], reading ahead the commits
+    /// after the index that `listed` names ([`listed_commits`]).
+    async fn load_listed<C: ContentStore + Clone + 'static, R: Send>(
+        store: C,
+        record: NsRecord,
+        listed: Vec<(i64, ContentId)>,
+        decode: impl FnOnce(&ContentId, Vec<u8>) -> Result<(LedgerSnapshot, R)> + Send,
+    ) -> Result<(Self, Option<DecodedIndexRoot<R>>)> {
         let (snapshot, root) = match &record.index_head_id {
             Some(id) => {
                 let (snapshot, kept) = decode(id, store.get(id).await?.into_vec())?;
@@ -464,13 +496,14 @@ impl LedgerState {
             }
             None => (None, None),
         };
-        let state = Self::load_from_snapshot(store, record, snapshot).await?;
+        let state = Self::load_from_snapshot(store, record, listed, snapshot).await?;
         Ok((state, root))
     }
 
     async fn load_from_snapshot<C: ContentStore + Clone + 'static>(
         store: C,
         record: NsRecord,
+        listed: Vec<(i64, ContentId)>,
         snapshot: Option<LedgerSnapshot>,
     ) -> Result<Self> {
         // Handle missing index (genesis fallback)
@@ -515,6 +548,7 @@ impl LedgerState {
                 let (mut novelty_overlay, head_id, head_temporal) = Self::load_novelty(
                     store,
                     head_cid,
+                    listed,
                     snapshot.t,
                     &record.ledger_id,
                     &mut snapshot,
@@ -589,6 +623,7 @@ impl LedgerState {
     async fn load_novelty<C: ContentStore + Clone + 'static>(
         store: C,
         head_cid: &ContentId,
+        listed: Vec<(i64, ContentId)>,
         index_t: i64,
         ledger_id: &str,
         snapshot: &mut LedgerSnapshot,
@@ -613,7 +648,7 @@ impl LedgerState {
         // walk: applied oldest first once the registry knows every graph.
         let mut lifecycle: Vec<CommitGraphLifecycle> = Vec::new();
 
-        let stream = trace_first_parent_commits_by_id(store, head_cid.clone(), index_t);
+        let stream = trace_first_parent_commits_ahead(store, head_cid.clone(), index_t, listed);
         futures::pin_mut!(stream);
 
         let mut by_value: Vec<Flake> = Vec::new();

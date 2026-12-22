@@ -801,6 +801,74 @@ impl fluree_db_nameservice::NameServiceLookup for DynamoDbNameService {
         let records = self.raw_branch_records(ledger_name).await?;
         fluree_db_nameservice::read_all_resolved(self, records).await
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> std::result::Result<Option<Vec<(i64, ContentId)>>, NameServiceError> {
+        let pk = Self::normalize(ledger_id)?;
+        // Half-open range `(since_t, +inf)` over the `commit#` SK namespace:
+        // BETWEEN the padded `since_t+1` and the all-9s upper bound.
+        let lo = Self::commit_index_sk(since_t.saturating_add(1));
+        let hi = format!("{SK_COMMIT_PREFIX}{}", "9".repeat(COMMIT_SK_PAD));
+
+        let mut out: Vec<(i64, ContentId)> = Vec::new();
+        let mut last_key: Option<Item> = None;
+        loop {
+            let mut req = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("#pk = :pk AND #sk BETWEEN :lo AND :hi")
+                .expression_attribute_names("#pk", ATTR_PK)
+                .expression_attribute_names("#sk", ATTR_SK)
+                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
+                .expression_attribute_values(":lo", AttributeValue::S(lo.clone()))
+                .expression_attribute_values(":hi", AttributeValue::S(hi.clone()))
+                .consistent_read(true);
+            if let Some(ref start) = last_key {
+                req = req.set_exclusive_start_key(Some(start.clone()));
+            }
+
+            let resp = req.send().await.map_err(|e| {
+                NameServiceError::storage(format!(
+                    "DynamoDB commit-index Query failed: {}",
+                    aws_sdk_dynamodb::error::DisplayErrorContext(&e)
+                ))
+            })?;
+
+            for item in resp.items() {
+                let t = item
+                    .get(ATTR_COMMIT_T)
+                    .and_then(|v| v.as_n().ok())
+                    .and_then(|n| n.parse::<i64>().ok());
+                let cid = item
+                    .get(ATTR_COMMIT_CID)
+                    .and_then(|v| v.as_s().ok())
+                    .and_then(|s| s.parse::<ContentId>().ok());
+                if let (Some(t), Some(cid)) = (t, cid) {
+                    out.push((t, cid));
+                }
+            }
+
+            match resp.last_evaluated_key() {
+                Some(k) if !k.is_empty() => last_key = Some(k.clone()),
+                _ => break,
+            }
+        }
+
+        // Zero rows in range = this ledger has no commit-index (old ledger, or
+        // none yet above `since_t`); signal fallback to the serial DAG walk.
+        // The indexer re-validates coverage before trusting a non-empty result.
+        if out.is_empty() {
+            return Ok(None);
+        }
+
+        // SK order already yields ascending `t`, but sort defensively.
+        out.sort_by_key(|(t, _)| *t);
+        Ok(Some(out))
+    }
 }
 
 impl DynamoDbNameService {
@@ -946,74 +1014,6 @@ impl BranchLifecycle for DynamoDbNameService {
         }
 
         Ok(())
-    }
-
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> std::result::Result<Option<Vec<(i64, ContentId)>>, NameServiceError> {
-        let pk = Self::normalize(ledger_id)?;
-        // Half-open range `(since_t, +inf)` over the `commit#` SK namespace:
-        // BETWEEN the padded `since_t+1` and the all-9s upper bound.
-        let lo = Self::commit_index_sk(since_t.saturating_add(1));
-        let hi = format!("{SK_COMMIT_PREFIX}{}", "9".repeat(COMMIT_SK_PAD));
-
-        let mut out: Vec<(i64, ContentId)> = Vec::new();
-        let mut last_key: Option<Item> = None;
-        loop {
-            let mut req = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .key_condition_expression("#pk = :pk AND #sk BETWEEN :lo AND :hi")
-                .expression_attribute_names("#pk", ATTR_PK)
-                .expression_attribute_names("#sk", ATTR_SK)
-                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
-                .expression_attribute_values(":lo", AttributeValue::S(lo.clone()))
-                .expression_attribute_values(":hi", AttributeValue::S(hi.clone()))
-                .consistent_read(true);
-            if let Some(ref start) = last_key {
-                req = req.set_exclusive_start_key(Some(start.clone()));
-            }
-
-            let resp = req.send().await.map_err(|e| {
-                NameServiceError::storage(format!(
-                    "DynamoDB commit-index Query failed: {}",
-                    aws_sdk_dynamodb::error::DisplayErrorContext(&e)
-                ))
-            })?;
-
-            for item in resp.items() {
-                let t = item
-                    .get(ATTR_COMMIT_T)
-                    .and_then(|v| v.as_n().ok())
-                    .and_then(|n| n.parse::<i64>().ok());
-                let cid = item
-                    .get(ATTR_COMMIT_CID)
-                    .and_then(|v| v.as_s().ok())
-                    .and_then(|s| s.parse::<ContentId>().ok());
-                if let (Some(t), Some(cid)) = (t, cid) {
-                    out.push((t, cid));
-                }
-            }
-
-            match resp.last_evaluated_key() {
-                Some(k) if !k.is_empty() => last_key = Some(k.clone()),
-                _ => break,
-            }
-        }
-
-        // Zero rows in range = this ledger has no commit-index (old ledger, or
-        // none yet above `since_t`); signal fallback to the serial DAG walk.
-        // The indexer re-validates coverage before trusting a non-empty result.
-        if out.is_empty() {
-            return Ok(None);
-        }
-
-        // SK order already yields ascending `t`, but sort defensively.
-        out.sort_by_key(|(t, _)| *t);
-        Ok(Some(out))
     }
 
     async fn prune_commit_index(

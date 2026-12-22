@@ -186,6 +186,14 @@ impl NameServiceLookup for PausingNameService {
     async fn heads(&self, ledger_id: &str) -> Result<Option<LedgerHeads>> {
         self.inner.heads(ledger_id).await
     }
+
+    async fn pending_commit_cids(
+        &self,
+        ledger_id: &str,
+        since_t: i64,
+    ) -> Result<Option<Vec<(i64, ContentId)>>> {
+        self.inner.pending_commit_cids(ledger_id, since_t).await
+    }
 }
 
 #[async_trait]
@@ -199,14 +207,6 @@ impl BranchLifecycle for PausingNameService {
         self.inner
             .reset_head_fenced(ledger_id, basis, snapshot)
             .await
-    }
-
-    async fn pending_commit_cids(
-        &self,
-        ledger_id: &str,
-        since_t: i64,
-    ) -> Result<Option<Vec<(i64, ContentId)>>> {
-        self.inner.pending_commit_cids(ledger_id, since_t).await
     }
 
     async fn prune_commit_index(&self, ledger_id: &str, up_to_t: i64) -> Result<()> {
