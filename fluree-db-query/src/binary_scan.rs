@@ -4388,7 +4388,30 @@ fn collect_segment_merged_ops(
     index: IndexType,
     to_t: i64,
 ) -> Option<(Vec<OverlayOp>, Vec<Flake>, EphemeralPredicateMap)> {
-    let overlay = ctx.overlay();
+    segment_merged_ops(
+        ctx.overlay(),
+        store,
+        ctx.dict_novelty(),
+        ctx.runtime_small_dicts,
+        g_id,
+        index,
+        to_t,
+    )
+}
+
+/// [`collect_segment_merged_ops`] given its overlay and dictionaries rather
+/// than a query's context: what the range provider assembles its overlay
+/// translation from (`binary_range`), so a commit re-translates only its own
+/// segment there too.
+pub(crate) fn segment_merged_ops(
+    overlay: &dyn OverlayProvider,
+    store: &Arc<BinaryIndexStore>,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+    runtime_small_dicts: Option<&RuntimeSmallDicts>,
+    g_id: GraphId,
+    index: IndexType,
+    to_t: i64,
+) -> Option<(Vec<OverlayOp>, Vec<Flake>, EphemeralPredicateMap)> {
     let segs = overlay.overlay_segments(g_id);
     // Non-segment-native overlays report one synthetic segment; route them to
     // the whole-graph path (preserves reasoning-overlay behaviour exactly).
@@ -4413,8 +4436,8 @@ fn collect_segment_merged_ops(
         let cached = translate_segment_cached(
             overlay,
             store,
-            ctx.dict_novelty(),
-            ctx.runtime_small_dicts,
+            dict_novelty,
+            runtime_small_dicts,
             g_id,
             index,
             order,

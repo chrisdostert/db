@@ -251,22 +251,58 @@ fn cached_overlay_translation(
         return Some(Arc::clone(hit));
     }
 
-    let OverlayTranslateV3Result {
-        mut ops,
-        mut raw,
-        ephemeral_p_id_to_sid,
-        failed: _,
-    } = translate_overlay_ops_v3_with_raw(
-        overlay,
-        g_id,
-        index,
-        effective_to_t,
-        store,
-        dict_novelty,
-        runtime_small_dicts,
-        |_| true,
-        warn_ctx,
-    );
+    // Each novelty segment's translation is kept across commits (the same
+    // cache the binary scan's merge reads): a commit translates its own
+    // segment alone, and the rest are merged as integers. Without that
+    // every commit re-translated the whole novelty here, a dictionary probe
+    // a flake, on the first range read after it: on a ledger written to
+    // steadily, reads cost as much as all it held unindexed. The whole walk
+    // answers when a segment can't be kept (an ad-hoc predicate id, a
+    // failure other than an unsupported value), and for a layered
+    // dictionary (a staged view's), whose ids are its view's alone.
+    let segmented = if dict_novelty.parent().is_some() {
+        None
+    } else {
+        crate::binary_scan::segment_merged_ops(
+            overlay,
+            store,
+            Some(dict_novelty),
+            Some(runtime_small_dicts),
+            g_id,
+            index,
+            effective_to_t,
+        )
+    };
+    let (mut ops, mut raw, ephemeral_p_id_to_sid) = match segmented {
+        Some((ops, mut raw, ephemeral)) => {
+            // Each segment's in comparator order; together, sorted once.
+            raw.sort_by(index.comparator());
+            (
+                ops,
+                raw,
+                ephemeral.into_iter().map(|(sid, id)| (id, sid)).collect(),
+            )
+        }
+        None => {
+            let OverlayTranslateV3Result {
+                ops,
+                raw,
+                ephemeral_p_id_to_sid,
+                failed: _,
+            } = translate_overlay_ops_v3_with_raw(
+                overlay,
+                g_id,
+                index,
+                effective_to_t,
+                store,
+                dict_novelty,
+                runtime_small_dicts,
+                |_| true,
+                warn_ctx,
+            );
+            (ops, raw, ephemeral_p_id_to_sid)
+        }
+    };
     let order = index_type_to_sort_order(index);
     fluree_db_binary_index::read::types::sort_overlay_ops(&mut ops, order);
     fluree_db_binary_index::read::types::resolve_overlay_ops(&mut ops);

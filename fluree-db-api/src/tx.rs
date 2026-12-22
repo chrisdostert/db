@@ -699,6 +699,24 @@ pub(crate) async fn load_transaction_config(
         .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))
 }
 
+/// [`load_transaction_config`], kept on the ledger's handle until a write of
+/// the config graph moves its marker, as a view keeps it: a ledger written
+/// to steadily read its whole config graph each commit.
+async fn cached_transaction_config(
+    fluree: &crate::Fluree,
+    ledger: &LedgerState,
+) -> std::result::Result<Option<Arc<LedgerConfig>>, fluree_db_transact::TransactError> {
+    crate::policy_view::resolve_ledger_config_cached(
+        fluree,
+        &ledger.snapshot,
+        &*ledger.novelty,
+        Some(&ledger.novelty),
+        ledger.t(),
+    )
+    .await
+    .map_err(|e| fluree_db_transact::TransactError::ConfigUnavailable(e.to_string()))
+}
+
 /// How `ledger` stores lists, read from its config at its head, the state a
 /// transaction stages on. A data model this release does not know refuses
 /// the write: storing under the wrong model would corrupt the ledger.
@@ -772,6 +790,7 @@ async fn write_list_storage(
 /// writes only system graphs reads none: neither governs `#config` or
 /// `#txn-meta`, so there is nothing to enforce, and a config repair never
 /// depends on reading the config it repairs.
+#[cfg(feature = "shacl")]
 pub(crate) async fn enforcement_config(
     view: &StagedLedger,
 ) -> std::result::Result<Option<Arc<LedgerConfig>>, fluree_db_transact::TransactError> {
@@ -801,13 +820,16 @@ impl ConfigRead {
         Self(Arc::new(tokio::sync::OnceCell::new_with(Some(config))))
     }
 
-    /// The config `state` holds, read on first use.
+    /// The config `state` holds, read on first use: from the ledger's
+    /// handle, which keeps it until a write of the config graph moves its
+    /// marker (as a view reads it).
     async fn get(
         &self,
+        fluree: &crate::Fluree,
         state: &LedgerState,
     ) -> std::result::Result<Option<Arc<LedgerConfig>>, fluree_db_transact::TransactError> {
         self.0
-            .get_or_try_init(|| load_transaction_config(state))
+            .get_or_try_init(|| cached_transaction_config(fluree, state))
             .await
             .cloned()
     }
@@ -2476,10 +2498,16 @@ pub(crate) async fn check_staged_write(
     // an operation of a multi-operation request, else the write's own base.
     let governance = checks.request.map(|request| &request.state);
     let config = match (checks.request, checks.config) {
-        (None, None) => enforcement_config(view).await,
+        // The config on the ledger's handle, kept until a write of the
+        // config graph moves its marker (as a view reads it): a ledger
+        // written to steadily read its whole config graph each commit.
+        (None, None) if writes_user_graph(view) => {
+            cached_transaction_config(resolve_ctx.fluree, view.base()).await
+        }
+        (None, None) => Ok(None),
         _ if !writes_user_graph(view) => Ok(None),
-        (Some(request), _) => request.config.get(&request.state).await,
-        (None, Some(read)) => read.get(view.base()).await,
+        (Some(request), _) => request.config.get(resolve_ctx.fluree, &request.state).await,
+        (None, Some(read)) => read.get(resolve_ctx.fluree, view.base()).await,
     }
     .map_err(StagedWriteError::Failed)?;
 
