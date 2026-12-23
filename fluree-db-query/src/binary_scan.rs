@@ -4662,7 +4662,7 @@ fn find_string_id_v3(
 
 /// [`find_string_id_v3`] for callers that treat "not in dict" as an error,
 /// rendering a miss as `NotFound`.
-fn resolve_string_v3(
+pub(crate) fn resolve_string_v3(
     value: &str,
     store: &BinaryIndexStore,
     dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,

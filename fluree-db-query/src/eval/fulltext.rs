@@ -57,10 +57,9 @@ const ANALYZER_VERSION: u8 = 1;
 // Novelty delta types
 // =============================================================================
 
-/// Novelty delta for a single (g_id, p_id) fulltext predicate.
-///
-/// Built by scanning overlay flakes and analyzing @fulltext strings.
-/// Cached per read state, predicate, language and analyzer version.
+/// What novelty changes of one predicate's texts in one language
+/// ([`build_novelty_deltas`]).
+#[derive(Default)]
 struct NoveltyFulltextDelta {
     /// Precomputed delta_df per term: net change in document frequency.
     /// Built once during delta construction; O(1) lookup at scoring time.
@@ -109,12 +108,6 @@ pub(crate) fn analyzed(language: Language, text: &str) -> Arc<AnalyzedText> {
     })
 }
 
-struct NoveltyDocEntry {
-    text: Arc<AnalyzedText>,
-    /// Net assertions - retractions for this string_id (after de-staling).
-    triple_count_delta: i64,
-}
-
 // =============================================================================
 // Novelty delta cache
 // =============================================================================
@@ -132,14 +125,29 @@ struct NoveltyCacheKey {
     /// The graph, index, overlay and `t` the delta is built from.
     state: fluree_db_core::ReadState,
     p_id: u32,
-    /// Arena bucket language — deltas are built per (g_id, p_id, language)
-    /// because the analyzer and overlay filter both depend on language.
-    lang: LangKey,
     analyzer_version: u8,
 }
 
-static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyFulltextDelta>>> =
-    Lazy::new(|| SyncCache::builder().max_capacity(64).build());
+/// One predicate's deltas, by the language that analyzes its texts.
+type NoveltyDeltas = HashMap<Language, NoveltyFulltextDelta>;
+
+/// The most deltas [`NOVELTY_CACHE`] keeps, by the bytes of their terms.
+const NOVELTY_BYTES: u64 = 32 << 20;
+
+/// By weight, not count: one search asks this of every predicate it reads.
+static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyDeltas>>> = Lazy::new(|| {
+    SyncCache::builder()
+        .max_capacity(NOVELTY_BYTES)
+        .weigher(|_, deltas: &Arc<NoveltyDeltas>| {
+            let terms: usize = deltas
+                .values()
+                .flat_map(|d| d.delta_df.keys())
+                .map(|t| t.len() + 48)
+                .sum();
+            u32::try_from(terms + 256).unwrap_or(u32::MAX)
+        })
+        .build()
+});
 
 /// Drop every novelty delta kept across queries: each holds the terms of
 /// the full-text values novelty asserted.
@@ -154,43 +162,35 @@ pub(crate) fn clear_novelty_deltas() {
 // Delta build
 // =============================================================================
 
-/// Build a novelty delta by scanning overlay flakes for a specific
-/// `(g_id, p_id, lang_id)` bucket.
+/// What novelty changes of `target_p_sid`'s texts, in every language it
+/// holds them, by one scan of its flakes.
 ///
-/// Filter semantics:
-/// - Every flake with `flake.p == target_p_sid` is a candidate.
-/// - `@fulltext`-datatype flakes are routed to the English bucket only
-///   (their arena is always keyed under the dict-assigned `"en"` lang_id,
-///   regardless of any per-row lang metadata).
-/// - Non-`@fulltext` flakes are routed to the bucket whose language matches
-///   the flake's `rdf:langString` tag. Untagged (`xsd:string`) values fall
-///   into the English bucket.
-///
-/// Analyzer selection: one analyzer per bucket, chosen from
-/// `Language::from_bcp47(bucket_lang_tag)`. The per-row analyzer choice is
-/// implicit — since all rows that survive the filter share the bucket's
-/// language, the analyzer is fixed for the whole scan.
+/// Each text counts in the language that analyzes it, as the arenas have it:
+/// a tagged string its tag's ([`Language::from_bcp47`]), a string without a
+/// tag and an `@fulltext` value English.
 ///
 /// De-stales overlay ops: keeps only the latest op (by `t`) per triple
 /// `(subject, text, list_index)`, so re-assertions and retractions
 /// are counted correctly.
-fn build_novelty_delta(
+fn build_novelty_deltas(
     overlay: &dyn OverlayProvider,
     g_id: fluree_db_core::GraphId,
     target_p_sid: &Sid,
     to_t: i64,
-    bucket_lang_tag: &str,
-) -> NoveltyFulltextDelta {
+) -> NoveltyDeltas {
     let fulltext_dt_sid = Sid::new(FLUREE_DB, "fullText");
-    let bucket_language = Language::from_bcp47(bucket_lang_tag);
-    let bucket_is_english = bucket_language == Language::English;
 
     // Phase 1: Scan overlay and de-stale — keep latest op per triple.
-    // Triple key: (subject Sid, text, list_index) — collision-free.
+    // Triple key: (language, subject Sid, text, list_index) — collision-free.
     // List index distinguishes multiple values of the same string on one subject
     // (e.g., JSON-LD arrays where the same text appears at different positions).
     // Value: (t, op)
-    type TripleKey = (Sid, String, Option<fluree_db_core::list_index::ListPlace>);
+    type TripleKey = (
+        Language,
+        Sid,
+        String,
+        Option<fluree_db_core::list_index::ListPlace>,
+    );
     let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
 
     // The predicate's own flakes alone: a search asks this of every property
@@ -206,89 +206,49 @@ fn build_novelty_delta(
         false,
         to_t,
         &mut |flake| {
-            // Filter by predicate (Sid comparison)
             if flake.p != *target_p_sid {
                 return;
             }
-
-            let is_datatype_fulltext = flake.dt == fulltext_dt_sid;
-            // Compute which bucket this flake belongs to:
-            //   - @fulltext datatype → English bucket only.
-            //   - Else lang-tagged string → bucket matching the tag.
-            //   - Else untagged string → English bucket.
-            // A flake that doesn't match the caller's bucket is skipped.
-            let belongs_to_this_bucket = if is_datatype_fulltext {
-                bucket_is_english
-            } else {
-                match flake.m.as_ref().and_then(|m| m.lang.as_deref()) {
-                    Some(tag) => Language::from_bcp47(tag) == bucket_language,
-                    None => bucket_is_english,
-                }
-            };
-            if !belongs_to_this_bucket {
+            let FlakeValue::String(text) = &flake.o else {
                 return;
-            }
-
-            // Extract string content
-            let text = match &flake.o {
-                FlakeValue::String(s) => s.clone(),
-                _ => return,
             };
-
+            let language = match flake.m.as_ref().and_then(|m| m.lang.as_deref()) {
+                Some(tag) if flake.dt != fulltext_dt_sid => Language::from_bcp47(tag),
+                _ => Language::English,
+            };
             // Include the list place for multi-valued properties
             let list_idx = flake.m.as_ref().and_then(fluree_db_core::FlakeMeta::place);
-            let triple_key = (flake.s.clone(), text, list_idx);
+            let triple_key = (language, flake.s.clone(), text.clone(), list_idx);
 
             keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op);
         },
     );
 
-    // Phase 2: Build per-doc entries from de-staled ops.
-    // Group by text, accumulate triple_count_delta per text.
-    let mut doc_entries: HashMap<&str, NoveltyDocEntry> = HashMap::new();
-
-    for ((_, text, _), (_t, op)) in &latest_ops {
-        let entry = doc_entries
-            .entry(text.as_str())
-            .or_insert_with(|| NoveltyDocEntry {
-                text: analyzed(bucket_language, text),
-                triple_count_delta: 0,
-            });
-        if *op {
-            entry.triple_count_delta += 1;
-        } else {
-            entry.triple_count_delta -= 1;
-        }
+    // Phase 2: Per text, its assertions less its retractions.
+    let mut net: HashMap<(Language, &str), i64> = HashMap::new();
+    for ((language, _, text, _), (_t, op)) in &latest_ops {
+        *net.entry((*language, text)).or_insert(0) += if *op { 1 } else { -1 };
     }
 
-    // Phase 3: Compute aggregates and precompute delta_df.
-    let mut delta_n: i64 = 0;
-    let mut delta_sum_dl: i64 = 0;
-
-    // Remove entries with zero net delta (no-ops)
-    doc_entries.retain(|_text, entry| {
-        if entry.triple_count_delta == 0 {
-            return false;
-        }
-        delta_n += entry.triple_count_delta;
-        delta_sum_dl += entry.triple_count_delta * entry.text.doc_len as i64;
-        true
-    });
-
-    // Precompute delta_df: for each term, sum triple_count_delta across docs containing it.
-    // This makes per-row scoring O(query_terms) instead of O(query_terms × novelty_docs).
-    let mut delta_df: HashMap<String, i64> = HashMap::new();
-    for entry in doc_entries.values() {
-        for term in entry.text.term_freqs.keys() {
-            *delta_df.entry(term.clone()).or_insert(0) += entry.triple_count_delta;
+    // Phase 3: Each language's aggregates, and per term the documents that
+    // hold it, so per-row scoring is O(query_terms) and not
+    // O(query_terms × novelty_docs).
+    let mut deltas = NoveltyDeltas::new();
+    for ((language, text), count) in net.into_iter().filter(|(_, count)| *count != 0) {
+        let text = analyzed(language, text);
+        let delta = deltas.entry(language).or_default();
+        delta.delta_n += count;
+        delta.delta_sum_dl += count * i64::from(text.doc_len);
+        for term in text.term_freqs.keys() {
+            match delta.delta_df.get_mut(term) {
+                Some(df) => *df += count,
+                None => {
+                    delta.delta_df.insert(term.clone(), count);
+                }
+            }
         }
     }
-
-    NoveltyFulltextDelta {
-        delta_df,
-        delta_n,
-        delta_sum_dl,
-    }
+    deltas
 }
 
 /// Resolve string text → string_id using persisted dict then novelty dict.
@@ -310,20 +270,12 @@ fn resolve_string_id(
     None
 }
 
-/// Get or build the novelty delta for `(g_id, p_id, lang_id)`, using the
-/// global cache.
-///
-/// `lang_id` is the arena-bucket lang_id the caller is about to score
-/// against. The delta's overlay filter and analyzer both key off the
-/// BCP-47 tag associated with that lang_id — resolved via the binary
-/// store's language dict. Missing tag falls back to `"en"`.
-fn get_or_build_delta(
+/// What novelty changes of `p_id`'s texts, by language, kept per read state.
+fn novelty_deltas(
     ctx: &ExecutionContext<'_>,
     g_id: fluree_db_core::GraphId,
     p_id: u32,
-    lang: &LangKey,
-    bucket_lang_tag: &str,
-) -> Option<Arc<NoveltyFulltextDelta>> {
+) -> Option<Arc<NoveltyDeltas>> {
     if !crate::fast_path_common::overlay_has_novelty(ctx) {
         return None;
     }
@@ -334,16 +286,13 @@ fn get_or_build_delta(
     let pred_iri = binary_store.resolve_predicate_iri(p_id)?;
     let target_p_sid = binary_store.encode_iri(pred_iri);
 
+    // Nothing to keep for a predicate novelty does not touch.
+    if crate::fast_path_common::predicate_overlay_extent(ctx, g_id, &target_p_sid) == Some(0) {
+        return None;
+    }
+
     let to_t = ctx.to_t;
-    let build = || {
-        Arc::new(build_novelty_delta(
-            overlay,
-            g_id,
-            &target_p_sid,
-            to_t,
-            bucket_lang_tag,
-        ))
-    };
+    let build = || Arc::new(build_novelty_deltas(overlay, g_id, &target_p_sid, to_t));
     // The binary store is the snapshot's, which the state names by its root.
     let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, to_t);
     let Ok(state) = fluree_db_core::ReadState::of(db) else {
@@ -352,7 +301,6 @@ fn get_or_build_delta(
     let key = NoveltyCacheKey {
         state,
         p_id,
-        lang: lang.clone(),
         analyzer_version: ANALYZER_VERSION,
     };
     Some(NOVELTY_CACHE.get_with(key, build))
@@ -662,15 +610,7 @@ pub(crate) fn get_or_prepare(
             .filter(|_| lang_id != 0)
             .and_then(|s| s.resolve_language_tag(lang_id))
             .unwrap_or_else(|| "en".to_string());
-        prepare_bucket(
-            ctx,
-            arena,
-            g_id,
-            p_id,
-            &LangKey::Id(lang_id),
-            &bucket_tag,
-            query_str,
-        )
+        prepare_bucket(ctx, arena, g_id, p_id, &bucket_tag, query_str)
     };
     let overlay = ctx.overlay();
     let Some(content_version) = overlay.content_version() else {
@@ -723,23 +663,15 @@ fn prepare_bucket(
     arena: &FulltextArena,
     g_id: fluree_db_core::GraphId,
     p_id: u32,
-    lang: &LangKey,
     bucket_tag: &str,
     query_str: &Arc<str>,
 ) -> Arc<PreparedFulltextQuery> {
     let language = Language::from_bcp47(bucket_tag);
-    let delta = get_or_build_delta(ctx, g_id, p_id, lang, bucket_tag);
-    let stems = query_stems(
-        Analyzer::shared(language),
-        arena,
-        delta.as_deref(),
-        query_str,
-    );
+    let deltas = novelty_deltas(ctx, g_id, p_id);
+    let delta = deltas.as_ref().and_then(|d| d.get(&language));
+    let stems = query_stems(Analyzer::shared(language), arena, delta, query_str);
     Arc::new(PreparedFulltextQuery::compute(
-        arena,
-        delta.as_deref(),
-        language,
-        stems,
+        arena, delta, language, stems,
     ))
 }
 
@@ -753,7 +685,7 @@ pub(crate) fn empty_arena() -> &'static FulltextArena {
 /// [`get_or_prepare`] for a configured property's values in a language only
 /// novelty holds (`tag`, which no index has a language id for): scored from
 /// novelty alone, against [`empty_arena`].
-fn get_or_prepare_novel(
+pub(crate) fn get_or_prepare_novel(
     ctx: &ExecutionContext<'_>,
     g_id: fluree_db_core::GraphId,
     p_id: u32,
@@ -761,7 +693,7 @@ fn get_or_prepare_novel(
     query_str: &Arc<str>,
 ) -> Arc<PreparedFulltextQuery> {
     let lang = LangKey::Tag(Arc::from(tag.to_ascii_lowercase()));
-    let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, &lang, tag, query_str);
+    let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, tag, query_str);
     let Some(overlay) = ctx.overlay else {
         return prepare();
     };
@@ -771,7 +703,7 @@ fn get_or_prepare_novel(
             PreparedKey {
                 state,
                 p_id,
-                lang: lang.clone(),
+                lang,
                 analyzer_version: ANALYZER_VERSION,
                 query: Arc::clone(query_str),
             },
@@ -1029,7 +961,7 @@ pub fn eval_fulltext<R: RowAccess>(
 ///
 /// Fallback path used when no FulltextArena is available. Uses only per-document
 /// term-frequency saturation without corpus-wide IDF or avgdl normalization.
-fn score_tf_saturation(doc_text: &str, query_text: &str) -> f64 {
+pub(crate) fn score_tf_saturation(doc_text: &str, query_text: &str) -> f64 {
     let analyzer = Analyzer::shared(Language::English);
 
     let query_terms = analyzer.analyze_to_strings(query_text);
@@ -1435,7 +1367,7 @@ mod tests {
             }),
         };
 
-        // Build the de-staling map the same way build_novelty_delta does
+        // Build the de-staling map the same way build_novelty_deltas does
         type TripleKey = (Sid, String, Option<fluree_db_core::list_index::ListPlace>);
         let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
 

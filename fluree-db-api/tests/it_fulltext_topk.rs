@@ -1,7 +1,8 @@
 //! The top-k fulltext fast path against the generic pipeline: the same
 //! answers, from an index with novelty over it (strings it added, strings it
-//! retracted, a value it replaced), for words, prefixes and languages; and
-//! the fast path is what served them.
+//! retracted, a value it replaced, predicates and languages the index holds
+//! nothing of), for words, prefixes and languages; and the fast path is what
+//! served them.
 //!
 //! Own test binary: it toggles the process-global fast-path kill switch and
 //! captures the fast path's event.
@@ -68,6 +69,47 @@ fn agree(fast: &[(String, f64)], slow: &[(String, f64)], what: &str) {
         above(slow),
         "{what}: the same rows above the cut"
     );
+}
+
+/// Every `(subject, object, score)` row matching `pattern`, the object with
+/// its tag or type: the fast path's, which must have served it, checked
+/// against the pipeline's.
+async fn served(
+    fluree: &support::MemoryFluree,
+    ledger: &support::MemoryLedger,
+    pattern: &str,
+    query: &str,
+) -> Vec<String> {
+    let sparql = format!(
+        "PREFIX ex: <http://example.org/> SELECT ?s ?n ?score WHERE {{ {pattern} \
+         BIND(fulltext(?n, \"{query}\") AS ?score) FILTER(?score > 0) }} ORDER BY DESC(?score) LIMIT 10000"
+    );
+    let answered = || async {
+        let result = support::query_sparql(fluree, ledger, &sparql)
+            .await
+            .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+        let rows = result.to_jsonld(&ledger.snapshot).expect("jsonld");
+        let mut rows: Vec<String> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        rows.sort();
+        rows
+    };
+    let (events, guard) = support::span_capture::init_test_tracing();
+    let fast = answered().await;
+    drop(guard);
+    assert!(events.has_event(SERVED), "{pattern} {query}: served");
+    fluree_db_api::set_fast_paths_disabled(true);
+    let slow = answered().await;
+    fluree_db_api::set_fast_paths_disabled(false);
+    assert_eq!(
+        fast, slow,
+        "{pattern} {query}: the same rows, scores and all"
+    );
+    fast
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -154,6 +196,9 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
             })
         })
         .collect();
+    // One text twice on one subject, with a tag and without.
+    let twin = json!({ "@id": "ex:twin", "ex:note": [ "twin tour", { "@value": "twin tour", "@language": "en" } ] });
+    let graph: Vec<_> = graph.into_iter().chain([twin]).collect();
     let ledger = fluree.ledger(ledger_id).await.expect("ledger");
     let ledger = fluree
         .insert(
@@ -263,33 +308,16 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         "?s ex:note ?n . FILTER(LANG(?n) = \"\")",
         "?s ?p ?n . VALUES ?p { ex:name ex:note }",
     ] {
-        let sparql = format!(
-            "PREFIX ex: <http://example.org/> SELECT ?s ?n ?score WHERE {{ {pattern} \
-             BIND(fulltext(?n, \"aus* berlin\") AS ?score) FILTER(?score > 0) }} ORDER BY DESC(?score) LIMIT 1000"
-        );
-        let answered = |r: &serde_json::Value| {
-            let mut rows: Vec<String> = r
-                .as_array()
-                .expect("rows")
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect();
-            rows.sort();
-            rows
-        };
-        let fast = support::query_sparql(&fluree, &ledger, &sparql)
-            .await
-            .expect("fast");
-        let fast = answered(&fast.to_jsonld(&ledger.snapshot).expect("jsonld"));
-        fluree_db_api::set_fast_paths_disabled(true);
-        let slow = support::query_sparql(&fluree, &ledger, &sparql)
-            .await
-            .expect("slow");
-        fluree_db_api::set_fast_paths_disabled(false);
-        let slow = answered(&slow.to_jsonld(&ledger.snapshot).expect("jsonld"));
-        assert!(!fast.is_empty(), "{pattern}: something matches");
-        assert_eq!(fast, slow, "{pattern}: the same rows, objects and all");
+        let rows = served(&fluree, &ledger, pattern, "aus* berlin").await;
+        assert!(!rows.is_empty(), "{pattern}: something matches");
     }
+    // A tag names its language in any case, once.
+    let en = "?s ex:name ?n . FILTER(LANG(?n) = \"en\")";
+    let upper = "?s ex:name ?n . FILTER(LANG(?n) IN (\"EN\", \"en\"))";
+    assert_eq!(
+        served(&fluree, &ledger, upper, "aus*").await,
+        served(&fluree, &ledger, en, "aus*").await
+    );
 
     // A word being typed finds what it begins, and what a retraction
     // removed is gone.
@@ -364,35 +392,126 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         }
     }
 
-    // A language no index holds, only novelty: the pipeline answers, from
-    // novelty alone as well.
+    // One of a subject's two equal texts retracted leaves the other.
+    let ledger = fluree
+        .update(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/" },
+                "delete": { "@id": "ex:twin", "ex:note": { "@value": "twin tour", "@language": "en" } }
+            }),
+        )
+        .await
+        .expect("retracted")
+        .ledger;
+    let twin = served(&fluree, &ledger, "?s ex:note ?n .", "twin").await;
+    assert_eq!(twin.len(), 1, "the text without a tag stays: {twin:?}");
+
+    // Languages no index holds, on a property it holds, on one it holds
+    // nothing of and on one it has no id for; then some of it retracted, one
+    // value replaced and one put back.
+    let text = |v: &str, l: &str| json!({ "@value": v, "@language": l });
     let ledger = fluree
         .insert(
             ledger,
             &json!({
-                "@context": { "ex": "http://example.org/" },
-                "@id": "ex:p900",
-                "ex:name": { "@value": "australie tour", "@language": "fr" }
+                "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+                "@graph": [
+                    { "@id": "ex:n0", "ex:name": [text("australie tour", "fr"), text("australie tour", "en"), text("australie tour", "fr-ca")] },
+                    { "@id": "ex:n1", "ex:name": text("australie", "fr"), "ex:title": text("harbour australie", "fr") },
+                    { "@id": "ex:n2", "ex:name": text("tour australie zone", "fr"), "ex:note": text("tour zone", "ja") },
+                    { "@id": "ex:n3", "ex:title": [text("tour", "ja"), "tour harbour"] },
+                    { "@id": "ex:n4", "ex:motto": ["tour zone", text("tour zone", "fr"), { "@value": "tour de zone", "@type": "f:fullText" }] },
+                    { "@id": "ex:n5", "ex:motto": { "@value": "tour tour zone", "@type": "f:fullText" } }
+                ]
             }),
         )
         .await
-        .expect("inserted")
+        .expect("new languages")
         .ledger;
-    let sparql = "PREFIX ex: <http://example.org/> SELECT ?s ?score WHERE { ?s ?p ?n . VALUES ?p { ex:name ex:note } \
-         BIND(fulltext(?n, \"australie\") AS ?score) FILTER(?score > 0) } ORDER BY DESC(?score) LIMIT 5000";
-    let (events, guard) = support::span_capture::init_test_tracing();
-    let fast = rows(&fluree, &ledger, sparql).await;
-    drop(guard);
-    assert!(
-        !events.has_event(SERVED),
-        "a language only novelty holds is the pipeline's"
+    let patterns = [
+        "?s ex:name ?n .",
+        "?s ex:name ?n . FILTER(LANG(?n) = \"fr\")",
+        "?s ex:name ?n . FILTER(LANG(?n) = \"FR\")",
+        "?s ex:name ?n . FILTER(LANG(?n) IN (\"en\", \"fr\", \"fr-ca\", \"xx\"))",
+        "?s ex:title ?n .",
+        "?s ex:title ?n . FILTER(LANG(?n) IN (\"\", \"ja\"))",
+        "?s ex:motto ?n .",
+        "?s ex:motto ?n . FILTER(LANG(?n) IN (\"\", \"fr\"))",
+        "?s ex:nowhere ?n .",
+        "?s ?p ?n . VALUES ?p { ex:nowhere ex:name ex:note ex:title ex:motto ex:alias }",
+        "?s ?p ?n . VALUES ?p { ex:motto ex:note ex:title ex:name } FILTER(LANG(?n) IN (\"\", \"fr\", \"ja\"))",
+    ];
+    let queries = ["australie", "tour", "austr* zone", "tour harb*"];
+    for (pattern, query) in patterns.iter().flat_map(|p| queries.map(|q| (*p, q))) {
+        served(&fluree, &ledger, pattern, query).await;
+    }
+    let french = |rows: &[String]| rows.iter().filter(|r| r.contains("\"fr\"")).count();
+    let found = served(&fluree, &ledger, patterns[0], "australie").await;
+    assert_eq!(french(&found), 3, "the French names: {found:?}");
+    let found = served(&fluree, &ledger, patterns[1], "australie").await;
+    assert_eq!(found.len(), 3, "the French names alone: {found:?}");
+    let found = served(&fluree, &ledger, patterns[6], "tour").await;
+    assert_eq!(found.len(), 2, "the values typed as full text: {found:?}");
+
+    let change = |ledger, delete: serde_json::Value, insert: serde_json::Value| {
+        let context = json!({ "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" });
+        let update = json!({ "@context": context, "delete": delete, "insert": insert });
+        let fluree = &fluree;
+        async move {
+            fluree
+                .update(ledger, &update)
+                .await
+                .expect("changed")
+                .ledger
+        }
+    };
+    let ledger = change(
+        ledger,
+        json!([
+            { "@id": "ex:n0", "ex:name": text("australie tour", "fr") },
+            { "@id": "ex:n1", "ex:name": text("australie", "fr") },
+            { "@id": "ex:n3", "ex:title": text("tour", "ja") },
+            { "@id": "ex:n5", "ex:motto": { "@value": "tour tour zone", "@type": "f:fullText" } }
+        ]),
+        json!([{ "@id": "ex:n1", "ex:name": text("australie zone", "fr") }]),
+    )
+    .await;
+    let ledger = change(
+        ledger,
+        json!([]),
+        json!([{ "@id": "ex:n0", "ex:name": text("australie tour", "fr") }]),
+    )
+    .await;
+    let ledger = change(
+        ledger,
+        json!([{ "@id": "ex:n2", "ex:name": text("tour australie zone", "fr") }]),
+        json!([]),
+    )
+    .await;
+    for (pattern, query) in patterns.iter().flat_map(|p| queries.map(|q| (*p, q))) {
+        served(&fluree, &ledger, pattern, query).await;
+    }
+    let found = served(&fluree, &ledger, patterns[1], "australie").await;
+    assert_eq!(
+        found.len(),
+        2,
+        "one put back, one replaced, one gone: {found:?}"
     );
-    fluree_db_api::set_fast_paths_disabled(true);
-    let slow = rows(&fluree, &ledger, sparql).await;
-    fluree_db_api::set_fast_paths_disabled(false);
-    agree(&fast, &slow, "a language only novelty holds");
-    assert!(
-        fast.iter().any(|(s, _)| s == "ex:p900"),
-        "a language only novelty holds is scored: {fast:?}"
-    );
+    assert!(found.iter().all(|r| !r.contains("ex:n2")), "{found:?}");
+
+    // Indexed, the same values are found by the arenas that now hold them.
+    // (Not `ex:motto`'s: no config names it, so its arena holds its values
+    // typed as full text alone, and row by row scores its others by it too.)
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("index them all");
+    let ledger = fluree.ledger(ledger_id).await.expect("indexed");
+    let configured = patterns.iter().filter(|p| !p.contains("ex:motto"));
+    for (pattern, query) in configured.flat_map(|p| queries.map(|q| (*p, q))) {
+        served(&fluree, &ledger, pattern, query).await;
+    }
+    let found = served(&fluree, &ledger, patterns[1], "australie").await;
+    assert_eq!(found.len(), 2, "the French names, indexed: {found:?}");
 }
