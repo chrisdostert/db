@@ -597,7 +597,7 @@ crate takes plain IRIs, which is what makes it testable without a ledger.
 **Responsibilities:**
 - `SearchBackend` trait
 - BM25 backend (tantivy)
-- Vector backend (usearch, feature-gated)
+- Vector backend (feature-gated)
 - Index caching with TTL
 
 **Dependencies:**
@@ -947,7 +947,6 @@ Layer 0 (Foundation) fluree-vocab, fluree-sse, fluree-db-tabular
 
 **Search:**
 - `tantivy` - BM25 full-text search
-- `usearch` - Vector similarity search (HNSW indexes)
 
 **Analytics:**
 - `iceberg-rust` - Apache Iceberg support

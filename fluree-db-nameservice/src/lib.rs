@@ -351,7 +351,7 @@ impl NsRecord {
 pub enum GraphSourceKind {
     /// Default/named graphs stored in a ledger (RDF triple store)
     Ledger,
-    /// Persisted indexes queried through graph-integrated patterns (BM25, Vector/HNSW, Geo)
+    /// Persisted indexes queried through graph-integrated patterns (BM25, Vector, Geo)
     Index,
     /// Non-ledger data mapped into an RDF-shaped graph (Iceberg, R2RML/JDBC)
     Mapped,
@@ -365,7 +365,7 @@ pub enum GraphSourceKind {
 pub enum GraphSourceType {
     /// BM25 full-text search index
     Bm25,
-    /// Vector similarity search index (HNSW)
+    /// Vector similarity search index
     Vector,
     /// S2 geospatial index
     Geo,

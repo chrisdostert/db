@@ -37,7 +37,7 @@ Both are queried using the same SPARQL or JSON-LD Query syntax.
       │             ┌───────┴────────┐
       │             │                │
 ┌─────▼──────┐ ┌───▼───┐     ┌─────▼──────┐
-│ RDF Triple │ │ BM25  │     │  usearch   │
+│ RDF Triple │ │ BM25  │     │  vectors   │
 │   Store    │ │ Index │     │  Vector    │
 └────────────┘ └───────┘     └────────────┘
 ```
@@ -99,7 +99,7 @@ Non-ledger graph sources are registered in nameservice:
 
 ### 2. Vector Similarity
 
-**Backend:** HNSW index (embedded or remote)
+**Backend:** Vector index (embedded or remote)
 
 **Purpose:** Semantic search using embeddings
 
@@ -557,8 +557,8 @@ Execution Plan:
 
 ### Vector Graph Sources
 
-- **Index Build:** O(n log n) for HNSW
-- **Query:** O(log n) approximate
+- **Index Build:** O(n)
+- **Query:** O(n) over one byte a dimension, exact
 - **Space:** 1.5× embedding size
 - **Update:** Incremental, O(1)
 

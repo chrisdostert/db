@@ -51,7 +51,7 @@ benchmarks = []
 testing = []
 # Remote search client (HTTP client for remote search service)
 search-remote-client = ["dep:reqwest"]
-# Embedded vector search (HNSW-based approximate nearest neighbor)
+# Embedded vector search (exact nearest neighbors)
 vector = ["fluree-db-query/vector"]
 # Store-driven sync residency mode (wasm32 has it unconditionally): compiles
 # the query-entry retry loop, the load-time novelty prefetch, and the read

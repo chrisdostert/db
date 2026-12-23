@@ -41,7 +41,7 @@ Available feature flags:
 - `graphql` (default in server/CLI) - GraphQL over the schema derived from a ledger's data; implies `shacl`
 - `aws` - AWS-backed storage support (S3, storage-backed nameservice). Enables `FlureeBuilder::s3()` and S3-based JSON-LD configs.
 - `ipfs` - IPFS-backed storage via Kubo HTTP RPC
-- `vector` - Embedded vector similarity search (HNSW indexes via usearch)
+- `vector` - Embedded vector similarity search (exact)
 - `search-remote-client` - Remote search service client (HTTP client for remote BM25 and vector search services)
 - `aws-testcontainers` - Opt-in LocalStack-backed S3/DynamoDB tests (auto-start via testcontainers)
 - `full` - Convenience bundle: `native`, `credential`, `iceberg`, `sql`, `shacl`, `ipfs`, `graphql` (excludes `delta`, `aws`, `vector`, `search-remote-client`)

@@ -135,7 +135,7 @@ Graph sources differ in capabilities:
 
 ### Categories
 - **Ledger Graph Sources**: RDF graphs stored in a ledger (default graph or named graph).
-- **Index Graph Sources**: persisted indexes queried through graph-integrated patterns (BM25, Vector/HNSW).
+- **Index Graph Sources**: persisted indexes queried through graph-integrated patterns (BM25, Vector).
 - **Mapped Graph Sources**: non-ledger data mapped into an RDF-shaped graph (R2RML, Iceberg).
 
 ---

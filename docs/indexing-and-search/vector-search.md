@@ -10,7 +10,7 @@ Vector search enables similarity search using embedding vectors, supporting use 
 Fluree supports two complementary approaches:
 
 1. **Inline similarity functions** -- compute `dotProduct`, `cosineSimilarity`, or `euclideanDistance` directly in queries using `bind`. No external index required.
-2. **HNSW vector indexes** -- build dedicated approximate-nearest-neighbor (ANN) indexes for large-scale similarity search using the `f:*` query pattern.
+2. **Vector indexes** -- build a dedicated index, exact at every size, for similarity search using the `f:*` query pattern.
 
 ## The `@vector` Datatype
 
@@ -405,23 +405,23 @@ Function names are case-insensitive in SPARQL. All of these are equivalent:
 - `cosineSimilarity`, `COSINESIMILARITY`, `cosine_similarity`
 - `euclideanDistance`, `EUCLIDEANDISTANCE`, `euclidean_distance`
 
-## HNSW Vector Indexes
+## Vector Indexes
 
-For large-scale similarity search, Fluree provides dedicated HNSW (Hierarchical Navigable Small World) vector indexes. These are approximate nearest-neighbor (ANN) indexes that trade exact results for dramatically faster query times on large datasets.
+For similarity search over a whole property, Fluree provides dedicated vector indexes. Their results are exact at every size: a search compares the query with every vector as one byte a dimension, which bounds each score, then scores in full those whose bound reaches the results. A graph index  is faster on tens of millions of vectors, but loses what lies apart from the rest once much of an index is near copies.
 
-Vector indexes are implemented using embedded [usearch](https://github.com/unum-cloud/usearch) following the same architecture as BM25:
+Vector indexes follow the same architecture as BM25:
 
-- Embedded in-process HNSW indexes (no external service required)
+- Embedded, in process (no external service required)
 - Remote mode via dedicated search service (`fluree-search-httpd`)
 - Snapshot-based persistence with watermarks
 - Incremental sync for efficient updates
 - Feature-gated via `vector` feature flag
 
-**v1 limitation**: HNSW vector search is **head-only**. Time-travel queries (e.g. `@t:`) are not supported.
+**v1 limitation**: vector search is **head-only**. Time-travel queries (e.g. `@t:`) are not supported.
 
 ### Creating Vector Indexes
 
-> **HTTP/Docker users:** there is no HTTP endpoint for creating vector indexes today. Index creation is Rust-API-only. To use HNSW vector search from an HTTP-only deployment, create the index using a Rust program (or the Rust API embedded in your application) against the storage your Fluree server reads, then run queries normally via `POST /v1/fluree/query`. On file storage, a directory is used by one process at a time and the server locks it ([One process per directory](../operations/storage.md#one-process-per-directory)), so stop the server while the Rust program creates the index, then start it again.
+> **HTTP/Docker users:** there is no HTTP endpoint for creating vector indexes today. Index creation is Rust-API-only. To use vector search from an HTTP-only deployment, create the index using a Rust program (or the Rust API embedded in your application) against the storage your Fluree server reads, then run queries normally via `POST /v1/fluree/query`. On file storage, a directory is used by one process at a time and the server locks it ([One process per directory](../operations/storage.md#one-process-per-directory)), so stop the server while the Rust program creates the index, then start it again.
 
 #### Rust API
 
@@ -462,9 +462,6 @@ println!("Indexed {} vectors", result.vector_count);
 | `embedding_property` | Property containing embeddings | Required |
 | `dimensions` | Vector dimensions | Required |
 | `metric` | Distance metric (Cosine, Dot, Euclidean) | Cosine |
-| `connectivity` | HNSW M parameter | 16 |
-| `expansion_add` | efConstruction parameter | 128 |
-| `expansion_search` | efSearch parameter | 64 |
 
 ### Query Syntax
 
@@ -606,9 +603,9 @@ Measures straight-line distance. Best for:
 - Image feature vectors
 - When absolute position matters
 
-Raw score range: [0, +inf). In HNSW index results, normalized to (0, 1] via `1 / (1 + distance)`.
+Raw score range: [0, +inf). In vector index results, normalized to (0, 1] via `1 / (1 + distance)`.
 
-**Note**: In HNSW index results (`f:*` queries), all metrics are normalized to "higher is better". In inline similarity functions, `euclideanDistance` returns the raw L2 distance (lower = more similar).
+**Note**: In vector index results (`f:*` queries), all metrics are normalized to "higher is better". In inline similarity functions, `euclideanDistance` returns the raw L2 distance (lower = more similar).
 
 ## Deployment Modes
 
@@ -709,56 +706,17 @@ laptop-class hardware.
 - **SIMD acceleration**: Fluree uses runtime-detected SIMD kernels (SSE2/AVX on x86_64, NEON on ARM) for vectorized dot/cosine/L2 computation, reading indexed vectors zero-copy from the packed f32 shards
 - **Prefer `dotProduct` for normalized embeddings**: for unit-normalized vectors (most transformer embeddings), dot product ranks identically to cosine similarity, computes fewer terms, and is the only scoring function served by the top-k fast path today
 
-### When to consider HNSW
+### Vector indexes
 
-Inline similarity functions perform a brute-force scan over all candidate vectors. This scales linearly and remains fast for moderate datasets, but at larger scales an HNSW index provides O(log n) approximate nearest-neighbor search.
-
-**Rule of thumb** (768-dim; scale thresholds down for higher dimensions).
-The two columns matter: queries matching the top-k fast-path signature scale
-much further than general-shape queries (extra joins, cosine/euclidean,
-projected vectors, policy-enforced views), which pay pipeline costs per row.
-
-| Vector count (per property) | Top-k signature (`dotProduct` + order/limit) | General-shape queries |
-|----------------------------|----------------------------------------------|----------------------|
-| < 100K | Flat scan is interactive (< ~20 ms indexed). | Flat scan works well (< ~60 ms indexed). |
-| 100K -- 1M | Flat scan stays interactive (~20-170 ms, memory-resident). HNSW optional. | **Start evaluating HNSW**; flat scan runs ~60-600 ms. |
-| 1M -- 10M | Flat scan viable for sub-second budgets if shards are memory-resident (~0.2-1.7 s). HNSW for strict latency. | HNSW strongly recommended for interactive latency. |
-| > 10M | HNSW (or other ANN index) is the default recommendation. | HNSW default; flat scan becomes I/O- and cache-bound. |
-
-Remember the trade: the HNSW graph source is **eventually consistent** (it
-lags the ledger until its index refreshes), while the flat scan is exact and
-strongly consistent, including uncommitted-to-index novelty. If your workload
-needs read-your-writes similarity search, that pushes the flat-scan ceiling up;
-if it needs guaranteed low latency at any corpus size, that pulls HNSW in
-earlier.
-
-Factors that shift the crossover:
-
-- **Query shape**: only the canonical top-k signature gets the fast path — check both columns above
-- **Hardware**: Fast NVMe / large RAM pushes the threshold higher; object storage (S3) pulls it lower (first-touch shard loads dominate cold queries)
-- **Latency target**: A 50 ms budget favors HNSW earlier than a 2-second budget
-- **Filter selectivity**: If graph patterns reduce candidates to a small fraction before scoring, flat scan remains viable at higher counts
-- **Dimensions**: the scan is memory-bandwidth-bound; 1536-dim costs ~2x the 768-dim numbers
-- **Binary indexing**: an indexed dataset scans ~10-40x faster than novelty-only — ensure background indexing runs for vector-heavy ledgers
-
-### HNSW vector indexes
-
-- **Best for**: Multi-million-vector datasets, strict latency requirements at any size, and query shapes the flat-scan fast path doesn't serve; note HNSW results are eventually consistent (the index lags the ledger until it refreshes)
-- **Complexity**: O(log n) approximate nearest neighbor
-- **Space**: ~1.5x embedding size + IRI mapping overhead
-- **Updates**: Incremental via affected-subject tracking, for indexing queries whose dependencies can be tracked completely (see [Sync Updates](#sync-updates))
-
-#### Tuning parameters
-
-| Parameter | Effect | Trade-off |
-|-----------|--------|-----------|
-| `connectivity` (M) | Graph connectivity | Higher = better recall, more memory |
-| `expansion_add` (efConstruction) | Build-time search width | Higher = better index quality, slower build |
-| `expansion_search` (efSearch) | Query-time search width | Higher = better recall, slower queries |
+- **Best for**: Interactive latency over a whole property, and query shapes the flat-scan fast path doesn't serve
+- **Results**: Exact. The index is **eventually consistent** (it lags the ledger until it syncs), where the flat scan includes what is not indexed yet
+- **Complexity**: O(n) over one byte a dimension, across cores: a median of 5.5 ms for 1M vectors of 1,024 dimensions on laptop-class hardware
+- **Memory**: 5 bytes a dimension of each vector (4 for the vector, 1 to search), and the IRI mapping
+- **Updates**: Incremental via affected-subject tracking, for indexing queries whose dependencies can be tracked completely (see [Sync Updates](#sync-updates)); each sync writes the snapshot whole
 
 ## Feature Flag
 
-The HNSW vector index functionality requires the `vector` feature:
+The vector index functionality requires the `vector` feature:
 
 ```toml
 [dependencies]

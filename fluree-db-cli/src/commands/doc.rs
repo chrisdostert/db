@@ -1480,8 +1480,8 @@ async fn query_rows(fluree: &Fluree, alias: &str, query: &Value) -> CliResult<Ve
     Ok(json.as_array().cloned().unwrap_or_default())
 }
 
-/// The BM25 index over the chunk text. There is deliberately no HNSW index:
-/// embedded indexes need usearch, which the CLI does not link. Embeddings are
+/// The BM25 index over the chunk text. There is deliberately no vector index:
+/// the CLI does not build with them. Embeddings are
 /// ledger data, so the vector lane scores them exactly with `cosineSimilarity`
 /// and a `fluree server` built with `vector` can index the same property.
 async fn ensure_indexes(fluree: &Fluree, alias: &str) -> CliResult<()> {

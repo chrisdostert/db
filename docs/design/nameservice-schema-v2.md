@@ -7,7 +7,7 @@
 This document describes the design for a unified nameservice schema that supports:
 
 1. **Ledgers** with named graphs and independent indexing
-2. **Non-ledger graph sources** (indexes/mappings like BM25, Iceberg/R2RML, Vector/HNSW, JDBC, etc.) with varying versioning semantics
+2. **Non-ledger graph sources** (indexes/mappings like BM25, Iceberg/R2RML, Vector, JDBC, etc.) with varying versioning semantics
 3. **Four independent atomic concerns** that can be updated without contention
 4. **Watermarked updates** for client subscription and push notifications
 5. **Pluggable backends** (DynamoDB, S3, filesystem) with consistent semantics

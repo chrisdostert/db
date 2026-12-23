@@ -2234,7 +2234,7 @@ pub mod ns_types {
     /// `https://ns.flur.ee/db#LedgerSource` - ledger-backed knowledge graph
     pub const LEDGER_SOURCE: &str = "https://ns.flur.ee/db#LedgerSource";
 
-    /// `https://ns.flur.ee/db#IndexSource` - index-backed graph source (BM25/HNSW/GEO)
+    /// `https://ns.flur.ee/db#IndexSource` - index-backed graph source (BM25/Vector/GEO)
     pub const INDEX_SOURCE: &str = "https://ns.flur.ee/db#IndexSource";
 
     /// `https://ns.flur.ee/db#MappedSource` - mapped database (Iceberg, etc.)
@@ -2243,7 +2243,7 @@ pub mod ns_types {
     /// `https://ns.flur.ee/db#Bm25Index` - BM25 full-text search index
     pub const BM25_INDEX: &str = "https://ns.flur.ee/db#Bm25Index";
 
-    /// `https://ns.flur.ee/db#HnswIndex` - HNSW/vector similarity search index
+    /// `https://ns.flur.ee/db#HnswIndex` - Vector similarity search index
     pub const HNSW_INDEX: &str = "https://ns.flur.ee/db#HnswIndex";
 
     /// `https://ns.flur.ee/db#GeoIndex` - geospatial index

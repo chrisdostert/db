@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! Magic bytes: "FVEC" (4 bytes)
-//! Format version: 1 (1 byte)
+//! Format version: 2 (1 byte)
 //!
 //! Metadata length: 4 bytes (little-endian u32)
 //! Metadata JSON: { format_version, index_kind, dimensions, metric, ... }
@@ -21,25 +21,24 @@
 //! Property deps length: 4 bytes (little-endian u32)
 //! Property deps: postcard-serialized VectorPropertyDeps
 //!
-//! usearch index length: 4 bytes (little-endian u32)
-//! usearch index binary: from Index::save_to_buffer()
+//! The rest: every vector's point ID (u64), then every vector (f32), little-endian
 //! ```
 
 use std::io::{Read, Write};
 
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
-
 use crate::bm25::index::GraphSourceWatermark;
 
+#[cfg(test)]
 use super::super::DistanceMetric;
 use super::error::{Result, VectorError};
+use super::exact::ExactVectors;
 use super::index::{PointIdAssigner, VectorIndex, VectorIndexMetadata, VectorPropertyDeps};
 
 /// Magic bytes for vector index snapshot files.
 const SNAPSHOT_MAGIC: &[u8; 4] = b"FVEC";
 
 /// Current snapshot format version.
-const SNAPSHOT_VERSION: u8 = 1;
+const SNAPSHOT_VERSION: u8 = 2;
 
 /// Serialize a VectorIndex to bytes.
 pub fn serialize(index: &VectorIndex) -> Result<Vec<u8>> {
@@ -66,15 +65,7 @@ pub fn serialize(index: &VectorIndex) -> Result<Vec<u8>> {
     let deps_bytes = postcard::to_allocvec(&index.property_deps)?;
     write_length_prefixed(&mut data, &deps_bytes);
 
-    // Serialize usearch index
-    // First get the serialized length to allocate the buffer
-    let usearch_size = index.serialized_length();
-    let mut usearch_bytes = vec![0u8; usearch_size];
-    index
-        .inner()
-        .save_to_buffer(&mut usearch_bytes)
-        .map_err(|e| VectorError::Usearch(format!("save_to_buffer: {e}")))?;
-    write_length_prefixed(&mut data, &usearch_bytes);
+    index.inner().write(&mut data);
 
     Ok(data)
 }
@@ -107,7 +98,7 @@ pub fn deserialize(data: &[u8]) -> Result<VectorIndex> {
 
     // Check version
     let version = data[cursor];
-    if version > SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION {
         return Err(VectorError::UnsupportedVersion {
             version,
             max_supported: SNAPSHOT_VERSION,
@@ -139,40 +130,10 @@ pub fn deserialize(data: &[u8]) -> Result<VectorIndex> {
     cursor = new_cursor;
     let property_deps: VectorPropertyDeps = postcard::from_bytes(deps_bytes)?;
 
-    // Read usearch index
-    let (usearch_bytes, _new_cursor) = read_length_prefixed(data, cursor)?;
-
-    // Recreate usearch index with matching options
-    let usearch_metric = match metadata.metric {
-        DistanceMetric::Cosine => MetricKind::Cos,
-        DistanceMetric::Dot => MetricKind::IP,
-        DistanceMetric::Euclidean => MetricKind::L2sq,
-    };
-
-    let quantization = match metadata.quantization.as_str() {
-        "f32" => ScalarKind::F32,
-        "f16" => ScalarKind::F16,
-        "i8" => ScalarKind::I8,
-        _ => ScalarKind::F32,
-    };
-
-    let index_options = IndexOptions {
-        dimensions: metadata.dimensions,
-        metric: usearch_metric,
-        quantization,
-        connectivity: 16, // Default, will be overwritten by loaded index
-        expansion_add: 128,
-        expansion_search: 64,
-        multi: false,
-    };
-
-    let inner = Index::new(&index_options)
-        .map_err(|e| VectorError::Usearch(format!("create index: {e}")))?;
-
-    // Load the index data from buffer
-    inner
-        .load_from_buffer(usearch_bytes)
-        .map_err(|e| VectorError::Usearch(format!("load_from_buffer: {e}")))?;
+    // Read the vectors: the rest
+    let inner = ExactVectors::read(metadata.dimensions, metadata.metric, &data[cursor..])
+        .filter(|vectors| vectors.len() == metadata.vector_count)
+        .ok_or_else(|| VectorError::InvalidFormat("Data truncated (vectors)".to_string()))?;
 
     Ok(VectorIndex::from_parts(
         inner,
@@ -213,7 +174,7 @@ fn read_length_prefixed(data: &[u8], cursor: usize) -> Result<(&[u8], usize)> {
 
 /// Check metadata compatibility on load.
 fn check_compatibility(metadata: &VectorIndexMetadata) -> Result<()> {
-    if metadata.format_version > SNAPSHOT_VERSION {
+    if metadata.format_version != SNAPSHOT_VERSION {
         return Err(VectorError::UnsupportedVersion {
             version: metadata.format_version,
             max_supported: SNAPSHOT_VERSION,
@@ -221,9 +182,9 @@ fn check_compatibility(metadata: &VectorIndexMetadata) -> Result<()> {
     }
 
     // Check index kind
-    if metadata.index_kind != "usearch_hnsw" {
+    if metadata.index_kind != "exact" {
         return Err(VectorError::InvalidFormat(format!(
-            "Unsupported index kind: {} (expected usearch_hnsw)",
+            "Unsupported index kind: {} (expected exact)",
             metadata.index_kind
         )));
     }
@@ -461,69 +422,6 @@ mod tests {
         let bytes2 = serialize(&index2).expect("serialize index2");
 
         // The serialized bytes should be IDENTICAL
-        assert_eq!(
-            bytes1.len(),
-            bytes2.len(),
-            "Serialized lengths differ: {} vs {}",
-            bytes1.len(),
-            bytes2.len()
-        );
-
-        // Compare bytes (excluding usearch portion which may have internal non-determinism)
-        // First let's verify the header + metadata + IRI mapping + watermark + deps are identical
-        // The usearch binary portion might have internal non-determinism depending on version
-
-        // Parse out the sections
-        fn get_sections(data: &[u8]) -> (usize, usize, usize, usize) {
-            // Skip magic (4) + version (1)
-            let mut offset = 5;
-
-            // Metadata section
-            let meta_len =
-                u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4 + meta_len;
-
-            // IRI section
-            let iri_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4 + iri_len;
-
-            // Watermark section
-            let wm_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4 + wm_len;
-
-            // Deps section
-            let deps_len =
-                u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-            offset += 4 + deps_len;
-
-            (offset, meta_len, iri_len, deps_len)
-        }
-
-        let (pre_usearch_len1, _, _, _) = get_sections(&bytes1);
-        let (pre_usearch_len2, _, _, _) = get_sections(&bytes2);
-
-        // The pre-usearch portions should be byte-for-byte identical
-        assert_eq!(
-            &bytes1[..pre_usearch_len1],
-            &bytes2[..pre_usearch_len2],
-            "Pre-usearch bytes should be identical (deterministic serialization)"
-        );
-
-        // Verify the index can be deserialized and produces the same results
-        let restored1 = deserialize(&bytes1).expect("deserialize index1");
-        let restored2 = deserialize(&bytes2).expect("deserialize index2");
-
-        assert_eq!(restored1.len(), restored2.len());
-        assert_eq!(restored1.dimensions(), restored2.dimensions());
-
-        // Both should produce the same search results
-        let results1 = restored1.search(&[1.0, 0.0, 0.0], 3).unwrap();
-        let results2 = restored2.search(&[1.0, 0.0, 0.0], 3).unwrap();
-
-        assert_eq!(results1.len(), results2.len());
-        for (r1, r2) in results1.iter().zip(results2.iter()) {
-            assert_eq!(r1.iri, r2.iri);
-            assert!((r1.score - r2.score).abs() < 0.0001);
-        }
+        assert_eq!(bytes1, bytes2, "the same vectors, the same bytes");
     }
 }

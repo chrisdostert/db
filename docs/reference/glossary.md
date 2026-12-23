@@ -236,7 +236,7 @@ An addressable query source that participates in execution and can be named in S
 
 Graph sources include:
 - Ledger graph sources (default graph and named graphs stored in a ledger)
-- Index graph sources (BM25 and vector/HNSW indexes)
+- Index graph sources (BM25 and vector indexes)
 - Mapped graph sources (R2RML and Iceberg-backed graph mappings)
 
 ### Graph Source (Non-Ledger)
@@ -254,10 +254,6 @@ Best Matching 25, a ranking algorithm for full-text search. Scores documents by 
 A numerical representation of data (text, images, etc.) as a high-dimensional vector, enabling similarity search.
 
 Example: 384-dimensional vector for text embeddings
-
-### HNSW
-
-Hierarchical Navigable Small World, a graph-based algorithm for approximate nearest neighbor search in high-dimensional spaces.
 
 ### R2RML
 
@@ -436,14 +432,12 @@ The result of tracking, containing time (formatted as "12.34ms"), fuel (total co
 
 ## Acronyms
 
-- **ANN:** Approximate Nearest Neighbor
 - **API:** Application Programming Interface
 - **CORS:** Cross-Origin Resource Sharing
 - **CAS:** Compare-And-Swap
 - **CID:** Content Identifier (multiformats)
 - **DID:** Decentralized Identifier
 - **HTTP:** Hypertext Transfer Protocol
-- **HNSW:** Hierarchical Navigable Small World
 - **IRI:** Internationalized Resource Identifier
 - **JSON:** JavaScript Object Notation
 - **JSON-LD:** JSON for Linked Data

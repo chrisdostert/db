@@ -351,7 +351,7 @@ t=100: Transaction with new documents
 
 ### Vector Search Indexing
 
-Vector embeddings can be indexed separately for approximate nearest-neighbor (ANN) search via HNSW vector indexes (implemented with `usearch`, feature-gated behind the `vector` feature).
+Vector embeddings can be indexed separately for exact nearest-neighbor search via vector indexes (feature-gated behind the `vector` feature).
 
 Inline similarity functions (`dotProduct`, `cosineSimilarity`, `euclideanDistance`) do **not** require a separate graph-source index; they compute scores directly during query execution.
 
@@ -362,7 +362,7 @@ t=100: Transaction with embeddings
   - Vectors added to vector index
 ```
 
-See [Vector Search](../indexing-and-search/vector-search.md) for details on HNSW vector indexes and query syntax.
+See [Vector Search](../indexing-and-search/vector-search.md) for details on vector indexes and query syntax.
 
 ## Best Practices
 

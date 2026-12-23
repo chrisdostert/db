@@ -303,7 +303,7 @@ Adjust the weights (0.4 text, 0.6 vector) based on your use case. Keyword search
 | Inline `@fulltext` | Keyword search, document ranking | Up to ~500K documents per property |
 | [BM25 graph source](../indexing-and-search/bm25.md) | Large-scale text search with WAND pruning | 1M+ documents |
 | Inline `@vector` + similarity | Small-to-medium similarity search | Up to ~100K vectors |
-| [HNSW index](../indexing-and-search/vector-search.md) | Large-scale approximate nearest neighbor | 100K+ vectors |
+| [Vector index](../indexing-and-search/vector-search.md) | Exact nearest neighbor | 100K+ vectors |
 
 ## Performance tips
 
@@ -316,5 +316,5 @@ Adjust the weights (0.4 text, 0.6 vector) based on your use case. Keyword search
 
 - [Inline Fulltext Search](../indexing-and-search/fulltext.md) — `@fulltext` datatype reference
 - [BM25 Graph Source](../indexing-and-search/bm25.md) — Large-scale text search pipeline
-- [Vector Search](../indexing-and-search/vector-search.md) — `@vector` datatype and HNSW indexes
+- [Vector Search](../indexing-and-search/vector-search.md) — `@vector` datatype and vector indexes
 - [JSON-LD Query](../query/jsonld-query.md) — Full query language reference

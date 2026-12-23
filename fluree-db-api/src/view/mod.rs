@@ -142,7 +142,7 @@ macro_rules! view_context_config {
             primary_kind: __db.member_kind(),
             ..Default::default()
         };
-        // The same provider answers `f:queryVector` when the embedded HNSW
+        // The same provider answers `f:queryVector` when the embedded vector
         // index is compiled in.
         #[cfg(feature = "vector")]
         {

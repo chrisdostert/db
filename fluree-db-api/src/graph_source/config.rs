@@ -168,8 +168,8 @@ impl Bm25CreateConfig {
 
 /// Configuration for creating a vector similarity search index.
 ///
-/// Vector graph sources provide approximate nearest neighbor search using embedding vectors.
-/// The index is built using HNSW and supports cosine, dot product,
+/// Vector graph sources provide exact nearest neighbor search using embedding vectors.
+/// The index is exact and supports cosine, dot product,
 /// and Euclidean distance metrics.
 ///
 /// # Example
@@ -221,17 +221,6 @@ pub struct VectorCreateConfig {
     /// Distance metric for similarity search. Default: Cosine
     pub metric: Option<DistanceMetric>,
 
-    /// HNSW connectivity parameter (default: 16)
-    /// Higher values give better recall but slower indexing
-    pub connectivity: Option<usize>,
-
-    /// Expansion factor during index construction (default: 128)
-    pub expansion_add: Option<usize>,
-
-    /// Expansion factor during search (default: 64)
-    /// Higher values give better recall but slower search
-    pub expansion_search: Option<usize>,
-
     /// Deployment configuration (embedded or remote).
     ///
     /// If `None`, defaults to embedded mode. Set to remote mode to delegate
@@ -257,9 +246,6 @@ impl VectorCreateConfig {
             embedding_property: embedding_property.into(),
             dimensions,
             metric: None,
-            connectivity: None,
-            expansion_add: None,
-            expansion_search: None,
             deployment: None,
         }
     }
@@ -273,24 +259,6 @@ impl VectorCreateConfig {
     /// Set the distance metric.
     pub fn with_metric(mut self, metric: DistanceMetric) -> Self {
         self.metric = Some(metric);
-        self
-    }
-
-    /// Set HNSW connectivity parameter.
-    pub fn with_connectivity(mut self, connectivity: usize) -> Self {
-        self.connectivity = Some(connectivity);
-        self
-    }
-
-    /// Set expansion factor for index construction.
-    pub fn with_expansion_add(mut self, expansion_add: usize) -> Self {
-        self.expansion_add = Some(expansion_add);
-        self
-    }
-
-    /// Set expansion factor for search.
-    pub fn with_expansion_search(mut self, expansion_search: usize) -> Self {
-        self.expansion_search = Some(expansion_search);
         self
     }
 

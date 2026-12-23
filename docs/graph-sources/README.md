@@ -73,7 +73,7 @@ mydb:main → RDF triple store → SPOT/POST/OPST/PSOT indexes
 **Graph Source:**
 ```text
 products-search:main → BM25 index → Inverted text index
-products-vector:main → HNSW → Vector similarity index
+products-vector:main → Vector index → Vector similarity index
 warehouse-data:main → Iceberg → Parquet files
 sql-db:main → R2RML → PostgreSQL tables
 ```
@@ -194,7 +194,7 @@ See [BM25 Graph Source](bm25.md) and [BM25 Indexing](../indexing-and-search/bm25
 
 **Purpose:** Semantic search using embeddings
 
-**Backend:** HNSW index (embedded or remote)
+**Backend:** Vector index (embedded or remote)
 
 **Use Cases:**
 - Semantic search

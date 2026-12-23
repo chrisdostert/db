@@ -71,7 +71,7 @@ Fluree is a temporal graph database that stores data as RDF triples with built-i
 
 - **Time Travel**: Query data as it existed at any point in time
 - **Full-Text Search**: Integrated BM25 indexing for powerful text search
-- **Vector Search**: Approximate nearest neighbor (ANN) queries
+- **Vector Search**: Nearest neighbor queries
 - **Policy Enforcement**: Fine-grained, data-level access control
 - **Verifiable Data**: Cryptographically signed transactions
 - **Graph Sources**: Integration with external data sources (Iceberg, R2RML)

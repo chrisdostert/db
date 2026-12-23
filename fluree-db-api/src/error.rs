@@ -211,7 +211,7 @@ pub enum ApiError {
     /// Vector index errors (requires `vector` feature)
     #[cfg(feature = "vector")]
     #[error("Vector index error: {0}")]
-    Vector(#[from] fluree_db_query::vector::usearch::VectorError),
+    Vector(#[from] fluree_db_query::vector::embedded::VectorError),
 
     /// Novelty/commit tracing errors
     #[error("Novelty error: {0}")]
@@ -1777,7 +1777,7 @@ mod tests {
             #[cfg(feature = "vector")]
             (
                 ApiError::Vector(
-                    fluree_db_query::vector::usearch::VectorError::DimensionMismatch {
+                    fluree_db_query::vector::embedded::VectorError::DimensionMismatch {
                         expected: 1,
                         actual: 2,
                     },

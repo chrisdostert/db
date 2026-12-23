@@ -1,11 +1,11 @@
-//! Embedded Vector Search via usearch
+//! Embedded Vector Search
 //!
-//! This module provides embedded HNSW-based approximate nearest neighbor search
-//! using the usearch library. It follows the same patterns as the BM25 module.
+//! Exact nearest neighbors, in process. It follows the same patterns as the BM25 module.
 //!
 //! # Module Structure
 //!
-//! - `index` - VectorIndex struct wrapping usearch::Index with IRI mapping
+//! - `exact` - the vectors, and the search that compares a query with every one
+//! - `index` - VectorIndex struct, those with IRI mapping
 //! - `builder` - VectorIndexBuilder and IncrementalVectorUpdater
 //! - `serialize` - FVEC snapshot format for persistence
 //! - `error` - VectorError type
@@ -14,6 +14,7 @@
 
 pub mod builder;
 pub mod error;
+mod exact;
 pub mod index;
 pub mod serialize;
 
@@ -21,7 +22,6 @@ pub mod serialize;
 pub use builder::{IncrementalVectorUpdateResult, IncrementalVectorUpdater, VectorIndexBuilder};
 pub use error::{Result, VectorError};
 pub use index::{
-    PointIdAssigner, VectorIndex, VectorIndexMetadata, VectorIndexOptions, VectorPropertyDeps,
-    VectorSearchResult,
+    PointIdAssigner, VectorIndex, VectorIndexMetadata, VectorPropertyDeps, VectorSearchResult,
 };
 pub use serialize::{deserialize, serialize};

@@ -66,8 +66,7 @@ aarch64-apple-darwin = "macos-26-xlarge"
 # wheels in python-release.yml do, so the binaries need glibc 2.28 rather than
 # the runner's: built on Ubuntu 24.04 they needed 2.39 and did not start on
 # Amazon Linux 2023, RHEL 9, Ubuntu 22.04 or Debian 12 (#2574). release.yml
-# checks that floor. The image's GCC toolset also compiles usearch's AVX-512
-# FP16 kernels, which Ubuntu 22.04's GCC 11 could not. `host` is the platform
+# checks that floor. `host` is the platform
 # dist itself runs on in the image: its musl build, since its glibc build needs
 # a newer glibc than the image has. It must name the target's architecture, or
 # dist plans a cross-compile through cargo-zigbuild.

@@ -33,13 +33,13 @@
 //!
 //! # Features
 //!
-//! - `vector` - Enables embedded HNSW-based vector search
+//! - `vector` - Enables embedded vector search
 
 pub mod operator;
 
-// Embedded vector search (HNSW-based approximate nearest neighbor)
+// Embedded vector search (exact)
 #[cfg(feature = "vector")]
-pub mod usearch;
+pub mod embedded;
 
 // Re-export commonly used types
 pub use operator::{VectorIndexProvider, VectorSearchHit, VectorSearchOperator};

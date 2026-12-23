@@ -66,15 +66,13 @@ indexmap = { workspace = true }
 geo = "0.29"
 geo-types = "0.7"
 wkt = { version = "0.11", features = ["geo-types"] }
-# Embedded vector search (HNSW approximate nearest neighbor)
-usearch = { version = "2.16", optional = true }
 
 [features]
 # Enable native storage backends in dependencies (used by ignored integration tests that
 # load the on-disk test database).
 native = ["fluree-db-core/native"]
-# Enable embedded vector search (HNSW-based approximate nearest neighbor)
-vector = ["dep:usearch"]
+# Enable embedded vector search (exact nearest neighbors)
+vector = []
 # Diagnostic control: compile out all cooperative-cancellation checkpoints
 # routed through `fast_path_common::bail_if_cancelled` (leaflet-refill,
 # partition-start, and property-path traversal checks). Build with this

@@ -4893,7 +4893,7 @@ pub(crate) fn value_to_otype_okey(
             find_numbig_okey(val, OType::XSD_DECIMAL, store, numbig_ctx)
         }
         FlakeValue::TripleTerm(term) => compose_term_handle(term, store, dict_novelty),
-        // Not handled: Vector (arena + HNSW identity; raw-merge is the
+        // Not handled: Vector (arena + vector identity; raw-merge is the
         // intended lane).
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

@@ -1,6 +1,6 @@
 //! Vector Index Implementation
 //!
-//! This module implements the core `VectorIndex` struct wrapping usearch::Index
+//! This module implements the core `VectorIndex` struct over its vectors
 //! with IRI mapping and collision handling for stable point IDs.
 
 use std::collections::BTreeMap;
@@ -8,23 +8,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 use crate::bm25::index::{GraphSourceWatermark, PropertyDeps};
 
 use super::super::DistanceMetric;
 use super::error::{Result, VectorError};
-
-/// The usearch crate version this module was built against.
-/// Used for snapshot compatibility checking.
-pub const USEARCH_CRATE_VERSION: &str = "2.16";
-
-/// The most vectors a search compares with every one of. The graph loses what
-/// lies apart from the rest once much of the index is near copies (a sender's
-/// mails): of 200 such vectors among 60,000 (1,024 dimensions), a graph search
-/// at the default expansion found 40, and comparing with all found every one,
-/// in 12 ms. Past this many, the graph.
-const EXACT_UP_TO: usize = 200_000;
+use super::exact::ExactVectors;
 
 /// High bit mask for distinguishing collision overflow IDs from hash IDs.
 /// Hash IDs have high bit cleared (0..2^63), collision IDs have it set (2^63..2^64).
@@ -268,10 +257,6 @@ pub struct VectorIndexMetadata {
     pub vector_count: usize,
     /// Quantization type (e.g., "f32", "f16", "i8")
     pub quantization: String,
-    /// usearch crate version
-    pub usearch_crate_version: String,
-    /// usearch internal index version
-    pub usearch_index_version: u8,
     /// Point ID assignment strategy
     pub point_id_strategy: String,
     /// Serialization encoding
@@ -282,14 +267,12 @@ impl VectorIndexMetadata {
     /// Create metadata for a new index.
     pub fn new(dimensions: usize, metric: DistanceMetric, vector_count: usize) -> Self {
         Self {
-            format_version: 1,
-            index_kind: "usearch_hnsw".to_string(),
+            format_version: 2,
+            index_kind: "exact".to_string(),
             dimensions,
             metric,
             vector_count,
             quantization: "f32".to_string(),
-            usearch_crate_version: USEARCH_CRATE_VERSION.to_string(),
-            usearch_index_version: 1,
             point_id_strategy: "sha256_ledger_iri".to_string(),
             encoding: "postcard".to_string(),
         }
@@ -348,56 +331,10 @@ impl VectorPropertyDeps {
     }
 }
 
-/// Configuration options for creating a vector index.
-#[derive(Debug, Clone)]
-pub struct VectorIndexOptions {
-    /// Vector dimensions
-    pub dimensions: usize,
-    /// Distance metric
-    pub metric: DistanceMetric,
-    /// HNSW connectivity parameter (default: 16)
-    pub connectivity: usize,
-    /// Expansion factor during index construction (default: 128)
-    pub expansion_add: usize,
-    /// Expansion factor during search (default: 64)
-    pub expansion_search: usize,
-}
-
-impl VectorIndexOptions {
-    /// Create default options for the given dimensions and metric.
-    pub fn new(dimensions: usize, metric: DistanceMetric) -> Self {
-        Self {
-            dimensions,
-            metric,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-        }
-    }
-
-    /// Set HNSW connectivity parameter.
-    pub fn with_connectivity(mut self, connectivity: usize) -> Self {
-        self.connectivity = connectivity;
-        self
-    }
-
-    /// Set expansion factor for index construction.
-    pub fn with_expansion_add(mut self, expansion_add: usize) -> Self {
-        self.expansion_add = expansion_add;
-        self
-    }
-
-    /// Set expansion factor for search.
-    pub fn with_expansion_search(mut self, expansion_search: usize) -> Self {
-        self.expansion_search = expansion_search;
-        self
-    }
-}
-
-/// Embedded vector index wrapping usearch::Index.
+/// Embedded vector index: exact, whatever its size ([`ExactVectors`]).
 pub struct VectorIndex {
-    /// The usearch index
-    inner: Index,
+    /// The vectors
+    inner: ExactVectors,
     /// Point ID assigner (handles IRI mapping and collisions)
     id_assigner: PointIdAssigner,
     /// Index metadata
@@ -422,33 +359,10 @@ impl std::fmt::Debug for VectorIndex {
 impl VectorIndex {
     /// Create a new empty vector index.
     pub fn new(dimensions: usize, metric: DistanceMetric) -> Result<Self> {
-        Self::with_options(VectorIndexOptions::new(dimensions, metric))
-    }
-
-    /// Create a new vector index with custom options.
-    pub fn with_options(options: VectorIndexOptions) -> Result<Self> {
-        let usearch_metric = match options.metric {
-            DistanceMetric::Cosine => MetricKind::Cos,
-            DistanceMetric::Dot => MetricKind::IP,
-            DistanceMetric::Euclidean => MetricKind::L2sq,
-        };
-
-        let index_options = IndexOptions {
-            dimensions: options.dimensions,
-            metric: usearch_metric,
-            quantization: ScalarKind::F32,
-            connectivity: options.connectivity,
-            expansion_add: options.expansion_add,
-            expansion_search: options.expansion_search,
-            multi: false, // Single vector per key
-        };
-
-        let inner = Index::new(&index_options).map_err(|e| VectorError::Usearch(e.to_string()))?;
-
         Ok(Self {
-            inner,
+            inner: ExactVectors::new(dimensions, metric),
             id_assigner: PointIdAssigner::new(),
-            metadata: VectorIndexMetadata::new(options.dimensions, options.metric, 0),
+            metadata: VectorIndexMetadata::new(dimensions, metric, 0),
             watermark: GraphSourceWatermark::new(),
             property_deps: VectorPropertyDeps::default(),
         })
@@ -456,7 +370,7 @@ impl VectorIndex {
 
     /// Create from deserialized components.
     pub(crate) fn from_parts(
-        inner: Index,
+        inner: ExactVectors,
         id_assigner: PointIdAssigner,
         metadata: VectorIndexMetadata,
         watermark: GraphSourceWatermark,
@@ -473,9 +387,8 @@ impl VectorIndex {
 
     /// Reserve capacity for vectors.
     pub fn reserve(&mut self, capacity: usize) -> Result<()> {
-        self.inner
-            .reserve(capacity)
-            .map_err(|e| VectorError::Usearch(e.to_string()))
+        self.inner.reserve(capacity);
+        Ok(())
     }
 
     /// Add a vector to the index.
@@ -496,22 +409,9 @@ impl VectorIndex {
             return Ok(existing_id);
         }
 
-        // Auto-reserve capacity if needed (usearch requires reserve before add)
-        let current_size = self.inner.size();
-        let current_capacity = self.inner.capacity();
-        if current_size >= current_capacity {
-            // Reserve more capacity (double or at least 16)
-            let new_capacity = std::cmp::max(current_capacity * 2, 16);
-            self.inner
-                .reserve(new_capacity)
-                .map_err(|e| VectorError::Usearch(e.to_string()))?;
-        }
-
         let point_id = self.id_assigner.assign(ledger_alias, iri);
 
-        self.inner
-            .add(point_id, vector)
-            .map_err(|e| VectorError::Usearch(e.to_string()))?;
+        self.inner.add(point_id, vector);
 
         self.metadata.vector_count = self.id_assigner.len();
 
@@ -526,9 +426,7 @@ impl VectorIndex {
             return Ok(false);
         };
 
-        self.inner
-            .remove(point_id)
-            .map_err(|e| VectorError::Usearch(e.to_string()))?;
+        self.inner.remove(point_id);
 
         self.metadata.vector_count = self.id_assigner.len();
 
@@ -547,16 +445,10 @@ impl VectorIndex {
             });
         }
 
-        let matches = if self.inner.size() <= EXACT_UP_TO {
-            self.inner.exact_search(query, limit)
-        } else {
-            self.inner.search(query, limit)
-        }
-        .map_err(|e| VectorError::Usearch(e.to_string()))?;
+        let matches = self.inner.search(query, limit);
+        let mut results = Vec::with_capacity(matches.len());
 
-        let mut results = Vec::with_capacity(matches.keys.len());
-
-        for (key, distance) in matches.keys.iter().zip(matches.distances.iter()) {
+        for (key, distance) in &matches {
             let Some((ledger_alias, iri)) = self.id_assigner.get(*key) else {
                 continue; // Skip orphaned points
             };
@@ -579,10 +471,10 @@ impl VectorIndex {
     fn normalize_score(&self, distance: f32) -> f64 {
         let d = distance as f64;
         match self.metadata.metric {
-            // Cosine: usearch returns cosine distance in [0, 2]
+            // Cosine: a search returns cosine distance in [0, 2]
             // Convert to similarity in [-1, 1] (or [0, 1] for normalized vectors)
             DistanceMetric::Cosine => 1.0 - d,
-            // Dot product: usearch returns negative inner product
+            // Dot product: a search returns negative inner product
             // Negate to get actual inner product (higher = more similar)
             DistanceMetric::Dot => -d,
             // Euclidean: distance in [0, inf)
@@ -621,19 +513,14 @@ impl VectorIndex {
         self.metadata.metric
     }
 
-    /// Get reference to the inner usearch index (for serialization).
-    pub(crate) fn inner(&self) -> &Index {
+    /// The vectors (for serialization).
+    pub(crate) fn inner(&self) -> &ExactVectors {
         &self.inner
     }
 
     /// Get reference to the ID assigner (for serialization).
     pub(crate) fn id_assigner(&self) -> &PointIdAssigner {
         &self.id_assigner
-    }
-
-    /// Get the serialized length of the inner usearch index (for buffer sizing).
-    pub(crate) fn serialized_length(&self) -> usize {
-        self.inner.serialized_length()
     }
 }
 
@@ -807,20 +694,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_index_options() {
-        let opts = VectorIndexOptions::new(768, DistanceMetric::Cosine)
-            .with_connectivity(32)
-            .with_expansion_add(256)
-            .with_expansion_search(128);
-
-        assert_eq!(opts.dimensions, 768);
-        assert_eq!(opts.metric, DistanceMetric::Cosine);
-        assert_eq!(opts.connectivity, 32);
-        assert_eq!(opts.expansion_add, 256);
-        assert_eq!(opts.expansion_search, 128);
-    }
-
-    #[test]
     fn test_vector_index_new() {
         let index = VectorIndex::new(384, DistanceMetric::Cosine).unwrap();
         assert_eq!(index.dimensions(), 384);
@@ -973,7 +846,7 @@ mod tests {
         // This test verifies that dot product normalization produces
         // the correct ordering: higher actual similarity = higher score.
         //
-        // usearch with MetricKind::IP returns a distance where smaller = more similar.
+        // A dot product's search returns a distance where smaller = more similar.
         // Our normalization converts this to a score where higher = more similar.
         let mut index = VectorIndex::new(3, DistanceMetric::Dot).unwrap();
 
@@ -1045,8 +918,6 @@ mod tests {
 
         // Verify the relative ordering of scores matches dot product ordering
         // Even if absolute values differ, doc1 should have highest score
-        // Note: usearch may return slightly different distances based on HNSW approximation
-        // and internal representation, so we verify ordering rather than exact values.
 
         // Print scores for debugging (visible when test fails or run with --nocapture)
         println!(

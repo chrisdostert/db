@@ -43,9 +43,9 @@ Dedicated full-text search indexes using BM25 ranking (for large-scale corpora):
 
 ### [Vector Search](vector-search.md)
 
-Approximate nearest neighbor (ANN) search for embeddings:
+Nearest neighbor search for embeddings, exact:
 - Vector index configuration
-- Embedded HNSW indexes (in-process) or remote via dedicated search service
+- Embedded indexes (in-process) or remote via dedicated search service
 - Embedding storage with `@vector` datatype (resolves to `https://ns.flur.ee/db#embeddingVector`)
 - Similarity queries via `f:*` syntax
 - Deployment modes (embedded / remote)
@@ -183,7 +183,7 @@ See [BM25](bm25.md) for details.
 
 ## Vector Search
 
-Similarity search using vector embeddings via HNSW indexes (embedded or remote).
+Similarity search using vector embeddings via vector indexes (embedded or remote).
 
 **Important**: Embeddings must be stored with the vector datatype (`@type: "@vector"`, `@type: "f:embeddingVector"`, or full IRI `https://ns.flur.ee/db#embeddingVector`) to preserve array structure.
 
@@ -289,10 +289,10 @@ let result = fluree.drop_full_text_index("products-search:main").await?;
 ### Vector Search
 
 - **Flat scan (inline functions)**: O(n) brute-force, exact and strongly consistent (novelty included). Queries matching the canonical top-k signature (`dotProduct` + threshold/order/limit over one vector predicate) run a parallel shard-scan fast path at ~6M vectors/sec (768-dim) — interactive to ~1M vectors; general-shape queries pay pipeline costs per row and stay interactive to ~100K
-- **HNSW index**: O(log n) approximate nearest neighbor, eventually consistent; recommended for multi-million-vector corpora, strict latency targets at any size, or query shapes the fast path doesn't serve
+- **Vector index**: exact, a median of 5.5 ms over 1M vectors (1,024-dim), eventually consistent; for interactive latency, or query shapes the fast path doesn't serve
 - **Space**: ~1.5x embedding size
 - **Updates**: Incremental, O(1) per vector
-- See [Vector Search -- Performance and Scaling](vector-search.md#performance-and-scaling) for benchmark data and guidance on when to adopt HNSW
+- See [Vector Search -- Performance and Scaling](vector-search.md#performance-and-scaling) for benchmark data
 
 ### Combined Queries
 

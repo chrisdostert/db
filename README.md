@@ -39,7 +39,7 @@
     <td width="25%" valign="top"><b>Time travel</b><br>Query any past state by transaction number, ISO timestamp or commit ID. Every transaction is immutable.</td>
     <td width="25%" valign="top"><b>Branch &amp; merge</b><br>Branch, rebase and merge data the way you do code, each branch with its own commit history.</td>
     <td width="25%" valign="top"><b>Triple-level policy</b><br>Policies live in the ledger and decide, fact by fact, what each user can read or write.</td>
-    <td width="25%" valign="top"><b>Built-in search</b><br>BM25 full-text and HNSW vector search run inside the query engine and join like any graph pattern.</td>
+    <td width="25%" valign="top"><b>Built-in search</b><br>BM25 full-text and vector search run inside the query engine and join like any graph pattern.</td>
   </tr>
 </table>
 
@@ -270,7 +270,7 @@ Learn more: [Edge annotations concept](docs/concepts/edge-annotations.md), [edge
 
 ### Integrated search
 
-BM25 full-text and HNSW vector similarity are built into the query engine, not bolted-on services. Search results take part in joins, filters and aggregations like any other graph pattern. Dedicated search graph sources can use an embedded index or a remote `fluree-search-httpd` service.
+BM25 full-text and vector similarity are built into the query engine, not bolted-on services. Search results take part in joins, filters and aggregations like any other graph pattern. Dedicated search graph sources can use an embedded index or a remote `fluree-search-httpd` service.
 
 ```json
 { "@context": { "ex": "http://example.org/" }, "from": "mydb:main",
@@ -362,7 +362,7 @@ fluree mcp serve --toolsets all   # stdio: docs search + memory, for Claude Desk
 | **Edge annotations** | [Property-graph edges & statement-level metadata (RDF 1.2 / SPARQL 1.2)](docs/concepts/edge-annotations.md) |
 | **Time travel** | [Transaction number, ISO timestamp, commit ID](docs/concepts/time-travel.md) |
 | **Full-text search** | [Integrated BM25 with Block-Max WAND](docs/indexing-and-search/bm25.md) |
-| **Vector search** | [Embedded HNSW or remote service](docs/indexing-and-search/vector-search.md) |
+| **Vector search** | [Embedded or remote service](docs/indexing-and-search/vector-search.md) |
 | **Reasoning** | [RDFS, OWL 2 QL, OWL 2 RL, Datalog rules](docs/reference/owl-rdfs-support.md) |
 | **Access control** | [Triple-level policy enforcement](docs/concepts/policy-enforcement.md) |
 | **Geospatial** | [GeoSPARQL, S2 cell indexing](docs/indexing-and-search/geospatial.md) |

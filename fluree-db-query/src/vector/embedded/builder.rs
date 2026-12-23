@@ -22,7 +22,7 @@ use tracing::warn;
 
 use super::super::DistanceMetric;
 use super::error::Result;
-use super::index::{VectorIndex, VectorIndexOptions, VectorPropertyDeps};
+use super::index::{VectorIndex, VectorPropertyDeps};
 
 /// Result of an extraction attempt.
 #[derive(Debug)]
@@ -117,23 +117,6 @@ impl VectorIndexBuilder {
         metric: DistanceMetric,
     ) -> Result<Self> {
         let index = VectorIndex::new(dimensions, metric)?;
-
-        Ok(Self {
-            ledger_alias: ledger_alias.into(),
-            index,
-            extractor: VectorExtractor::new("embedding", dimensions),
-            indexed_count: 0,
-            skipped_count: 0,
-        })
-    }
-
-    /// Create a new builder with custom index options.
-    pub fn with_options(
-        ledger_alias: impl Into<Arc<str>>,
-        options: VectorIndexOptions,
-    ) -> Result<Self> {
-        let dimensions = options.dimensions;
-        let index = VectorIndex::with_options(options)?;
 
         Ok(Self {
             ledger_alias: ledger_alias.into(),

@@ -6772,8 +6772,8 @@ fn spawn_stub_embeddings() -> String {
     format!("http://127.0.0.1:{}/v1", addr.port())
 }
 
-/// `doc search --mode vector` with no HNSW index: the CLI links no ANN
-/// library, so it scores every chunk exactly with `cosineSimilarity`
+/// `doc search --mode vector` with no vector index: the CLI builds
+/// none, so it scores every chunk exactly with `cosineSimilarity`
 /// (flatrank) and cuts with LIMIT. Pins that the ranking is real — the
 /// document that matches the query outranks the one that does not.
 #[test]
@@ -6803,7 +6803,7 @@ fn doc_search_vector_uses_flatrank_without_an_index() {
     };
 
     // Ingest embeds each chunk through the stub. No vector index is created:
-    // the CLI has no usearch.
+    // the CLI has no vector index.
     with_model(&tmp)
         .args(["doc", "ingest", "docs", "-l", "handbook"])
         .assert()

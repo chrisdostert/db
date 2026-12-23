@@ -338,7 +338,7 @@ These features are controlled at compile time via Cargo:
 | `graphql` | No | GraphQL endpoint over a schema derived from ledger data and SHACL shapes. Implies `shacl` (tier 2 reads shapes); pulls in `async-graphql`. Default in server/CLI. |
 | `sql` | No | SQL graph sources (R2RML over a Trino-protocol endpoint). Implies `iceberg` |
 | `delta` | No | Delta Lake graph sources (R2RML over Delta tables). Implies `iceberg` |
-| `vector` | No | Embedded vector similarity search (HNSW indexes via usearch) |
+| `vector` | No | Embedded vector similarity search (exact) |
 | `ipfs` | No | IPFS-backed storage via Kubo HTTP RPC |
 | `search-remote-client` | No | HTTP client for remote BM25 and vector search services |
 | `residency` | No | Leaf-residency instrumentation for the query and index crates |

@@ -6,7 +6,7 @@
 
 A **graph source** is a source a Fluree query can read besides a ledger's own graphs. There are two kinds, reached differently:
 - **Mapped graph sources** (R2RML over Iceberg, SQL or Delta tables) are graphs: address one by its name/IRI in `FROM`, `FROM NAMED` or `GRAPH`, or as the query target, as you would a ledger.
-- **Index graph sources** (BM25 and vector/HNSW indexes) are not graphs: a search pattern names one (`f:graphSource`), and the dataset is its source ledger. Naming an index where a graph is read is refused with `err:db/GraphSourceNotAGraph`.
+- **Index graph sources** (BM25 and vector indexes) are not graphs: a search pattern names one (`f:graphSource`), and the dataset is its source ledger. Naming an index where a graph is read is refused with `err:db/GraphSourceNotAGraph`.
 
 ### Key Characteristics
 
@@ -56,9 +56,9 @@ A **graph source** is a source a Fluree query can read besides a ledger's own gr
 
 See the [BM25 documentation](../indexing-and-search/bm25.md) for details.
 
-### Vector Similarity Search (ANN)
+### Vector Similarity Search
 
-**Differentiator**: Native support for approximate nearest neighbor (ANN) queries via embedded HNSW indexes, enabling semantic search and similarity queries. Can run embedded (in-process) or via a dedicated remote search service.
+**Differentiator**: Native support for exact nearest neighbor queries via embedded vector indexes, enabling semantic search and similarity queries. Can run embedded (in-process) or via a dedicated remote search service.
 
 **Use Cases:**
 - Semantic search (find similar documents)
@@ -67,7 +67,7 @@ See the [BM25 documentation](../indexing-and-search/bm25.md) for details.
 - Embedding-based queries
 
 **Key Features:**
-- Approximate nearest neighbor search (HNSW algorithm)
+- Exact nearest neighbor search, at every size
 - Configurable distance metrics (cosine, euclidean, dot product)
 - Embedded indexes (no external service required) or remote mode via `fluree-search-httpd`
 - Support for high-dimensional vectors
@@ -184,7 +184,7 @@ Graph sources are created through administrative operations, specifying:
 
 Graph sources maintain their own indexes:
 - **BM25**: Full-text indexes are built from source ledger data
-- **Vector**: Embeddings stored in HNSW indexes (embedded or remote)
+- **Vector**: Embeddings stored in vector indexes (embedded or remote)
 - **Iceberg**: Metadata is cached for efficient querying
 - **R2RML**: Mapping rules are applied to generate RDF
 
@@ -302,7 +302,7 @@ Combine full-text search, vector similarity, and graph queries:
 }
 ```
 
-Vector/HNSW graph sources are currently queried via JSON-LD Query using `f:*` patterns (e.g. `f:graphSource`, `f:queryVector`, `f:searchResult`). SPARQL query syntax for HNSW vector indexes is not currently available.
+Vector graph sources are currently queried via JSON-LD Query using `f:*` patterns (e.g. `f:graphSource`, `f:queryVector`, `f:searchResult`). SPARQL query syntax for vector indexes is not currently available.
 
 ### Data Lake Integration
 
@@ -346,7 +346,7 @@ Combine semantic and keyword search:
 }
 ```
 
-Semantic similarity via HNSW vector indexes is also queried via JSON-LD Query using `f:*` patterns. SPARQL syntax for BM25 and vector index search is not currently available.
+Semantic similarity via vector indexes is also queried via JSON-LD Query using `f:*` patterns. SPARQL syntax for BM25 and vector index search is not currently available.
 
 ## Best Practices
 

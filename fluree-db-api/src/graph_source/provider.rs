@@ -564,7 +564,7 @@ impl FlureeIndexProvider<'_> {
         record: Option<fluree_db_nameservice::GraphSourceRecord>,
         params: &VectorSearchParams<'_>,
     ) -> QueryResult<Vec<VectorSearchHit>> {
-        use fluree_db_query::vector::usearch::deserialize;
+        use fluree_db_query::vector::embedded::deserialize;
 
         let _ = params.timeout_ms; // Reserved for future use
 

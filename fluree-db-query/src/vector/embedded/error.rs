@@ -25,10 +25,6 @@ pub enum VectorError {
     #[error("Point ID collision could not be resolved for IRI: {0}")]
     PointIdCollision(String),
 
-    /// usearch library error
-    #[error("usearch error: {0}")]
-    Usearch(String),
-
     /// IO error
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

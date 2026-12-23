@@ -309,7 +309,7 @@ async fn vector_sync_reads_what_changed_from_the_ledger_held() {
     assert_eq!((synced.upserted, synced.removed), (2, 1));
     assert_eq!(synced.new_watermark, ledger.t());
 
-    let nearest = |found: Vec<fluree_db_query::vector::usearch::VectorSearchResult>| {
+    let nearest = |found: Vec<fluree_db_query::vector::embedded::VectorSearchResult>| {
         let mut found: Vec<_> = found
             .iter()
             .map(|r| (r.iri.to_string(), (r.score * 1e4).round() as i64))

@@ -387,7 +387,7 @@ let result = fluree.graph_at("mydb:main", TimeSpec::AtT(42))
 | `iceberg` (default) | Apache Iceberg REST catalog graph sources |
 | `aws` | S3 + DynamoDB storage backends |
 | `ipfs` | IPFS-backed storage via Kubo HTTP RPC |
-| `vector` | Embedded HNSW vector search |
+| `vector` | Embedded vector search |
 | `oidc` | OIDC JWT verification via JWKS (RS256 tokens from external IdPs) |
 | `swagger-ui` | Swagger UI endpoint at `/swagger-ui` |
 | `otel` | OpenTelemetry tracing export |

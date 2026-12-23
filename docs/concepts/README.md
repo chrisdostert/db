@@ -65,7 +65,7 @@ Attach properties to a relationship — role, confidence, since-date — without
 
 ### [Graph Sources](graph-sources.md)
 
-**Differentiator**: Fluree's graph source system enables seamless integration of specialized indexes and external data sources. Built-in BM25 full-text search, vector similarity search (ANN), Apache Iceberg integration, and R2RML relational mappings extend Fluree's query capabilities beyond traditional graph queries.
+**Differentiator**: Fluree's graph source system enables seamless integration of specialized indexes and external data sources. Built-in BM25 full-text search, vector similarity search, Apache Iceberg integration, and R2RML relational mappings extend Fluree's query capabilities beyond traditional graph queries.
 
 ### [Policy Enforcement](policy-enforcement.md)
 
@@ -94,7 +94,7 @@ Fluree combines several architectural concepts:
 What makes Fluree unique:
 
 1. **Built-in Full-Text Search**: BM25 indexing is integrated directly into the database, not a separate system
-2. **Vector Similarity Search**: Native support for approximate nearest neighbor (ANN) queries via embedded HNSW indexes or remote search service
+2. **Vector Similarity Search**: Native support for exact nearest neighbor queries via embedded vector indexes or remote search service
 3. **Apache Iceberg Integration**: Query data lake formats directly as graph sources
 4. **Complete Time Travel**: Every transaction is preserved with full historical query capabilities
 5. **Data-Level Policy Enforcement**: Fine-grained access control enforced at query time, not application level

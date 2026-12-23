@@ -38,7 +38,7 @@ use fluree_db_nameservice::file::FileNameService;
 use fluree_db_nameservice::{GraphSourceLookup, GraphSourceRecord, NameServiceLookup};
 use fluree_db_query::bm25::{deserialize, Bm25Index, Bm25Manifest};
 #[cfg(feature = "vector")]
-use fluree_db_query::vector::usearch::{deserialize as vector_deserialize, VectorIndex};
+use fluree_db_query::vector::embedded::{deserialize as vector_deserialize, VectorIndex};
 use fluree_search_protocol::{Capabilities, SearchError, SearchRequest, SearchResponse};
 use fluree_search_service::backend::{Bm25Backend, Bm25BackendConfig, IndexLoader};
 use fluree_search_service::backend::{CompositeBackend, SearchBackend};

@@ -32,7 +32,7 @@ use fluree_db_nameservice::GraphSourceType;
 #[cfg(feature = "vector")]
 use fluree_db_query::parse::parse_query;
 #[cfg(feature = "vector")]
-use fluree_db_query::vector::usearch::{
+use fluree_db_query::vector::embedded::{
     IncrementalVectorUpdater, VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
 };
 #[cfg(feature = "vector")]
@@ -58,7 +58,7 @@ impl crate::Fluree {
     /// 1. Loads the source ledger
     /// 2. Executes the indexing query to get documents
     /// 3. Extracts embedding vectors from each document
-    /// 4. Builds the vector index using usearch HNSW
+    /// 4. Builds the vector index (exact)
     /// 5. Persists the index snapshot to storage
     /// 6. Publishes the graph source record to the nameservice
     ///
@@ -194,12 +194,7 @@ impl crate::Fluree {
             "embedding_property": config.embedding_property,
             "dimensions": config.dimensions,
             "metric": format!("{:?}", metric),
-            "query": config.query,
-            "usearch": {
-                "connectivity": config.connectivity,
-                "expansion_add": config.expansion_add,
-                "expansion_search": config.expansion_search,
-            }
+            "query": config.query
         }))?;
 
         // A source dropped under this name left its index head, which this
@@ -299,7 +294,7 @@ impl crate::Fluree {
         index: &VectorIndex,
         _index_t: i64,
     ) -> Result<ContentId> {
-        use fluree_db_query::vector::usearch::serialize;
+        use fluree_db_query::vector::embedded::serialize;
 
         // Serialize the index
         let bytes = serialize(index)?;
@@ -324,7 +319,7 @@ impl crate::Fluree {
     ///
     /// Vector indexes are head-only and do not support time-travel queries.
     pub async fn load_vector_index(&self, graph_source_id: &str) -> Result<Arc<VectorIndex>> {
-        use fluree_db_query::vector::usearch::deserialize;
+        use fluree_db_query::vector::embedded::deserialize;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
         // Look up graph source record
@@ -470,7 +465,7 @@ impl crate::Fluree {
     async fn sync_vector_index_once(&self, graph_source_id: &str) -> Result<VectorSyncResult> {
         use fluree_db_core::trace_first_parent_commits_by_id;
         use fluree_db_query::bm25::CompiledPropertyDeps;
-        use fluree_db_query::vector::usearch::deserialize;
+        use fluree_db_query::vector::embedded::deserialize;
         use futures::StreamExt;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
@@ -674,7 +669,7 @@ impl crate::Fluree {
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
-        let mut update_result = fluree_db_query::vector::usearch::IncrementalVectorUpdateResult {
+        let mut update_result = fluree_db_query::vector::embedded::IncrementalVectorUpdateResult {
             new_watermark: ledger_t,
             ..Default::default()
         };
@@ -754,7 +749,7 @@ impl crate::Fluree {
         graph_source_id: &str,
         replace: bool,
     ) -> Result<VectorSyncResult> {
-        use fluree_db_query::vector::usearch::deserialize;
+        use fluree_db_query::vector::embedded::deserialize;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
         info!(graph_source_id = %graph_source_id, "Starting full vector index resync");

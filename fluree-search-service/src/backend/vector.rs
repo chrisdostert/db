@@ -10,7 +10,7 @@ use super::SearchBackend;
 use crate::error::{Result, ServiceError};
 use crate::sync::{wait_for_head, SyncConfig};
 use async_trait::async_trait;
-use fluree_db_query::vector::usearch::VectorIndex;
+use fluree_db_query::vector::embedded::VectorIndex;
 use fluree_search_protocol::{QueryVariant, SearchHit};
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -339,7 +339,7 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_db_query::vector::usearch::VectorIndex;
+    use fluree_db_query::vector::embedded::VectorIndex;
     use fluree_db_query::vector::DistanceMetric;
     use std::collections::{HashMap, HashSet};
     use std::sync::RwLock as StdRwLock;
