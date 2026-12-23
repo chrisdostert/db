@@ -24,7 +24,7 @@ use crate::graph_source::source_instance::{
 #[cfg(feature = "vector")]
 use crate::Result;
 #[cfg(feature = "vector")]
-use fluree_db_core::{ledger_id::split_ledger_id, ContentId, ContentStore};
+use fluree_db_core::{ledger_id::split_ledger_id, ContentId};
 #[cfg(feature = "vector")]
 use fluree_db_ledger::LedgerState;
 #[cfg(feature = "vector")]
@@ -33,7 +33,8 @@ use fluree_db_nameservice::GraphSourceType;
 use fluree_db_query::parse::parse_query;
 #[cfg(feature = "vector")]
 use fluree_db_query::vector::embedded::{
-    IncrementalVectorUpdater, VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
+    HeldVectors, IncrementalVectorUpdateResult, IncrementalVectorUpdater, Stored, VectorChanges,
+    VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
 };
 #[cfg(feature = "vector")]
 use fluree_db_query::{execute, ContextConfig, ExecutableQuery, QueryOutput, VarRegistry};
@@ -157,18 +158,13 @@ impl crate::Fluree {
                 .with_property_deps(property_deps)
                 .with_watermark(source_t);
 
-        // Reserve capacity if we know the result count
-        if !results.is_empty() {
-            builder = builder.with_capacity(results.len())?;
-        }
-
         for result in &results {
             builder.add_result(result)?;
         }
 
         let vector_count = builder.indexed_count();
         let skipped_count = builder.skipped_count();
-        let index = builder.build();
+        let mut index = builder.build();
 
         info!(
             vector_count = vector_count,
@@ -177,15 +173,18 @@ impl crate::Fluree {
             "Built vector index"
         );
 
-        // 4. Persist index snapshot
-        let index_id = self
-            .write_vector_snapshot_blob(&graph_source_id, &index, source_t)
+        // 4. Persist the index
+        let store = self.graph_source_store(&graph_source_id)?;
+        let none = VectorChanges::default();
+        let stored = index
+            .save(&none, index.watermark.clone(), None, &*store)
             .await?;
+        let index_id = stored.head().clone();
 
         info!(
             index_id = %index_id,
             index_t = source_t,
-            "Persisted versioned index snapshot"
+            "Persisted vector index"
         );
 
         // 5. Publish graph source record to nameservice
@@ -223,6 +222,8 @@ impl crate::Fluree {
                 &[source_view(&ledger)],
             )
             .await?;
+        index.saved(stored, none);
+        self.vector_indexes.hold(&graph_source_id, index).await;
 
         info!(
             graph_source_id = %graph_source_id,
@@ -281,32 +282,6 @@ impl crate::Fluree {
             _ => Ok(Vec::new()),
         }
     }
-
-    /// Write a vector index snapshot blob to storage.
-    ///
-    /// Creates a snapshot at `graph-sources/{name}/{branch}/vector/t{index_t}/snapshot.bin`.
-    /// Returns the storage address. Caller is responsible for publishing
-    /// the head pointer via nameservice.
-    /// Returns (storage_address, ContentId) tuple.
-    pub(crate) async fn write_vector_snapshot_blob(
-        &self,
-        graph_source_id: &str,
-        index: &VectorIndex,
-        _index_t: i64,
-    ) -> Result<ContentId> {
-        use fluree_db_query::vector::embedded::serialize;
-
-        // Serialize the index
-        let bytes = serialize(index)?;
-
-        // Write through the content store so it's stored at the CID-mapped address
-        let cs = self.graph_source_store(graph_source_id)?;
-        let index_id = cs
-            .put(fluree_db_core::ContentKind::IndexRoot, &bytes)
-            .await?;
-
-        Ok(index_id)
-    }
 }
 
 // =============================================================================
@@ -315,11 +290,11 @@ impl crate::Fluree {
 
 #[cfg(feature = "vector")]
 impl crate::Fluree {
-    /// Load a vector index from storage (head snapshot).
+    /// Load a vector index from storage (its head), apart from the one held
+    /// for searches.
     ///
     /// Vector indexes are head-only and do not support time-travel queries.
     pub async fn load_vector_index(&self, graph_source_id: &str) -> Result<Arc<VectorIndex>> {
-        use fluree_db_query::vector::embedded::deserialize;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
         // Look up graph source record
@@ -339,12 +314,44 @@ impl crate::Fluree {
 
         // Load from content store
         let store = self.graph_source_store(graph_source_id)?;
-        let bytes = store.get(&index_cid).await?;
+        Ok(Arc::new(VectorIndex::load(&*store, &index_cid).await?))
+    }
 
-        // Deserialize
-        let index = deserialize(&bytes)?;
+    /// Have `graph_source_id`'s index in memory before a search needs it.
+    /// False when it has none.
+    pub async fn hold_vector_index(&self, graph_source_id: &str) -> Result<bool> {
+        let head = match self.vector_head(graph_source_id).await {
+            Ok(head) => head,
+            Err(crate::ApiError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.held_vectors(graph_source_id, &head).await?;
+        Ok(true)
+    }
 
-        Ok(Arc::new(index))
+    /// `graph_source_id`'s index in memory, as of `head` or a later one.
+    pub(crate) async fn held_vectors(
+        &self,
+        graph_source_id: &str,
+        head: &ContentId,
+    ) -> Result<Arc<HeldVectors>> {
+        let store = self.graph_source_store(graph_source_id)?;
+        let newest = self.vector_head(graph_source_id);
+        self.vector_indexes
+            .at(graph_source_id, head, newest, &*store)
+            .await
+    }
+
+    /// The head `graph_source_id` has now.
+    async fn vector_head(&self, graph_source_id: &str) -> Result<ContentId> {
+        self.nameservice()
+            .lookup_graph_source(graph_source_id)
+            .await?
+            .filter(|record| !record.retracted)
+            .and_then(|record| record.index_id)
+            .ok_or_else(|| {
+                crate::ApiError::NotFound(format!("No index for graph source: {graph_source_id}"))
+            })
     }
 
     /// Check if a vector index is stale relative to its source ledger.
@@ -407,6 +414,26 @@ impl crate::Fluree {
     }
 }
 
+/// What a vector index's new head takes the place of.
+#[cfg(feature = "vector")]
+#[derive(Clone, Copy)]
+enum Over<'a> {
+    /// The head it was made from.
+    Loaded(&'a ContentId),
+    /// Any before its `t`.
+    Earlier,
+    /// Any, at its own `t` too.
+    Same,
+}
+
+#[cfg(feature = "vector")]
+fn moved(graph_source_id: &str) -> crate::ApiError {
+    fluree_db_nameservice::NameServiceError::conflict(format!(
+        "{graph_source_id}'s index moved during the sync"
+    ))
+    .into()
+}
+
 // =============================================================================
 // Vector Index Sync (Maintenance)
 // =============================================================================
@@ -429,43 +456,71 @@ impl crate::Fluree {
         }
     }
 
-    /// Publish `index_id` as `graph_source_id`'s head, unless the head it
-    /// was built on, `loaded`, is no longer the head: a purge's rebuild
-    /// moved it, and publishing would bring back what that left out.
+    /// Publish `stored` as `graph_source_id`'s head: over `loaded`, unless
+    /// that is no longer the head (a purge's rebuild moved it, and publishing
+    /// would bring back what that left out); or, built anew, even at the same
+    /// `t` when it is to `replace` the head. One that conflicts leaves no
+    /// file behind.
     async fn publish_vector_head(
         &self,
         graph_source_id: &str,
-        (name, branch): (&str, &str),
-        loaded: Option<&ContentId>,
-        index_id: &ContentId,
-        index_t: i64,
-        sources: &[(String, u64)],
+        over: Over<'_>,
+        stored: &Stored,
+        ledger: &LedgerState,
     ) -> Result<()> {
-        let _heads = self.source_heads_lock().await;
-        if let Some(loaded) = loaded {
-            let head = self
-                .nameservice()
-                .lookup_graph_source(graph_source_id)
-                .await?
-                .and_then(|r| r.index_id);
-            if head.as_ref() != Some(loaded) {
-                return Err(fluree_db_nameservice::NameServiceError::conflict(format!(
-                    "{graph_source_id}'s index moved during the sync"
-                ))
-                .into());
+        let published = self
+            .publish_vector_head_once(graph_source_id, over, stored, ledger)
+            .await;
+        if let Err(crate::ApiError::NameService(
+            fluree_db_nameservice::NameServiceError::Conflict(_),
+        )) = &published
+        {
+            let store = self.graph_source_store(graph_source_id)?;
+            for (id, e) in store.release_many(&stored.written).await {
+                warn!(%graph_source_id, %id, error = %e, "An unpublished vector file is not released");
             }
         }
-        self.still_stored(graph_source_id, &[index_id]).await?;
-        self.publisher()?
-            .publish_graph_source_index(name, branch, index_id, index_t, sources)
-            .await?;
+        published
+    }
+
+    async fn publish_vector_head_once(
+        &self,
+        graph_source_id: &str,
+        over: Over<'_>,
+        stored: &Stored,
+        ledger: &LedgerState,
+    ) -> Result<()> {
+        let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
+            crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
+        })?;
+        let _heads = self.source_heads_lock().await;
+        if let Over::Loaded(loaded) = over {
+            // Dropped, it has no head: nothing brings it back.
+            match self.vector_head(graph_source_id).await {
+                Ok(head) if head == *loaded => {}
+                Ok(_) | Err(crate::ApiError::NotFound(_)) => return Err(moved(graph_source_id)),
+                Err(e) => return Err(e),
+            }
+        }
+        let written: Vec<&ContentId> = stored.written.iter().collect();
+        self.still_stored(graph_source_id, &written).await?;
+        let publisher = self.publisher()?;
+        let (head, t, sources) = (stored.head(), ledger.t(), [source_view(ledger)]);
+        if matches!(over, Over::Same) {
+            publisher
+                .publish_graph_source_index_allow_equal(&name, &branch, head, t, &sources)
+                .await?;
+        } else {
+            publisher
+                .publish_graph_source_index(&name, &branch, head, t, &sources)
+                .await?;
+        }
         Ok(())
     }
 
     async fn sync_vector_index_once(&self, graph_source_id: &str) -> Result<VectorSyncResult> {
         use fluree_db_core::trace_first_parent_commits_by_id;
         use fluree_db_query::bm25::CompiledPropertyDeps;
-        use fluree_db_query::vector::embedded::deserialize;
         use futures::StreamExt;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
@@ -520,11 +575,15 @@ impl crate::Fluree {
         )?;
         let ledger_t = ledger.t();
 
-        // 3. Load existing index by CID
-        let cs = self.graph_source_store(graph_source_id)?;
-        let bytes = cs.get(&index_cid).await?;
-        let mut index = deserialize(&bytes)?;
-        let old_watermark = index.watermark.get(&source_ledger_alias).unwrap_or(0);
+        // 3. The index as it is
+        let held = self.held_vectors(graph_source_id, &index_cid).await?;
+        let (index_cid, old_watermark) = {
+            let index = held.read().await;
+            (
+                index.head().cloned().unwrap_or(index_cid),
+                index.watermark.get(&source_ledger_alias).unwrap_or(0),
+            )
+        };
 
         // Already up to date?
         if ledger_t <= old_watermark {
@@ -613,20 +672,13 @@ impl crate::Fluree {
         // `ledger_t` and rebuilding it is pure waste. Vector rebuilds are dearer
         // than BM25 ones, because a resync re-embeds every document.
         if affected_sids.is_empty() {
-            index.watermark.update(&source_ledger_alias, ledger_t);
-            let new_index_id = self
-                .write_vector_snapshot_blob(graph_source_id, &index, ledger_t)
-                .await?;
-            let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
-                crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
-            })?;
-            self.publish_vector_head(
+            self.advance_vector_index(
                 graph_source_id,
-                (&name, &branch),
-                Some(&index_cid),
-                &new_index_id,
-                ledger_t,
-                &[source_view(&ledger)],
+                &held,
+                &index_cid,
+                VectorChanges::default(),
+                &ledger,
+                &source_ledger_alias,
             )
             .await?;
             info!(
@@ -669,52 +721,49 @@ impl crate::Fluree {
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
-        let mut update_result = fluree_db_query::vector::embedded::IncrementalVectorUpdateResult {
-            new_watermark: ledger_t,
-            ..Default::default()
-        };
+        let mut updates = vec![];
         for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
             let results = self.execute_vector_indexing_query(&ledger, &query).await?;
             // Full IRIs, as the index and the affected subjects have them.
             let results = expand_ids_in_results(results, &prefix_map);
             let results = expand_properties_in_results(results, &prefix_map);
 
-            // 9. Apply incremental update
-            let mut updater =
-                IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &mut index);
-            let applied = updater.apply_update(&results, &subjects, ledger_t);
-            update_result.upserted += applied.upserted;
-            update_result.removed += applied.removed;
-            update_result.skipped += applied.skipped;
+            updates.push((results, subjects));
         }
+
+        // 9. Collect what changes
+        let mut update_result = IncrementalVectorUpdateResult::default();
+        let changes = {
+            let index = held.read().await;
+            let mut updater = IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &index);
+            for (results, subjects) in &updates {
+                let applied = updater.apply_update(results, subjects);
+                update_result.upserted += applied.upserted;
+                update_result.removed += applied.removed;
+                update_result.skipped += applied.skipped;
+            }
+            updater.into_changes()
+        };
 
         info!(
             graph_source_id = %graph_source_id,
             upserted = update_result.upserted,
             removed = update_result.removed,
             skipped = update_result.skipped,
-            "Applied incremental update"
+            "Computed incremental update"
         );
 
-        // 10. Persist updated index and update head pointer
+        // 10. Persist it, publish it, and make it in the index held
         let new_index_id = self
-            .write_vector_snapshot_blob(graph_source_id, &index, ledger_t)
+            .advance_vector_index(
+                graph_source_id,
+                &held,
+                &index_cid,
+                changes,
+                &ledger,
+                &source_ledger_alias,
+            )
             .await?;
-
-        let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
-            crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
-        })?;
-
-        // 11. Update graph source index record (head pointer)
-        self.publish_vector_head(
-            graph_source_id,
-            (&name, &branch),
-            Some(&index_cid),
-            &new_index_id,
-            ledger_t,
-            &[source_view(&ledger)],
-        )
-        .await?;
 
         info!(
             graph_source_id = %graph_source_id,
@@ -734,6 +783,38 @@ impl crate::Fluree {
         })
     }
 
+    /// Store what `changes` makes of the index held as of `loaded`, publish
+    /// it as of `ledger`, and only then make it so in memory. Returns its
+    /// head.
+    async fn advance_vector_index(
+        &self,
+        graph_source_id: &str,
+        held: &HeldVectors,
+        loaded: &ContentId,
+        changes: VectorChanges,
+        ledger: &LedgerState,
+        source_ledger_alias: &str,
+    ) -> Result<ContentId> {
+        let store = self.graph_source_store(graph_source_id)?;
+        let stored = {
+            let index = held.read().await;
+            // `changes` are of the index as of `loaded`: each says what a
+            // document becomes, whatever it was.
+            if index.head() != Some(loaded) {
+                return Err(moved(graph_source_id));
+            }
+            let mut watermark = index.watermark.clone();
+            watermark.update(source_ledger_alias, ledger.t());
+            index.save(&changes, watermark, None, &*store).await?
+        };
+        let head = stored.head().clone();
+        let _moving = held.moving().await;
+        self.publish_vector_head(graph_source_id, Over::Loaded(loaded), &stored, ledger)
+            .await?;
+        held.published(loaded, stored, changes).await;
+        Ok(head)
+    }
+
     /// Full resync of a vector index.
     ///
     /// Rebuilds the entire index from scratch by re-running the indexing query.
@@ -749,7 +830,6 @@ impl crate::Fluree {
         graph_source_id: &str,
         replace: bool,
     ) -> Result<VectorSyncResult> {
-        use fluree_db_query::vector::embedded::deserialize;
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
 
         info!(graph_source_id = %graph_source_id, "Starting full vector index resync");
@@ -808,15 +888,8 @@ impl crate::Fluree {
         )?;
         let ledger_t = ledger.t();
 
-        // 3. Load existing index to get old watermark
-        let old_watermark = if let Some(cid) = &record.index_id {
-            let cs = self.graph_source_store(graph_source_id)?;
-            let bytes = cs.get(cid).await?;
-            let old_index = deserialize(&bytes)?;
-            old_index.watermark.get(&source_ledger_alias).unwrap_or(0)
-        } else {
-            0
-        };
+        // 3. What it replaces is as of
+        let old_watermark = record.index_t;
 
         // 4. Execute indexing query
         let results = self.execute_vector_indexing_query(&ledger, &query).await?;
@@ -854,17 +927,13 @@ impl crate::Fluree {
                 .with_property_deps(property_deps)
                 .with_watermark(ledger_t);
 
-        if !results.is_empty() {
-            builder = builder.with_capacity(results.len())?;
-        }
-
         for result in &results {
             builder.add_result(result)?;
         }
 
         let upserted = builder.indexed_count();
         let skipped = builder.skipped_count();
-        let index = builder.build();
+        let mut index = builder.build();
 
         info!(
             graph_source_id = %graph_source_id,
@@ -874,39 +943,25 @@ impl crate::Fluree {
         );
 
         // 6. Persist new index and update head pointer
-        let new_index_id = self
-            .write_vector_snapshot_blob(graph_source_id, &index, ledger_t)
+        let store = self.graph_source_store(graph_source_id)?;
+        let none = VectorChanges::default();
+        let stored = index
+            .save(
+                &none,
+                index.watermark.clone(),
+                record.index_id.as_ref(),
+                &*store,
+            )
             .await?;
-
-        let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
-            crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
-        })?;
+        let new_index_id = stored.head().clone();
 
         // 7. Update graph source index record (head pointer): built fresh
         // from the ledger, so a purge's rebuild replaces one at the same `t`.
-        if replace {
-            let _heads = self.source_heads_lock().await;
-            self.still_stored(graph_source_id, &[&new_index_id]).await?;
-            self.publisher()?
-                .publish_graph_source_index_allow_equal(
-                    &name,
-                    &branch,
-                    &new_index_id,
-                    ledger_t,
-                    &[source_view(&ledger)],
-                )
-                .await?;
-        } else {
-            self.publish_vector_head(
-                graph_source_id,
-                (&name, &branch),
-                None,
-                &new_index_id,
-                ledger_t,
-                &[source_view(&ledger)],
-            )
+        let over = if replace { Over::Same } else { Over::Earlier };
+        self.publish_vector_head(graph_source_id, over, &stored, &ledger)
             .await?;
-        }
+        index.saved(stored, none);
+        self.vector_indexes.hold(graph_source_id, index).await;
 
         info!(
             graph_source_id = %graph_source_id,
@@ -928,8 +983,8 @@ impl crate::Fluree {
 
     /// Drop a vector index.
     ///
-    /// This marks the graph source as retracted in the nameservice but does not
-    /// immediately delete snapshot files (they may be needed for time-travel).
+    /// This marks the graph source as retracted in the nameservice, and
+    /// deletes its files.
     pub async fn drop_vector_index(&self, graph_source_id: &str) -> Result<VectorDropResult> {
         let graph_source_id = &crate::LedgerId::parse(graph_source_id)?;
         info!(graph_source_id = %graph_source_id, "Dropping vector index");
@@ -959,13 +1014,40 @@ impl crate::Fluree {
         self.publisher()?
             .retract_graph_source(&name, &branch)
             .await?;
+        let (deleted_snapshots, _) = self.release_vector_files(&record).await;
 
         info!(graph_source_id = %graph_source_id, "Marked vector index as retracted");
 
         Ok(VectorDropResult {
             graph_source_id: graph_source_id.to_string(),
-            deleted_snapshots: 0,
+            deleted_snapshots,
             was_already_retracted: false,
         })
+    }
+
+    /// Delete every file of dropped vector index `record`. Returns how many,
+    /// and why any was not: a file left behind is no reason to keep the index.
+    pub(crate) async fn release_vector_files(
+        &self,
+        record: &fluree_db_nameservice::GraphSourceRecord,
+    ) -> (usize, Vec<String>) {
+        use fluree_db_query::vector::embedded::every_file_of;
+        self.vector_indexes.forget(&record.graph_source_id);
+        let Some(head) = &record.index_id else {
+            return (0, vec![]);
+        };
+        let released = async {
+            let store = self.graph_source_store(&record.graph_source_id)?;
+            let files = every_file_of(&*store, head).await?;
+            let failed = store.release_many(&files).await;
+            let why = failed.iter().map(|(id, e)| format!("{id}: {e}")).collect();
+            Ok::<_, crate::ApiError>((files.len() - failed.len(), why))
+        }
+        .await;
+        let (deleted, why) = released.unwrap_or_else(|e| (0, vec![e.to_string()]));
+        for why in &why {
+            warn!(graph_source_id = %record.graph_source_id, %why, "A vector index's file is not deleted");
+        }
+        (deleted, why)
     }
 }

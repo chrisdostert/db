@@ -403,7 +403,7 @@ impl GraphSourceType {
     pub fn to_type_string(&self) -> String {
         match self {
             GraphSourceType::Bm25 => "f:Bm25Index".to_string(),
-            GraphSourceType::Vector => "f:HnswIndex".to_string(),
+            GraphSourceType::Vector => "f:VectorIndex".to_string(),
             GraphSourceType::Geo => "f:GeoIndex".to_string(),
             GraphSourceType::R2rml => "f:R2rmlMapping".to_string(),
             GraphSourceType::Iceberg => "f:IcebergMapping".to_string(),
@@ -421,7 +421,7 @@ impl GraphSourceType {
         match s {
             // Compact forms (primary, used in ns@v3 files)
             "f:Bm25Index" => GraphSourceType::Bm25,
-            "f:HnswIndex" => GraphSourceType::Vector,
+            "f:VectorIndex" => GraphSourceType::Vector,
             "f:GeoIndex" => GraphSourceType::Geo,
             "f:R2rmlMapping" => GraphSourceType::R2rml,
             "f:IcebergMapping" => GraphSourceType::Iceberg,
@@ -429,7 +429,7 @@ impl GraphSourceType {
             "f:DeltaMapping" => GraphSourceType::Delta,
             // Full IRI forms
             ns_types::BM25_INDEX => GraphSourceType::Bm25,
-            ns_types::HNSW_INDEX => GraphSourceType::Vector,
+            ns_types::VECTOR_INDEX => GraphSourceType::Vector,
             ns_types::GEO_INDEX => GraphSourceType::Geo,
             ns_types::R2RML_MAPPING => GraphSourceType::R2rml,
             ns_types::ICEBERG_MAPPING => GraphSourceType::Iceberg,
@@ -2110,7 +2110,7 @@ mod tests {
     fn test_graph_source_type_to_string() {
         // to_type_string returns compact "f:" prefixed forms
         assert_eq!(GraphSourceType::Bm25.to_type_string(), "f:Bm25Index");
-        assert_eq!(GraphSourceType::Vector.to_type_string(), "f:HnswIndex");
+        assert_eq!(GraphSourceType::Vector.to_type_string(), "f:VectorIndex");
         assert_eq!(GraphSourceType::Geo.to_type_string(), "f:GeoIndex");
         assert_eq!(GraphSourceType::R2rml.to_type_string(), "f:R2rmlMapping");
         assert_eq!(
@@ -2131,7 +2131,7 @@ mod tests {
             GraphSourceType::Bm25
         );
         assert_eq!(
-            GraphSourceType::from_type_string(ns_types::HNSW_INDEX),
+            GraphSourceType::from_type_string(ns_types::VECTOR_INDEX),
             GraphSourceType::Vector
         );
         assert_eq!(

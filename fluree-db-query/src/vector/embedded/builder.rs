@@ -22,7 +22,7 @@ use tracing::warn;
 
 use super::super::DistanceMetric;
 use super::error::Result;
-use super::index::{VectorIndex, VectorPropertyDeps};
+use super::index::{VectorChanges, VectorIndex, VectorPropertyDeps};
 
 /// Result of an extraction attempt.
 #[derive(Debug)]
@@ -95,6 +95,37 @@ impl VectorExtractor {
     }
 }
 
+/// Extract the subject IRI from a query result.
+fn subject_iri(result: &Value) -> Option<String> {
+    // Try direct @id string
+    if let Some(Value::String(s)) = result.get("@id") {
+        return Some(s.clone());
+    }
+
+    // Try @id as object with nested @id
+    if let Some(Value::Object(obj)) = result.get("@id") {
+        if let Some(s) = obj.get("@id").and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+
+    // Try variable binding like "?x": {"@id": "..."}
+    if let Value::Object(map) = result {
+        for (k, v) in map {
+            if !k.starts_with('?') {
+                continue;
+            }
+            if let Value::Object(obj) = v {
+                if let Some(id) = obj.get("@id").and_then(|vv| vv.as_str()) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Builder for creating vector indexes from query results.
 pub struct VectorIndexBuilder {
     /// The ledger alias for documents being indexed
@@ -145,12 +176,6 @@ impl VectorIndexBuilder {
         self
     }
 
-    /// Reserve capacity for the expected number of vectors.
-    pub fn with_capacity(mut self, capacity: usize) -> Result<Self> {
-        self.index.reserve(capacity)?;
-        Ok(self)
-    }
-
     /// Add a single query result to the index.
     ///
     /// The result should be a JSON-LD object with an `@id` field and the
@@ -159,7 +184,7 @@ impl VectorIndexBuilder {
     /// Returns `Ok(true)` if the document was indexed, `Ok(false)` if skipped.
     pub fn add_result(&mut self, result: &Value) -> Result<bool> {
         // Extract @id from the result
-        let subject_iri = match self.extract_subject_iri(result) {
+        let subject_iri = match subject_iri(result) {
             Some(iri) => iri,
             None => {
                 self.skipped_count += 1;
@@ -239,37 +264,6 @@ impl VectorIndexBuilder {
         Ok(())
     }
 
-    /// Extract the subject IRI from a query result.
-    fn extract_subject_iri(&self, result: &Value) -> Option<String> {
-        // Try direct @id string
-        if let Some(Value::String(s)) = result.get("@id") {
-            return Some(s.clone());
-        }
-
-        // Try @id as object with nested @id
-        if let Some(Value::Object(obj)) = result.get("@id") {
-            if let Some(s) = obj.get("@id").and_then(|v| v.as_str()) {
-                return Some(s.to_string());
-            }
-        }
-
-        // Try variable binding like "?x": {"@id": "..."}
-        if let Value::Object(map) = result {
-            for (k, v) in map {
-                if !k.starts_with('?') {
-                    continue;
-                }
-                if let Value::Object(obj) = v {
-                    if let Some(id) = obj.get("@id").and_then(|vv| vv.as_str()) {
-                        return Some(id.to_string());
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
     /// Get the number of documents successfully indexed.
     pub fn indexed_count(&self) -> usize {
         self.indexed_count
@@ -295,216 +289,94 @@ pub struct IncrementalVectorUpdateResult {
     pub removed: usize,
     /// Number of documents skipped (extraction errors)
     pub skipped: usize,
-    /// New watermark after update
-    pub new_watermark: i64,
 }
 
-/// Applies incremental updates to an existing vector index.
-///
-/// This is used after initial index creation to keep the index
-/// current with ledger updates.
+/// What incremental updates change in an index: collected here, for the index
+/// to store ([`VectorIndex::save`]) and make ([`VectorIndex::apply`]).
 pub struct IncrementalVectorUpdater<'a> {
     /// The ledger alias for documents being updated
     ledger_alias: Arc<str>,
-    /// The vector index being updated
-    index: &'a mut VectorIndex,
+    /// The index as it is
+    index: &'a VectorIndex,
+    /// What changes in it
+    changes: VectorChanges,
     /// Vector extractor
     extractor: VectorExtractor,
 }
 
 impl<'a> IncrementalVectorUpdater<'a> {
     /// Create a new updater for the given ledger.
-    pub fn new(ledger_alias: impl Into<Arc<str>>, index: &'a mut VectorIndex) -> Self {
-        let dimensions = index.dimensions();
-        let embedding_property = index.property_deps.embedding_property.to_string();
-
+    pub fn new(ledger_alias: impl Into<Arc<str>>, index: &'a VectorIndex) -> Self {
         Self {
             ledger_alias: ledger_alias.into(),
             index,
-            extractor: VectorExtractor::new(embedding_property, dimensions),
+            changes: VectorChanges::default(),
+            extractor: VectorExtractor::new(
+                index.property_deps.embedding_property.to_string(),
+                index.dimensions(),
+            ),
         }
     }
 
-    /// Apply an incremental update from query results.
+    /// What the updates so far change.
+    pub fn into_changes(self) -> VectorChanges {
+        self.changes
+    }
+
+    /// Take up query results.
     ///
-    /// This method:
     /// 1. Upserts documents that are in the query results
     /// 2. Removes documents that were affected but are NOT in results
-    /// 3. Updates the watermark for the ledger
     ///
     /// # Arguments
     ///
     /// * `results` - Query results for affected subjects (re-run of indexing query)
     /// * `affected_iris` - Set of subject IRIs that were affected by the commit
-    /// * `new_t` - The new watermark (commit t) after this update
     pub fn apply_update(
         &mut self,
         results: &[Value],
         affected_iris: &HashSet<Arc<str>>,
-        new_t: i64,
     ) -> IncrementalVectorUpdateResult {
-        let mut result = IncrementalVectorUpdateResult {
-            new_watermark: new_t,
-            ..Default::default()
-        };
-
-        // Track which affected IRIs we've seen in the results
+        let mut result = IncrementalVectorUpdateResult::default();
         let mut seen_iris: HashSet<Arc<str>> = HashSet::new();
-
-        // Process each query result
         for item in results {
-            if let Some(subject_iri) = self.extract_subject_iri(item) {
-                let iri_arc: Arc<str> = Arc::from(subject_iri.as_str());
-                seen_iris.insert(iri_arc.clone());
-
-                // Only process if this subject was actually affected
-                if affected_iris.contains(&iri_arc) {
-                    match self.upsert_document(&subject_iri, item) {
-                        Ok(true) => result.upserted += 1,
-                        Ok(false) => result.skipped += 1,
-                        Err(e) => {
-                            warn!(iri = %subject_iri, error = %e, "Failed to upsert document");
-                            result.skipped += 1;
-                        }
-                    }
-                }
+            let Some(iri) = subject_iri(item).map(Arc::<str>::from) else {
+                continue;
+            };
+            if !affected_iris.contains(&iri) {
+                continue;
             }
-        }
-
-        // Remove documents for affected subjects NOT in results
-        for iri in affected_iris {
-            if !seen_iris.contains(iri) {
-                match self.index.remove(self.ledger_alias.as_ref(), iri.as_ref()) {
-                    Ok(true) => result.removed += 1,
-                    Ok(false) => {} // Already not in index
-                    Err(e) => {
-                        warn!(iri = %iri, error = %e, "Failed to remove document");
-                    }
-                }
+            let vector = match self.extractor.extract(item) {
+                ExtractionResult::Success(vector) => self.index.as_compared(&vector).ok(),
+                _ => None,
+            };
+            if vector.is_some() {
+                result.upserted += 1;
+                self.changes
+                    .of
+                    .insert((self.ledger_alias.clone(), iri.clone()), vector);
+            } else {
+                // Nothing to index it by: gone, if it was there.
+                result.skipped += 1;
+                self.remove(&iri);
             }
+            seen_iris.insert(iri);
         }
-
-        // Update watermark
-        self.index
-            .watermark
-            .update(self.ledger_alias.as_ref(), new_t);
-
+        for iri in affected_iris.difference(&seen_iris) {
+            result.removed += usize::from(self.remove(iri));
+        }
         result
     }
 
-    /// Apply a bulk update for a full resync.
-    ///
-    /// Unlike `apply_update`, this replaces ALL documents for this ledger
-    /// with the given results.
-    pub fn apply_full_sync(
-        &mut self,
-        results: &[Value],
-        new_t: i64,
-    ) -> IncrementalVectorUpdateResult {
-        let mut result = IncrementalVectorUpdateResult {
-            new_watermark: new_t,
-            ..Default::default()
-        };
-
-        // Collect all existing IRIs for this ledger (including collisions!)
-        let existing_iris: Vec<Arc<str>> = self
-            .index
-            .id_assigner()
-            .all_entries()
-            .filter(|(ledger, _)| *ledger == self.ledger_alias.as_ref())
-            .map(|(_, iri)| Arc::from(iri))
-            .collect();
-
-        // Track which IRIs we see in the new results
-        let mut seen_iris: HashSet<Arc<str>> = HashSet::new();
-
-        // Process all results
-        for item in results {
-            if let Some(subject_iri) = self.extract_subject_iri(item) {
-                let iri_arc: Arc<str> = Arc::from(subject_iri.as_str());
-                seen_iris.insert(iri_arc);
-
-                match self.upsert_document(&subject_iri, item) {
-                    Ok(true) => result.upserted += 1,
-                    Ok(false) => result.skipped += 1,
-                    Err(e) => {
-                        warn!(iri = %subject_iri, error = %e, "Failed to upsert document");
-                        result.skipped += 1;
-                    }
-                }
-            }
+    /// `iri` goes, if the index holds it. Whether it did.
+    fn remove(&mut self, iri: &Arc<str>) -> bool {
+        let held = self.index.contains(&self.ledger_alias, iri);
+        if held {
+            self.changes
+                .of
+                .insert((self.ledger_alias.clone(), iri.clone()), None);
         }
-
-        // Remove documents not in results
-        for iri in existing_iris {
-            if !seen_iris.contains(&iri) {
-                match self.index.remove(self.ledger_alias.as_ref(), iri.as_ref()) {
-                    Ok(true) => result.removed += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(iri = %iri, error = %e, "Failed to remove document");
-                    }
-                }
-            }
-        }
-
-        // Update watermark
-        self.index
-            .watermark
-            .update(self.ledger_alias.as_ref(), new_t);
-
-        result
-    }
-
-    /// Extract the subject IRI from a query result.
-    fn extract_subject_iri(&self, result: &Value) -> Option<String> {
-        // Try direct @id string
-        if let Some(Value::String(s)) = result.get("@id") {
-            return Some(s.clone());
-        }
-
-        // Try @id as object with nested @id
-        if let Some(Value::Object(obj)) = result.get("@id") {
-            if let Some(s) = obj.get("@id").and_then(|v| v.as_str()) {
-                return Some(s.to_string());
-            }
-        }
-
-        // Try variable binding like "?x": {"@id": "..."}
-        if let Value::Object(map) = result {
-            for (k, v) in map {
-                if !k.starts_with('?') {
-                    continue;
-                }
-                if let Value::Object(obj) = v {
-                    if let Some(id) = obj.get("@id").and_then(|vv| vv.as_str()) {
-                        return Some(id.to_string());
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Upsert a single document into the index.
-    ///
-    /// Returns `Ok(true)` if successfully upserted, `Ok(false)` if skipped.
-    fn upsert_document(&mut self, subject_iri: &str, result: &Value) -> Result<bool> {
-        match self.extractor.extract(result) {
-            ExtractionResult::Success(vector) => {
-                // Remove existing first (if any) to handle updates
-                let _ = self.index.remove(self.ledger_alias.as_ref(), subject_iri);
-                self.index
-                    .add(self.ledger_alias.as_ref(), subject_iri, &vector)?;
-                Ok(true)
-            }
-            _ => {
-                // Extraction failed - remove from index if it exists
-                let _ = self.index.remove(self.ledger_alias.as_ref(), subject_iri);
-                Ok(false)
-            }
-        }
+        held
     }
 }
 
@@ -726,12 +598,13 @@ mod tests {
             json!({"@id": "http://example.org/doc3", "embedding": [0.0, 0.0, 1.0]}),
         ];
 
-        let mut updater = IncrementalVectorUpdater::new("ledger:main", &mut index);
-        let result = updater.apply_update(&results, &affected_iris, 2);
+        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index);
+        let result = updater.apply_update(&results, &affected_iris);
+        let changes = updater.into_changes();
+        index.apply(changes);
 
         assert_eq!(result.upserted, 2);
         assert_eq!(result.removed, 0);
-        assert_eq!(result.new_watermark, 2);
 
         // Index should now have 3 docs
         assert_eq!(index.len(), 3);
@@ -766,8 +639,10 @@ mod tests {
 
         let results: Vec<Value> = vec![];
 
-        let mut updater = IncrementalVectorUpdater::new("ledger:main", &mut index);
-        let result = updater.apply_update(&results, &affected_iris, 2);
+        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index);
+        let result = updater.apply_update(&results, &affected_iris);
+        let changes = updater.into_changes();
+        index.apply(changes);
 
         assert_eq!(result.upserted, 0);
         assert_eq!(result.removed, 1);
@@ -776,45 +651,5 @@ mod tests {
         assert!(index.contains("ledger:main", "http://example.org/doc1"));
         assert!(!index.contains("ledger:main", "http://example.org/doc2"));
         assert!(index.contains("ledger:main", "http://example.org/doc3"));
-    }
-
-    #[test]
-    fn test_full_sync() {
-        // Build initial index
-        let mut builder = VectorIndexBuilder::new("ledger:main", 3, DistanceMetric::Cosine)
-            .unwrap()
-            .with_embedding_property("embedding")
-            .with_watermark(1);
-
-        builder
-            .add_results(&[
-                json!({"@id": "http://example.org/doc1", "embedding": [1.0, 0.0, 0.0]}),
-                json!({"@id": "http://example.org/doc2", "embedding": [0.0, 1.0, 0.0]}),
-                json!({"@id": "http://example.org/doc3", "embedding": [0.0, 0.0, 1.0]}),
-            ])
-            .unwrap();
-
-        let mut index = builder.build();
-        index.property_deps = VectorPropertyDeps::new("embedding");
-        assert_eq!(index.len(), 3);
-
-        // Full sync with new set of documents
-        let results = vec![
-            json!({"@id": "http://example.org/doc1", "embedding": [0.5, 0.5, 0.0]}),
-            json!({"@id": "http://example.org/doc4", "embedding": [0.3, 0.3, 0.4]}),
-        ];
-
-        let mut updater = IncrementalVectorUpdater::new("ledger:main", &mut index);
-        let result = updater.apply_full_sync(&results, 10);
-
-        assert_eq!(result.upserted, 2);
-        assert_eq!(result.removed, 2);
-        assert_eq!(result.new_watermark, 10);
-
-        assert_eq!(index.len(), 2);
-        assert!(index.contains("ledger:main", "http://example.org/doc1"));
-        assert!(!index.contains("ledger:main", "http://example.org/doc2"));
-        assert!(!index.contains("ledger:main", "http://example.org/doc3"));
-        assert!(index.contains("ledger:main", "http://example.org/doc4"));
     }
 }

@@ -1,8 +1,7 @@
 //! Vector search backend implementation.
 //!
 //! This module provides the vector backend that handles:
-//! - Vector index loading from storage
-//! - Caching with LRU eviction and TTL
+//! - Vector indexes held in memory, each kept up with its head
 //! - Similarity search execution
 //! - Sync semantics (head-only; no time-travel)
 
@@ -10,23 +9,14 @@ use super::SearchBackend;
 use crate::error::{Result, ServiceError};
 use crate::sync::{wait_for_head, SyncConfig};
 use async_trait::async_trait;
-use fluree_db_query::vector::embedded::VectorIndex;
+use fluree_db_query::vector::embedded::HeldVectors;
 use fluree_search_protocol::{QueryVariant, SearchHit};
-use lru::LruCache;
-use std::num::NonZeroUsize;
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Configuration for the vector backend.
 #[derive(Debug, Clone)]
 pub struct VectorBackendConfig {
-    /// Maximum number of cached indexes.
-    pub cache_max_entries: usize,
-    /// Time-to-live for cached indexes.
-    pub cache_ttl_secs: u64,
-    /// Maximum concurrent index loads.
-    pub max_concurrent_loads: usize,
     /// Default timeout for requests.
     pub default_timeout_ms: u64,
     /// Sync polling configuration.
@@ -36,135 +26,39 @@ pub struct VectorBackendConfig {
 impl Default for VectorBackendConfig {
     fn default() -> Self {
         Self {
-            cache_max_entries: 50,
-            cache_ttl_secs: 300, // 5 minutes
-            max_concurrent_loads: 4,
             default_timeout_ms: 30_000,
             sync_config: SyncConfig::default(),
         }
     }
 }
 
-/// Trait for loading vector indexes from storage.
-///
-/// This abstracts the storage layer so the backend can be used
-/// with different storage implementations.
+/// Where a backend's vector indexes come from.
 ///
 /// Vector indexes are **head-only**: they do not support time-travel queries.
-/// The loader provides access to the latest snapshot only.
 #[async_trait]
 pub trait VectorIndexLoader: std::fmt::Debug + Send + Sync {
-    /// Load the vector index for a graph source.
-    ///
-    /// Vector is head-only: implementations always load from the nameservice
-    /// head pointer. The `index_t` parameter is used as a cache key by the
-    /// backend, not for time-travel selection.
-    ///
-    /// # Arguments
-    ///
-    /// * `graph_source_id` - Graph source alias
-    /// * `index_t` - Head transaction (used as cache key, not for snapshot selection)
-    async fn load_index(&self, graph_source_id: &str, index_t: i64) -> Result<VectorIndex>;
+    /// The index of a graph source as of its newest head, held in memory
+    /// ([`fluree_db_query::vector::embedded::HeldVectorIndexes`]).
+    async fn index(&self, graph_source_id: &str) -> Result<Arc<HeldVectors>>;
 
-    /// Get the latest available index transaction for a graph source.
-    ///
-    /// Returns `None` if no index has been built yet.
-    async fn get_latest_index_t(&self, graph_source_id: &str) -> Result<Option<i64>>;
-
-    /// Get the current nameservice index head for sync operations.
-    ///
-    /// This is the latest committed transaction that should be indexed.
+    /// The transaction the newest head is as of; `None` if no index has been
+    /// built yet.
     async fn get_index_head(&self, graph_source_id: &str) -> Result<Option<i64>>;
-}
-
-/// Cache key: (graph_source_id, index_t)
-type VectorCacheKey = (String, i64);
-
-/// Cache entry with timestamp for TTL expiration.
-struct VectorCacheEntry {
-    index: Arc<VectorIndex>,
-    inserted_at: Instant,
-}
-
-/// LRU cache for vector indexes with TTL expiration.
-struct VectorIndexCache {
-    inner: RwLock<LruCache<VectorCacheKey, VectorCacheEntry>>,
-    ttl: Duration,
-}
-
-impl VectorIndexCache {
-    fn new(max_entries: usize, ttl: Duration) -> Self {
-        let capacity = NonZeroUsize::new(max_entries.max(1)).expect("max_entries must be positive");
-        Self {
-            inner: RwLock::new(LruCache::new(capacity)),
-            ttl,
-        }
-    }
-
-    fn get(&self, key: &VectorCacheKey) -> Option<Arc<VectorIndex>> {
-        let mut cache = self.inner.write().ok()?;
-        if let Some(entry) = cache.get(key) {
-            if entry.inserted_at.elapsed() < self.ttl {
-                return Some(entry.index.clone());
-            }
-            cache.pop(key);
-        }
-        None
-    }
-
-    fn insert(&self, key: VectorCacheKey, index: Arc<VectorIndex>) {
-        if let Ok(mut cache) = self.inner.write() {
-            cache.put(
-                key,
-                VectorCacheEntry {
-                    index,
-                    inserted_at: Instant::now(),
-                },
-            );
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.inner.read().map(|c| c.len()).unwrap_or(0)
-    }
-}
-
-impl std::fmt::Debug for VectorIndexCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VectorIndexCache")
-            .field("len", &self.len())
-            .field("ttl", &self.ttl)
-            .finish()
-    }
 }
 
 /// Vector search backend.
 ///
-/// Handles vector similarity search with caching and sync support.
 /// Vector indexes are head-only and do not support time-travel queries (`as_of_t`).
+#[derive(Debug)]
 pub struct VectorBackend<L: VectorIndexLoader> {
-    /// Index loader (storage access).
     loader: L,
-    /// Index cache.
-    cache: VectorIndexCache,
-    /// Semaphore to limit concurrent index loads.
-    load_semaphore: Semaphore,
-    /// Configuration.
     config: VectorBackendConfig,
 }
 
 impl<L: VectorIndexLoader> VectorBackend<L> {
     /// Create a new vector backend.
     pub fn new(loader: L, config: VectorBackendConfig) -> Self {
-        Self {
-            loader,
-            cache: VectorIndexCache::new(
-                config.cache_max_entries,
-                Duration::from_secs(config.cache_ttl_secs),
-            ),
-            load_semaphore: Semaphore::new(config.max_concurrent_loads),
-            config,
-        }
+        Self { loader, config }
     }
 
     /// Create a new vector backend with default configuration.
@@ -172,53 +66,8 @@ impl<L: VectorIndexLoader> VectorBackend<L> {
         Self::new(loader, VectorBackendConfig::default())
     }
 
-    /// Get or load an index for the given graph source and transaction.
-    async fn get_or_load_index(
-        &self,
-        graph_source_id: &str,
-        index_t: i64,
-    ) -> Result<Arc<VectorIndex>> {
-        let cache_key = (graph_source_id.to_string(), index_t);
-
-        // Check cache first
-        if let Some(index) = self.cache.get(&cache_key) {
-            tracing::debug!(graph_source_id, index_t, "Vector index cache hit");
-            return Ok(index);
-        }
-
-        // Acquire semaphore to limit concurrent loads
-        let _permit = self
-            .load_semaphore
-            .acquire()
-            .await
-            .map_err(|_| ServiceError::Internal {
-                message: "failed to acquire load semaphore".to_string(),
-            })?;
-
-        // Double-check cache after acquiring semaphore
-        if let Some(index) = self.cache.get(&cache_key) {
-            return Ok(index);
-        }
-
-        // Load from storage
-        tracing::debug!(
-            graph_source_id,
-            index_t,
-            "Loading vector index from storage"
-        );
-        let index = self.loader.load_index(graph_source_id, index_t).await?;
-        let index = Arc::new(index);
-
-        // Insert into cache
-        self.cache.insert(cache_key, index.clone());
-
-        Ok(index)
-    }
-
-    /// Resolve the index transaction to use for a search request.
-    ///
-    /// Vector indexes are head-only: always returns the latest snapshot.
-    /// If `sync` is true, waits for any index head to appear first.
+    /// The transaction the newest head is as of. If `sync` is true, waits for
+    /// one to appear first.
     async fn resolve_index_t(
         &self,
         graph_source_id: &str,
@@ -236,21 +85,11 @@ impl<L: VectorIndexLoader> VectorBackend<L> {
         }
 
         self.loader
-            .get_latest_index_t(graph_source_id)
+            .get_index_head(graph_source_id)
             .await?
             .ok_or_else(|| ServiceError::IndexNotBuilt {
                 address: graph_source_id.to_string(),
             })
-    }
-}
-
-impl<L: VectorIndexLoader> std::fmt::Debug for VectorBackend<L> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VectorBackend")
-            .field("loader", &self.loader)
-            .field("cache", &self.cache)
-            .field("config", &self.config)
-            .finish()
     }
 }
 
@@ -293,8 +132,8 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
         // Resolve which index snapshot to use (always head)
         let index_t = self.resolve_index_t(graph_source_id, sync, timeout).await?;
 
-        // Load the index (from cache or storage)
-        let index = self.get_or_load_index(graph_source_id, index_t).await?;
+        let held = self.loader.index(graph_source_id).await?;
+        let index = held.read().await;
 
         // Validate metric if the client specified one
         if let Some(metric_str) = requested_metric {
@@ -339,68 +178,45 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluree_db_query::vector::embedded::VectorIndex;
+    use fluree_db_query::vector::embedded::{HeldVectorIndexes, VectorIndex};
     use fluree_db_query::vector::DistanceMetric;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::RwLock as StdRwLock;
 
-    /// Mock index loader for testing.
-    ///
-    /// Stores which (alias, t) pairs have indexes and rebuilds fresh indexes
-    /// on each load (since `VectorIndex` doesn't implement `Clone`).
-    #[derive(Debug, Default)]
+    /// Gives the index each source was given.
+    #[derive(Debug)]
     struct MockLoader {
-        /// Set of (graph_source_id, index_t) pairs that have indexes.
-        known_indexes: StdRwLock<HashSet<(String, i64)>>,
-        latest_t: StdRwLock<HashMap<String, i64>>,
-        head_t: StdRwLock<HashMap<String, i64>>,
+        indexes: HeldVectorIndexes,
+        heads: StdRwLock<HashMap<String, i64>>,
+    }
+
+    impl Default for MockLoader {
+        fn default() -> Self {
+            Self {
+                indexes: HeldVectorIndexes::with_max_mb(16),
+                heads: StdRwLock::default(),
+            }
+        }
     }
 
     impl MockLoader {
-        fn add_index(&self, graph_source_id: &str, index_t: i64, _index: VectorIndex) {
-            self.known_indexes
+        async fn add_index(&self, graph_source_id: &str, index_t: i64, index: VectorIndex) {
+            self.indexes.hold(graph_source_id, index).await;
+            self.heads
                 .write()
                 .unwrap()
-                .insert((graph_source_id.to_string(), index_t));
-            let mut latest = self.latest_t.write().unwrap();
-            let current = latest.entry(graph_source_id.to_string()).or_insert(0);
-            if index_t > *current {
-                *current = index_t;
-            }
-        }
-
-        fn set_head(&self, graph_source_id: &str, t: i64) {
-            self.head_t
-                .write()
-                .unwrap()
-                .insert(graph_source_id.to_string(), t);
+                .insert(graph_source_id.to_string(), index_t);
         }
     }
 
     #[async_trait]
     impl VectorIndexLoader for MockLoader {
-        async fn load_index(&self, graph_source_id: &str, index_t: i64) -> Result<VectorIndex> {
-            if self
-                .known_indexes
-                .read()
-                .unwrap()
-                .contains(&(graph_source_id.to_string(), index_t))
-            {
-                // Rebuild a fresh test index (same content each time)
-                Ok(build_test_index())
-            } else {
-                Err(ServiceError::IndexNotBuilt {
-                    address: graph_source_id.to_string(),
-                })
-            }
-        }
-
-        async fn get_latest_index_t(&self, graph_source_id: &str) -> Result<Option<i64>> {
-            Ok(self.latest_t.read().unwrap().get(graph_source_id).copied())
+        async fn index(&self, graph_source_id: &str) -> Result<Arc<HeldVectors>> {
+            Ok(self.indexes.held(graph_source_id))
         }
 
         async fn get_index_head(&self, graph_source_id: &str) -> Result<Option<i64>> {
-            Ok(self.head_t.read().unwrap().get(graph_source_id).copied())
+            Ok(self.heads.read().unwrap().get(graph_source_id).copied())
         }
     }
 
@@ -418,8 +234,9 @@ mod tests {
     #[tokio::test]
     async fn test_vector_backend_basic_search() {
         let loader = MockLoader::default();
-        loader.add_index("embeddings:main", 100, build_test_index());
-        loader.set_head("embeddings:main", 100);
+        loader
+            .add_index("embeddings:main", 100, build_test_index())
+            .await;
 
         let backend = VectorBackend::with_defaults(loader);
 
@@ -447,8 +264,9 @@ mod tests {
     #[tokio::test]
     async fn test_vector_backend_rejects_as_of_t() {
         let loader = MockLoader::default();
-        loader.add_index("search:main", 100, build_test_index());
-        loader.set_head("search:main", 100);
+        loader
+            .add_index("search:main", 100, build_test_index())
+            .await;
 
         let backend = VectorBackend::with_defaults(loader);
 
@@ -501,49 +319,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vector_backend_caching() {
-        let loader = MockLoader::default();
-        loader.add_index("search:main", 100, build_test_index());
-
-        let backend = VectorBackend::with_defaults(loader);
-
-        // First search loads from storage
-        let _ = backend
-            .search(
-                "search:main",
-                &QueryVariant::Vector {
-                    vector: vec![0.9, 0.1, 0.05],
-                    metric: None,
-                },
-                10,
-                None,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Second search should use cache
-        let _ = backend
-            .search(
-                "search:main",
-                &QueryVariant::Vector {
-                    vector: vec![0.1, 0.9, 0.05],
-                    metric: None,
-                },
-                10,
-                None,
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-
-        // Verify cache has the entry
-        assert_eq!(backend.cache.len(), 1);
-    }
-
-    #[tokio::test]
     async fn test_vector_backend_supports() {
         let loader = MockLoader::default();
         let backend = VectorBackend::with_defaults(loader);
@@ -565,7 +340,9 @@ mod tests {
     #[tokio::test]
     async fn test_vector_backend_rejects_bm25_query() {
         let loader = MockLoader::default();
-        loader.add_index("search:main", 100, build_test_index());
+        loader
+            .add_index("search:main", 100, build_test_index())
+            .await;
 
         let backend = VectorBackend::with_defaults(loader);
 

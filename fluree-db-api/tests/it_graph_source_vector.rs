@@ -1515,3 +1515,116 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
     assert!(idx.contains(ledger_id, "http://example.org/doc2"));
     assert!(!idx.contains(ledger_id, "http://example.org/doc1"));
 }
+
+/// An index is read once: a search, and a sync, then need only what later
+/// syncs changed, in the instance that syncs and in one beside it. Every
+/// file the index was read from is deleted, so neither could read it again.
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn an_index_is_read_once_and_then_what_changed() {
+    fn files(of: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(of).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, into);
+            } else if path.to_string_lossy().contains("/readonce/") {
+                into.push(path);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let open = || {
+        FlureeBuilder::file(path.clone())
+            .without_storage_lock()
+            .without_indexing()
+            .build()
+            .unwrap()
+    };
+    let fluree = open();
+    let ledger_id = "vector/once:main";
+    let docs = |docs: &[(usize, [f64; 3])]| {
+        let docs: Vec<_> = docs
+            .iter()
+            .map(|(i, v)| {
+                json!({
+                    "@id": format!("ex:doc{i}"), "@type": "ex:Doc",
+                    "ex:embedding": { "@value": v, "@type": "@vector" }
+                })
+            })
+            .collect();
+        json!({ "@context": { "ex": "http://example.org/" }, "@graph": docs })
+    };
+    let first: Vec<_> = (0..40).map(|i| (i, [1.0, i as f64, 1.0])).collect();
+    let ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    fluree.insert(ledger, &docs(&first)).await.unwrap();
+    let query = json!({
+        "@context": { "ex": "http://example.org/" },
+        "where": [{ "@id": "?x", "@type": "ex:Doc" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let config = VectorCreateConfig::new("readonce", ledger_id, query, "ex:embedding", 3)
+        .with_metric(DistanceMetric::Dot);
+    let gs = fluree
+        .create_vector_index(config)
+        .await
+        .unwrap()
+        .graph_source_id;
+    let nearest = async |fluree: &fluree_db_api::Fluree, v: [f64; 3]| {
+        let search = json!({
+            "@context": { "ex": "http://example.org/", "f": "https://ns.flur.ee/db#" },
+            "from": ledger_id,
+            "where": [{
+                "f:graphSource": &gs,
+                "f:queryVector": v,
+                "f:distanceMetric": "dot",
+                "f:searchLimit": 1,
+                "f:searchResult": { "f:resultId": "?doc", "f:resultScore": "?score" }
+            }],
+            "select": "?doc"
+        });
+        let found = fluree.query_connection(&search).await.unwrap();
+        let ledger = fluree.ledger(ledger_id).await.unwrap();
+        found.to_jsonld(&ledger.snapshot).unwrap()[0].clone()
+    };
+    let beside = open();
+    assert!(beside.hold_vector_index(&gs).await.unwrap());
+    assert!(!beside.hold_vector_index("absent:main").await.unwrap());
+    for fluree in [&fluree, &beside] {
+        assert_eq!(nearest(fluree, [0.0, 1.0, 0.0]).await, "ex:doc39");
+    }
+
+    let mut read = vec![];
+    files(dir.path(), &mut read);
+    read.retain(|p| !p.to_string_lossy().contains("ns@"));
+    assert!(!read.is_empty(), "the index's files are found");
+    for file in &read {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(fluree.load_vector_index(&gs).await.is_err());
+
+    for i in 40..60 {
+        let ledger = fluree.ledger(ledger_id).await.unwrap();
+        fluree
+            .insert(ledger, &docs(&[(i, [1.0, i as f64, 1.0])]))
+            .await
+            .unwrap();
+        let synced = fluree.sync_vector_index(&gs).await.unwrap();
+        assert!(!synced.was_full_resync);
+        assert_eq!(synced.upserted, 1);
+        beside.refresh_ledger(ledger_id).await;
+        for fluree in [&fluree, &beside] {
+            let expected = format!("ex:doc{i}");
+            assert_eq!(nearest(fluree, [0.0, 1.0, 0.0]).await, *expected);
+        }
+    }
+
+    // Dropped, its files go with it, and no search finds it.
+    fluree.drop_vector_index(&gs).await.unwrap();
+    let mut left = vec![];
+    files(dir.path(), &mut left);
+    left.retain(|p| !p.to_string_lossy().contains("ns@"));
+    assert_eq!(left, Vec::<std::path::PathBuf>::new());
+    assert!(!beside.hold_vector_index(&gs).await.unwrap());
+}

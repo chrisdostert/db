@@ -328,7 +328,8 @@ docker run -d --name fluree-search \
 | `FLUREE_NAMESERVICE_PATH` | (required) | Nameservice path |
 | `FLUREE_SEARCH_LISTEN` | `0.0.0.0:9090` | Listen address |
 | `FLUREE_SEARCH_CACHE_MAX_ENTRIES` | `100` | Max cached indexes |
-| `FLUREE_SEARCH_CACHE_TTL_SECS` | `300` | Cache TTL |
+| `FLUREE_SEARCH_CACHE_TTL_SECS` | `300` | Full-text index cache TTL |
+| `FLUREE_SEARCH_VECTOR_CACHE_MAX_MB` | `4096` | Memory for vector indexes (`vector` feature) |
 | `FLUREE_SEARCH_MAX_LIMIT` | `1000` | Max results per query |
 | `FLUREE_SEARCH_DEFAULT_TIMEOUT_MS` | `30000` | Default request timeout |
 | `FLUREE_SEARCH_MAX_TIMEOUT_MS` | `300000` | Maximum allowed timeout |

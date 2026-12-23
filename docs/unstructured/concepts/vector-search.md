@@ -48,7 +48,7 @@ the answer is one of:
 
 - **`--mode text`.** BM25 is indexed and stays fast at any size. For queries
   that name their terms it is often the better retrieval anyway.
-- **An HNSW index on a server.** Approximate nearest-neighbour indexes are a
+- **A vector index on a server.** Exact nearest-neighbour indexes are a
   `fluree server` capability — built into the server with its `vector` feature,
   managed as a graph source, and queried with an `f:queryVector` pattern. This
   is where a corpus goes when it outgrows a scan.

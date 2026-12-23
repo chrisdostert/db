@@ -324,7 +324,7 @@ Nameservice records use `@type` to classify what kind of graph source a record r
 | Type | Full IRI | Description |
 |------|----------|-------------|
 | `f:Bm25Index` | `https://ns.flur.ee/db#Bm25Index` | BM25 full-text search index |
-| `f:HnswIndex` | `https://ns.flur.ee/db#HnswIndex` | Vector similarity search index |
+| `f:VectorIndex` | `https://ns.flur.ee/db#VectorIndex` | Vector similarity search index |
 | `f:GeoIndex` | `https://ns.flur.ee/db#GeoIndex` | Geospatial index |
 | `f:IcebergMapping` | `https://ns.flur.ee/db#IcebergMapping` | Iceberg-mapped database |
 | `f:R2rmlMapping` | `https://ns.flur.ee/db#R2rmlMapping` | R2RML relational mapping |

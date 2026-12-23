@@ -2243,8 +2243,8 @@ pub mod ns_types {
     /// `https://ns.flur.ee/db#Bm25Index` - BM25 full-text search index
     pub const BM25_INDEX: &str = "https://ns.flur.ee/db#Bm25Index";
 
-    /// `https://ns.flur.ee/db#HnswIndex` - Vector similarity search index
-    pub const HNSW_INDEX: &str = "https://ns.flur.ee/db#HnswIndex";
+    /// `https://ns.flur.ee/db#VectorIndex` - Vector similarity search index
+    pub const VECTOR_INDEX: &str = "https://ns.flur.ee/db#VectorIndex";
 
     /// `https://ns.flur.ee/db#GeoIndex` - geospatial index
     pub const GEO_INDEX: &str = "https://ns.flur.ee/db#GeoIndex";

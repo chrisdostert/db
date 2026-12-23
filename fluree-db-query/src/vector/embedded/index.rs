@@ -14,6 +14,7 @@ use crate::bm25::index::{GraphSourceWatermark, PropertyDeps};
 use super::super::DistanceMetric;
 use super::error::{Result, VectorError};
 use super::exact::ExactVectors;
+use super::stored::Saved;
 
 /// High bit mask for distinguishing collision overflow IDs from hash IDs.
 /// Hash IDs have high bit cleared (0..2^63), collision IDs have it set (2^63..2^64).
@@ -245,36 +246,21 @@ impl PointIdAssigner {
 /// Metadata for a vector index snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorIndexMetadata {
-    /// Snapshot format version (for compatibility checking)
-    pub format_version: u8,
-    /// Index kind identifier
-    pub index_kind: String,
     /// Vector dimensions
     pub dimensions: usize,
     /// Distance metric
     pub metric: DistanceMetric,
     /// Number of vectors in the index
     pub vector_count: usize,
-    /// Quantization type (e.g., "f32", "f16", "i8")
-    pub quantization: String,
-    /// Point ID assignment strategy
-    pub point_id_strategy: String,
-    /// Serialization encoding
-    pub encoding: String,
 }
 
 impl VectorIndexMetadata {
     /// Create metadata for a new index.
     pub fn new(dimensions: usize, metric: DistanceMetric, vector_count: usize) -> Self {
         Self {
-            format_version: 2,
-            index_kind: "exact".to_string(),
             dimensions,
             metric,
             vector_count,
-            quantization: "f32".to_string(),
-            point_id_strategy: "sha256_ledger_iri".to_string(),
-            encoding: "postcard".to_string(),
         }
     }
 }
@@ -343,6 +329,31 @@ pub struct VectorIndex {
     pub watermark: GraphSourceWatermark,
     /// Property dependencies for incremental updates
     pub property_deps: VectorPropertyDeps,
+    /// The files that hold it, when any do (`stored`)
+    pub(crate) saved: Option<Saved>,
+}
+
+/// A document: its ledger's alias and its IRI.
+pub(crate) type Document = (Arc<str>, Arc<str>);
+pub(crate) type ChangesOf = BTreeMap<Document, Option<Vec<f32>>>;
+
+/// What changes in an index: each document's vector, as compared, or none
+/// when it goes.
+#[derive(Debug, Default)]
+pub struct VectorChanges {
+    pub(crate) of: ChangesOf,
+}
+
+impl VectorChanges {
+    /// How many documents change.
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    /// Whether none does.
+    pub fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
 }
 
 impl std::fmt::Debug for VectorIndex {
@@ -365,30 +376,8 @@ impl VectorIndex {
             metadata: VectorIndexMetadata::new(dimensions, metric, 0),
             watermark: GraphSourceWatermark::new(),
             property_deps: VectorPropertyDeps::default(),
+            saved: None,
         })
-    }
-
-    /// Create from deserialized components.
-    pub(crate) fn from_parts(
-        inner: ExactVectors,
-        id_assigner: PointIdAssigner,
-        metadata: VectorIndexMetadata,
-        watermark: GraphSourceWatermark,
-        property_deps: VectorPropertyDeps,
-    ) -> Self {
-        Self {
-            inner,
-            id_assigner,
-            metadata,
-            watermark,
-            property_deps,
-        }
-    }
-
-    /// Reserve capacity for vectors.
-    pub fn reserve(&mut self, capacity: usize) -> Result<()> {
-        self.inner.reserve(capacity);
-        Ok(())
     }
 
     /// Add a vector to the index.
@@ -411,7 +400,7 @@ impl VectorIndex {
 
         let point_id = self.id_assigner.assign(ledger_alias, iri);
 
-        self.inner.add(point_id, vector);
+        self.inner.add(point_id, &self.inner.as_compared(vector));
 
         self.metadata.vector_count = self.id_assigner.len();
 
@@ -431,6 +420,47 @@ impl VectorIndex {
         self.metadata.vector_count = self.id_assigner.len();
 
         Ok(true)
+    }
+
+    /// `vector` as the index compares it.
+    pub(crate) fn as_compared(&self, vector: &[f32]) -> Result<Vec<f32>> {
+        if vector.len() != self.metadata.dimensions {
+            return Err(VectorError::DimensionMismatch {
+                expected: self.metadata.dimensions,
+                actual: vector.len(),
+            });
+        }
+        Ok(self.inner.as_compared(vector))
+    }
+
+    /// Make `changes`.
+    pub fn apply(&mut self, changes: VectorChanges) {
+        for ((ledger, iri), vector) in changes.of {
+            match vector {
+                Some(vector) => {
+                    let point_id = self.id_assigner.assign(&ledger, &iri);
+                    self.inner.add(point_id, &vector);
+                }
+                None => {
+                    if let Some(point_id) = self.id_assigner.remove(&ledger, &iri) {
+                        self.inner.remove(point_id);
+                    }
+                }
+            }
+        }
+        self.metadata.vector_count = self.id_assigner.len();
+    }
+
+    /// Every document (its ledger and IRI) and its vector, as compared.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = ((&str, &str), &[f32])> {
+        self.inner
+            .iter()
+            .filter_map(|(key, vector)| Some((self.id_assigner.get(key)?, vector)))
+    }
+
+    /// The memory it takes, about: each dimension five bytes, each document its names.
+    pub fn bytes(&self) -> usize {
+        self.len() * (5 * self.metadata.dimensions + 256)
     }
 
     /// Search for similar vectors.
@@ -511,16 +541,6 @@ impl VectorIndex {
     /// Get the distance metric.
     pub fn metric(&self) -> DistanceMetric {
         self.metadata.metric
-    }
-
-    /// The vectors (for serialization).
-    pub(crate) fn inner(&self) -> &ExactVectors {
-        &self.inner
-    }
-
-    /// Get reference to the ID assigner (for serialization).
-    pub(crate) fn id_assigner(&self) -> &PointIdAssigner {
-        &self.id_assigner
     }
 }
 

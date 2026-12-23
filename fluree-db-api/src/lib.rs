@@ -3896,6 +3896,12 @@ impl FlureeBuilder {
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
+        #[cfg(feature = "vector")]
+        let vector_indexes = std::sync::Arc::new(
+            fluree_db_query::vector::embedded::HeldVectorIndexes::with_max_mb(
+                config.cache.max_mb / 2,
+            ),
+        );
         let governance_cache = std::sync::Arc::new(cross_ledger::GovernanceCache::new());
 
         // Register SPARQL lowering hooks for f:sparql policy queries and
@@ -3936,6 +3942,8 @@ impl FlureeBuilder {
             leaflet_cache,
             governance_cache,
             result_cache,
+            #[cfg(feature = "vector")]
+            vector_indexes,
             indexing_mode,
             index_config,
             index_staging_dir,
@@ -4340,6 +4348,10 @@ pub struct Fluree {
     /// Opted-in query answers, in a pool of their own beside the leaflet
     /// cache's budget; see `query::result_cache`.
     result_cache: std::sync::Arc<query::result_cache::ResultCache>,
+    /// Vector indexes, each in memory once and shared by every search of it,
+    /// in a pool of their own: half the cache budget.
+    #[cfg(feature = "vector")]
+    vector_indexes: std::sync::Arc<fluree_db_query::vector::embedded::HeldVectorIndexes>,
     /// Indexing mode (disabled or background with handle)
     pub indexing_mode: tx::IndexingMode,
     /// Novelty backpressure thresholds used by commits and soft-trigger logic.
@@ -4454,6 +4466,12 @@ impl Fluree {
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
+        #[cfg(feature = "vector")]
+        let vector_indexes = std::sync::Arc::new(
+            fluree_db_query::vector::embedded::HeldVectorIndexes::with_max_mb(
+                config.cache.max_mb / 2,
+            ),
+        );
         Self {
             config,
             backend: with_artifact_cache(backend, None),
@@ -4461,6 +4479,8 @@ impl Fluree {
             leaflet_cache,
             governance_cache: std::sync::Arc::new(cross_ledger::GovernanceCache::new()),
             result_cache,
+            #[cfg(feature = "vector")]
+            vector_indexes,
             indexing_mode: tx::IndexingMode::Disabled,
             index_config: server_defaults::default_index_config(),
             index_staging_dir: None,
@@ -5930,8 +5950,10 @@ impl Fluree {
             mgr.disconnect_all().await;
         }
 
-        // 3. Clear R2RML cache
+        // 3. Clear the R2RML cache and the vector indexes
         self.r2rml_cache.clear().await;
+        #[cfg(feature = "vector")]
+        self.vector_indexes.clear();
 
         // 4. Retire the storage root's WAL, so the root reads the same
         //    to any binary. Dropping the last handle would do this too, but a

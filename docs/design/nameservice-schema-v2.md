@@ -76,7 +76,7 @@ With the item-per-concern layout, DynamoDB contention is limited to writers of t
 
 The `meta` item carries the record discriminator:
 - `kind`: `ledger` | `graph_source`
-- `source_type` (graph sources only): a type string (e.g., `f:Bm25Index`, `f:HnswIndex`, `f:IcebergSource`, `f:R2rmlSource`, `f:JdbcSource`)
+- `source_type` (graph sources only): a type string (e.g., `f:Bm25Index`, `f:VectorIndex`, `f:IcebergSource`, `f:R2rmlSource`, `f:JdbcSource`)
 
 Use `graph_source` naming consistently in `pk` values and type strings.
 

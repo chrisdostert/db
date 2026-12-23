@@ -556,16 +556,14 @@ impl VectorIndexProvider for FlureeIndexProvider<'_> {
 impl FlureeIndexProvider<'_> {
     /// Embedded vector search implementation (head-only).
     ///
-    /// Vector indexes do not support time-travel. Loads the head snapshot
-    /// from nameservice and performs similarity search in-process.
+    /// Vector indexes do not support time-travel: the search is of the head,
+    /// held in memory (`held_vectors`).
     async fn search_vector_embedded(
         &self,
         graph_source_id: &str,
         record: Option<fluree_db_nameservice::GraphSourceRecord>,
         params: &VectorSearchParams<'_>,
     ) -> QueryResult<Vec<VectorSearchHit>> {
-        use fluree_db_query::vector::embedded::deserialize;
-
         let _ = params.timeout_ms; // Reserved for future use
 
         // Load head snapshot via nameservice head pointer
@@ -617,18 +615,12 @@ impl FlureeIndexProvider<'_> {
             }
         };
 
-        // Load and deserialize via content store
-        let cs = self
+        let held = self
             .fluree
-            .graph_source_store(graph_source_id)
-            .map_err(|e| QueryError::Internal(e.to_string()))?;
-        let bytes = cs
-            .get(&index_id)
+            .held_vectors(graph_source_id, &index_id)
             .await
-            .map_err(|e| QueryError::Internal(format!("Storage error: {e}")))?;
-
-        let index = deserialize(&bytes)
-            .map_err(|e| QueryError::Internal(format!("Deserialize error: {e}")))?;
+            .map_err(|e| query_error("Vector index error", e))?;
+        let index = held.read().await;
 
         // Check metric compatibility
         if index.metadata.metric != params.metric {

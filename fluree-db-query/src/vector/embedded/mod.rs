@@ -7,21 +7,25 @@
 //! - `exact` - the vectors, and the search that compares a query with every one
 //! - `index` - VectorIndex struct, those with IRI mapping
 //! - `builder` - VectorIndexBuilder and IncrementalVectorUpdater
-//! - `serialize` - FVEC snapshot format for persistence
+//! - `held` - the indexes in memory, each read once and kept up with its head
+//! - `stored` - the files that hold an index: what changed is written, never what did not
 //! - `error` - VectorError type
 //!
-//! Build an index with `VectorIndexBuilder`, search with `index.search`, and persist with `serialize`.
+//! Build an index with `VectorIndexBuilder`, search with `index.search`, and persist with `index.save`.
 
 pub mod builder;
 pub mod error;
 mod exact;
+pub mod held;
 pub mod index;
-pub mod serialize;
+pub mod stored;
 
 // Re-export commonly used types
 pub use builder::{IncrementalVectorUpdateResult, IncrementalVectorUpdater, VectorIndexBuilder};
 pub use error::{Result, VectorError};
+pub use held::{HeldVectorIndexes, HeldVectors};
 pub use index::{
-    PointIdAssigner, VectorIndex, VectorIndexMetadata, VectorPropertyDeps, VectorSearchResult,
+    PointIdAssigner, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
+    VectorSearchResult,
 };
-pub use serialize::{deserialize, serialize};
+pub use stored::{every_file_of, segments_of, Newer, Stored};

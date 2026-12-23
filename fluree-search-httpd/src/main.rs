@@ -33,12 +33,14 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+#[cfg(feature = "vector")]
+use fluree_db_core::ContentId;
 use fluree_db_core::{ContentStore, FileStorage};
 use fluree_db_nameservice::file::FileNameService;
 use fluree_db_nameservice::{GraphSourceLookup, GraphSourceRecord, NameServiceLookup};
 use fluree_db_query::bm25::{deserialize, Bm25Index, Bm25Manifest};
 #[cfg(feature = "vector")]
-use fluree_db_query::vector::embedded::{deserialize as vector_deserialize, VectorIndex};
+use fluree_db_query::vector::embedded::{HeldVectorIndexes, HeldVectors, VectorError};
 use fluree_search_protocol::{Capabilities, SearchError, SearchRequest, SearchResponse};
 use fluree_search_service::backend::{Bm25Backend, Bm25BackendConfig, IndexLoader};
 use fluree_search_service::backend::{CompositeBackend, SearchBackend};
@@ -71,13 +73,22 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0:9090", env = "FLUREE_SEARCH_LISTEN")]
     listen: SocketAddr,
 
-    /// Maximum number of cached indexes
+    /// Maximum number of cached full-text indexes
     #[arg(long, default_value = "100", env = "FLUREE_SEARCH_CACHE_MAX_ENTRIES")]
     cache_max_entries: usize,
 
-    /// Cache TTL in seconds
+    /// Full-text index cache TTL in seconds
     #[arg(long, default_value = "300", env = "FLUREE_SEARCH_CACHE_TTL_SECS")]
     cache_ttl_secs: u64,
+
+    /// Memory for vector indexes, in MB; one larger is held alone
+    #[cfg(feature = "vector")]
+    #[arg(
+        long,
+        default_value = "4096",
+        env = "FLUREE_SEARCH_VECTOR_CACHE_MAX_MB"
+    )]
+    vector_cache_max_mb: usize,
 
     /// Maximum search results limit
     #[arg(long, default_value = "1000", env = "FLUREE_SEARCH_MAX_LIMIT")]
@@ -258,86 +269,87 @@ impl IndexLoader for FileIndexLoader {
     }
 }
 
-/// Vector index loader implementation using file-based storage and nameservice.
-///
-/// This loader uses the same storage and nameservice infrastructure as
-/// [`FileIndexLoader`] but deserializes [`VectorIndex`] snapshots instead
-/// of BM25 indexes.
+/// Vector indexes from the same storage and nameservice as
+/// [`FileIndexLoader`]'s, held in memory.
 #[cfg(feature = "vector")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct FileVectorIndexLoader {
     storage: FileStorage,
     nameservice: FileNameService,
+    indexes: HeldVectorIndexes,
 }
 
 #[cfg(feature = "vector")]
 impl FileVectorIndexLoader {
-    fn new(storage_root: impl Into<PathBuf>, nameservice_path: impl Into<PathBuf>) -> Self {
+    fn new(
+        storage_root: impl Into<PathBuf>,
+        nameservice_path: impl Into<PathBuf>,
+        max_mb: usize,
+    ) -> Self {
         Self {
             storage: FileStorage::new(storage_root),
             nameservice: open_nameservice(nameservice_path),
+            indexes: HeldVectorIndexes::with_max_mb(max_mb),
         }
+    }
+
+    async fn record(&self, graph_source_id: &str) -> ServiceResult<Option<GraphSourceRecord>> {
+        self.nameservice
+            .lookup_graph_source(graph_source_id)
+            .await
+            .map_err(|e| ServiceError::Internal {
+                message: format!("Nameservice error: {e}"),
+            })
+    }
+
+    async fn head(&self, graph_source_id: &str) -> ServiceResult<ContentId> {
+        self.record(graph_source_id)
+            .await?
+            .and_then(|record| record.index_id)
+            .ok_or_else(|| ServiceError::IndexNotBuilt {
+                address: graph_source_id.to_string(),
+            })
     }
 }
 
 #[cfg(feature = "vector")]
 #[async_trait]
 impl VectorIndexLoader for FileVectorIndexLoader {
-    async fn load_index(&self, graph_source_id: &str, _index_t: i64) -> ServiceResult<VectorIndex> {
-        // Vector is head-only: always load from the nameservice head pointer
-        let record = self
-            .nameservice
-            .lookup_graph_source(graph_source_id)
-            .await
-            .map_err(|e| ServiceError::Internal {
-                message: format!("Nameservice error: {e}"),
-            })?;
-
-        let record = record.ok_or_else(|| ServiceError::GraphSourceNotFound {
-            address: graph_source_id.to_string(),
+    async fn index(&self, graph_source_id: &str) -> ServiceResult<Arc<HeldVectors>> {
+        let record = self.record(graph_source_id).await?.ok_or_else(|| {
+            ServiceError::GraphSourceNotFound {
+                address: graph_source_id.to_string(),
+            }
         })?;
         check_not_suspended(&self.nameservice, &record).await?;
-
-        let namespace = record.storage_namespace();
-        let index_cid = record.index_id.ok_or_else(|| ServiceError::Internal {
-            message: format!("No index CID for vector graph source: {graph_source_id}"),
+        let store =
+            fluree_db_core::content_store_for(self.storage.clone(), &record.storage_namespace());
+        let head = record.index_id.ok_or_else(|| ServiceError::IndexNotBuilt {
+            address: graph_source_id.to_string(),
         })?;
-
-        let cs = fluree_db_core::content_store_for(self.storage.clone(), &namespace);
-        let bytes = cs
-            .get(&index_cid)
+        let newest = async { self.head(graph_source_id).await.map_err(Failed) };
+        self.indexes
+            .at(graph_source_id, &head, newest, &store)
             .await
-            .map_err(|e| ServiceError::Internal {
-                message: format!("Storage error: {e}"),
-            })?;
-
-        let index = vector_deserialize(&bytes).map_err(|e| ServiceError::Internal {
-            message: format!("Vector index deserialize error: {e}"),
-        })?;
-
-        Ok(index)
-    }
-
-    async fn get_latest_index_t(&self, graph_source_id: &str) -> ServiceResult<Option<i64>> {
-        let record = self
-            .nameservice
-            .lookup_graph_source(graph_source_id)
-            .await
-            .map_err(|e| ServiceError::Internal {
-                message: format!("Nameservice error: {e}"),
-            })?;
-
-        Ok(record.and_then(|r| {
-            if r.index_id.is_some() {
-                Some(r.index_t)
-            } else {
-                None
-            }
-        }))
+            .map_err(|Failed(e)| e)
     }
 
     async fn get_index_head(&self, graph_source_id: &str) -> ServiceResult<Option<i64>> {
-        self.get_latest_index_t(graph_source_id).await
+        let record = self.record(graph_source_id).await?;
+        Ok(record.and_then(|r| r.index_id.is_some().then_some(r.index_t)))
+    }
+}
+
+/// A [`ServiceError`] a vector index's own error becomes.
+#[cfg(feature = "vector")]
+struct Failed(ServiceError);
+
+#[cfg(feature = "vector")]
+impl From<VectorError> for Failed {
+    fn from(e: VectorError) -> Self {
+        Self(ServiceError::Internal {
+            message: format!("Vector index error: {e}"),
+        })
     }
 }
 
@@ -383,11 +395,9 @@ async fn main() {
 
     #[cfg(feature = "vector")]
     {
-        let vector_loader = FileVectorIndexLoader::new(&storage_path, &ns_path);
+        let vector_loader =
+            FileVectorIndexLoader::new(&storage_path, &ns_path, args.vector_cache_max_mb);
         let vector_config = VectorBackendConfig {
-            cache_max_entries: args.cache_max_entries,
-            cache_ttl_secs: args.cache_ttl_secs,
-            max_concurrent_loads: 4,
             default_timeout_ms: args.default_timeout_ms,
             sync_config: SyncConfig::default(),
         };

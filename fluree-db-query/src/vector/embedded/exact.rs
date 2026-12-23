@@ -12,16 +12,23 @@ use rayon::prelude::*;
 
 use super::super::DistanceMetric;
 
-/// Vectors a thread scans at a time.
-const CHUNK: usize = 4_096;
+/// Vectors in a block: what a thread scans at a time, and the most that moves
+/// as the vectors grow.
+const BLOCK: usize = 4_096;
 
 /// Vectors by key, each also as one byte a dimension.
 pub(crate) struct ExactVectors {
     dimensions: usize,
     metric: DistanceMetric,
     keys: Vec<u64>,
-    /// Each key's place.
+    /// Each key's place: the vector there is in block `place / BLOCK`.
     places: HashMap<u64, usize>,
+    /// Every block full but the last.
+    blocks: Vec<Block>,
+}
+
+#[derive(Default)]
+struct Block {
     /// The vectors, end to end; unit vectors when the metric is cosine.
     full: Vec<f32>,
     codes: Vec<i8>,
@@ -140,9 +147,7 @@ impl ExactVectors {
             metric,
             keys: vec![],
             places: HashMap::new(),
-            full: vec![],
-            codes: vec![],
-            rounded: vec![],
+            blocks: vec![],
         }
     }
 
@@ -150,21 +155,21 @@ impl ExactVectors {
         self.keys.len()
     }
 
-    /// Room for `more` vectors.
-    pub(crate) fn reserve(&mut self, more: usize) {
-        self.keys.reserve(more);
-        self.places.reserve(more);
-        self.full.reserve(more * self.dimensions);
-        self.codes.reserve(more * self.dimensions);
-        self.rounded.reserve(more);
+    /// The vector at `place`.
+    fn at(&self, place: usize) -> &[f32] {
+        &self.blocks[place / BLOCK].full[place % BLOCK * self.dimensions..][..self.dimensions]
     }
 
-    fn vector(&self, place: usize) -> &[f32] {
-        &self.full[place * self.dimensions..][..self.dimensions]
+    /// Every key and its vector, as compared.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &[f32])> {
+        self.keys
+            .iter()
+            .enumerate()
+            .map(|(place, key)| (*key, self.at(place)))
     }
 
-    /// As the metric compares it: at unit length when that is cosine.
-    fn as_compared(&self, vector: &[f32]) -> Vec<f32> {
+    /// `vector` as the metric compares it: at unit length when that is cosine.
+    pub(crate) fn as_compared(&self, vector: &[f32]) -> Vec<f32> {
         let length = dot(vector, vector).sqrt();
         if self.metric == DistanceMetric::Cosine && length > 0.0 {
             vector.iter().map(|x| x / length).collect()
@@ -173,18 +178,17 @@ impl ExactVectors {
         }
     }
 
-    /// `key`'s vector, of the index's dimensions; one it holds is replaced.
+    /// `key`'s vector, as compared, of the index's dimensions; one it holds is replaced.
     pub(crate) fn add(&mut self, key: u64, vector: &[f32]) {
         self.remove(key);
-        let vector = self.as_compared(vector);
-        self.push(key, &vector);
-    }
-
-    fn push(&mut self, key: u64, vector: &[f32]) {
-        let at = self.codes.len();
-        self.codes.resize(at + self.dimensions, 0);
-        self.rounded.push(round(vector, &mut self.codes[at..]));
-        self.full.extend_from_slice(vector);
+        if self.keys.len().is_multiple_of(BLOCK) {
+            self.blocks.push(Block::default());
+        }
+        let block = self.blocks.last_mut().expect("one was pushed");
+        let from = block.codes.len();
+        block.codes.resize(from + self.dimensions, 0);
+        block.rounded.push(round(vector, &mut block.codes[from..]));
+        block.full.extend_from_slice(vector);
         self.places.insert(key, self.keys.len());
         self.keys.push(key);
     }
@@ -194,17 +198,25 @@ impl ExactVectors {
         let Some(place) = self.places.remove(&key) else {
             return;
         };
-        let last = self.keys.len() - 1;
         let d = self.dimensions;
+        let last = self.keys.len() - 1;
         self.keys.swap_remove(place);
-        self.rounded.swap_remove(place);
+        let block = self.blocks.last_mut().expect("it holds one");
+        let from = last % BLOCK * d;
+        let full = block.full.split_off(from);
+        let codes = block.codes.split_off(from);
+        let rounded = block.rounded.pop().expect("it holds one");
+        if last.is_multiple_of(BLOCK) {
+            self.blocks.pop();
+        }
         if place != last {
-            self.full.copy_within(last * d..(last + 1) * d, place * d);
-            self.codes.copy_within(last * d..(last + 1) * d, place * d);
+            let block = &mut self.blocks[place / BLOCK];
+            let to = place % BLOCK * d;
+            block.full[to..to + d].copy_from_slice(&full);
+            block.codes[to..to + d].copy_from_slice(&codes);
+            block.rounded[place % BLOCK] = rounded;
             self.places.insert(self.keys[place], place);
         }
-        self.full.truncate(last * d);
-        self.codes.truncate(last * d);
     }
 
     /// A vector's score, higher nearer, by its product with the query.
@@ -214,6 +226,15 @@ impl ExactVectors {
             // |q - v|² less |q|², which every vector shares, negated.
             DistanceMetric::Euclidean => 2.0 * product - length * length,
         }
+    }
+
+    /// How near `query`, as compared, the vector at `place` is.
+    fn in_full(&self, query: &[f32], place: usize) -> Scored {
+        let length = self.blocks[place / BLOCK].rounded[place % BLOCK].length;
+        (
+            self.scored(dot(query, self.at(place)), length),
+            self.keys[place],
+        )
     }
 
     /// The `k` nearest `query`, best first: each key and its distance, a
@@ -231,16 +252,15 @@ impl ExactVectors {
         // What summing `d` products in single precision may be off by, of the lengths' product.
         let summed = (d as f32 / 8.0 + 32.0) * f32::EPSILON;
 
-        // Each vector's highest score its codes allow, and each chunk's best
+        // Each vector's highest score its codes allow, and each block's best
         // lowest ones: the `k`th best of those is a floor for the results.
-        let chunks: Vec<(Vec<f32>, Vec<Scored>)> = self
-            .rounded
-            .par_chunks(CHUNK)
-            .zip(self.codes.par_chunks(CHUNK * d))
-            .map(|(rounded, all)| {
-                let mut highest = Vec::with_capacity(rounded.len());
-                let mut lowest = Vec::with_capacity(rounded.len());
-                for (v, its) in rounded.iter().zip(all.chunks_exact(d)) {
+        let bounds: Vec<(Vec<f32>, Vec<Scored>)> = self
+            .blocks
+            .par_iter()
+            .map(|block| {
+                let mut highest = Vec::with_capacity(block.rounded.len());
+                let mut lowest = Vec::with_capacity(block.rounded.len());
+                for (v, its) in block.rounded.iter().zip(block.codes.chunks_exact(d)) {
                     let product = dot_codes(&codes, its) as f32 * q.scale * v.scale;
                     let off = (q.length + q.error) * v.error
                         + q.error * v.length
@@ -251,10 +271,10 @@ impl ExactVectors {
                 (highest, best(lowest, k))
             })
             .collect();
-        let floors: Vec<_> = chunks.iter().flat_map(|(_, l)| l.iter().copied()).collect();
+        let floors: Vec<_> = bounds.iter().flat_map(|(_, l)| l.iter().copied()).collect();
         let floor = best(floors, k)[k - 1].0;
 
-        let near: Vec<usize> = chunks
+        let near: Vec<usize> = bounds
             .iter()
             .flat_map(|(highest, _)| highest)
             .enumerate()
@@ -264,12 +284,7 @@ impl ExactVectors {
         let scored = near
             .par_iter()
             .with_min_len(256)
-            .map(|&p| {
-                (
-                    self.scored(dot(&query, self.vector(p)), self.rounded[p].length),
-                    self.keys[p],
-                )
-            })
+            .map(|&place| self.in_full(&query, place))
             .collect();
         best(scored, k)
             .into_iter()
@@ -283,46 +298,6 @@ impl ExactVectors {
             })
             .collect()
     }
-
-    /// Every key, then every vector, little-endian.
-    pub(crate) fn write(&self, out: &mut Vec<u8>) {
-        out.reserve(self.len() * (8 + 4 * self.dimensions));
-        out.extend(self.keys.iter().flat_map(|k| k.to_le_bytes()));
-        out.extend(self.full.iter().flat_map(|x| x.to_le_bytes()));
-    }
-
-    /// What [`Self::write`] wrote; none when it is no whole number of vectors, or a key is held twice.
-    pub(crate) fn read(dimensions: usize, metric: DistanceMetric, bytes: &[u8]) -> Option<Self> {
-        let each = 8 + 4 * dimensions;
-        let n = bytes.len() / each;
-        if bytes.len() != n * each {
-            return None;
-        }
-        let (keys, vectors) = bytes.split_at(8 * n);
-        let mut read = Self::new(dimensions, metric);
-        read.keys = keys
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("eight")))
-            .collect();
-        read.places = read
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(place, key)| (*key, place))
-            .collect();
-        read.full = vectors
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().expect("four")))
-            .collect();
-        read.codes = vec![0; n * dimensions];
-        read.rounded = read
-            .codes
-            .par_chunks_mut(dimensions.max(1))
-            .zip(read.full.par_chunks(dimensions.max(1)))
-            .map(|(codes, vector)| round(vector, codes))
-            .collect();
-        (read.places.len() == n).then_some(read)
-    }
 }
 
 #[cfg(test)]
@@ -333,14 +308,7 @@ mod tests {
     /// The nearest by scoring every vector in full, as the search scores them.
     fn by_all(index: &ExactVectors, query: &[f32], k: usize) -> Vec<u64> {
         let query = index.as_compared(query);
-        let all = (0..index.len())
-            .map(|p| {
-                (
-                    index.scored(dot(&query, index.vector(p)), index.rounded[p].length),
-                    index.keys[p],
-                )
-            })
-            .collect();
+        let all = (0..index.len()).map(|p| index.in_full(&query, p)).collect();
         best(all, k).into_iter().map(|(_, key)| key).collect()
     }
 
@@ -360,7 +328,6 @@ mod tests {
         let origin = vec![0.0; dimensions];
         let copied: Vec<Vec<f32>> = (0..20).map(|_| around(&origin, 1.0)).collect();
         let mut index = ExactVectors::new(dimensions, metric);
-        index.reserve(n);
         let mut queries = vec![];
         for i in 0..n {
             let v = if i % 50 == 0 {
@@ -371,7 +338,7 @@ mod tests {
             if i % (n / 20).max(1) == 0 {
                 queries.push(around(&v, 0.5));
             }
-            index.add(i as u64, &v);
+            index.add(i as u64, &index.as_compared(&v));
         }
         (index, queries)
     }
@@ -401,28 +368,28 @@ mod tests {
     }
 
     #[test]
-    fn what_is_removed_replaced_or_read_back_is_searched_as_it_is() {
-        let (mut index, queries) = vectors(500, 32, DistanceMetric::Cosine);
-        for key in (0..500).step_by(3) {
+    fn what_is_removed_or_replaced_is_searched_as_it_is() {
+        // Over a block's end, back under it, and to nothing.
+        let (mut index, queries) = vectors(BLOCK + 500, 32, DistanceMetric::Cosine);
+        for key in (0..BLOCK as u64 + 500).step_by(3) {
             index.remove(key);
         }
-        index.remove(499);
-        index.remove(10_000);
-        index.add(7, &queries[0]);
+        index.remove(1_000_000);
+        index.add(7, &index.as_compared(&queries[0]));
         assert_eq!(index.search(&queries[0], 1)[0].0, 7);
-        let mut bytes = vec![];
-        index.write(&mut bytes);
-        let read = ExactVectors::read(32, DistanceMetric::Cosine, &bytes).unwrap();
         for q in &queries {
-            let found = index.search(q, 20);
-            assert_eq!(
-                found.iter().map(|f| f.0).collect::<Vec<_>>(),
-                by_all(&index, q, 20)
-            );
-            assert!(found.iter().all(|(key, _)| key % 3 != 0));
-            assert_eq!(found, read.search(q, 20));
+            let found: Vec<u64> = index
+                .search(q, 20)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(found, by_all(&index, q, 20));
+            assert!(found.iter().all(|key| key % 3 != 0));
         }
-        assert!(ExactVectors::read(32, DistanceMetric::Cosine, &bytes[1..]).is_none());
+        for key in 0..BLOCK as u64 + 500 {
+            index.remove(key);
+        }
+        assert!(index.search(&queries[0], 5).is_empty() && index.blocks.is_empty());
     }
 
     #[test]
@@ -430,7 +397,7 @@ mod tests {
         let mut index = ExactVectors::new(3, DistanceMetric::Cosine);
         assert!(index.search(&[1.0, 0.0, 0.0], 5).is_empty());
         index.add(1, &[0.0, 0.0, 0.0]);
-        index.add(2, &[2.0, 0.0, 0.0]);
+        index.add(2, &index.as_compared(&[2.0, 0.0, 0.0]));
         let found = index.search(&[1.0, 0.0, 0.0], 5);
         assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [2, 1]);
         assert!(found[0].1.abs() < 1e-6);

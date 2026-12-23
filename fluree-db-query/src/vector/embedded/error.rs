@@ -37,9 +37,9 @@ pub enum VectorError {
     #[error("Invalid snapshot format: {0}")]
     InvalidFormat(String),
 
-    /// Unsupported format version
-    #[error("Unsupported snapshot version: {version} (max supported: {max_supported})")]
-    UnsupportedVersion { version: u8, max_supported: u8 },
+    /// A file could not be read or written
+    #[error("Storage error: {0}")]
+    Storage(String),
 }
 
 pub type Result<T> = std::result::Result<T, VectorError>;

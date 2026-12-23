@@ -172,7 +172,8 @@ impl Fluree {
     }
 
     /// The addresses `record`'s head uses: the head itself and, for a
-    /// full-text index, each snapshot its manifest names.
+    /// full-text index, each snapshot its manifest names, for a vector index
+    /// each segment.
     async fn kept_by_head(
         &self,
         record: &GraphSourceRecord,
@@ -208,8 +209,26 @@ impl Fluree {
                     ));
                 }
             }
+            #[cfg(feature = "vector")]
+            SourceCopy::Vectors => {
+                let store = self.graph_source_store(&record.graph_source_id)?;
+                for id in fluree_db_query::vector::embedded::segments_of(&*store, head)
+                    .await
+                    .map_err(ApiError::Vector)?
+                {
+                    keep.insert(address(ContentKind::GraphSourceSnapshot, &id));
+                }
+            }
+            // Without the feature nothing reads one, to tell which are its files.
+            #[cfg(not(feature = "vector"))]
+            SourceCopy::Vectors => {
+                return Err(ApiError::internal(format!(
+                    "{}: a vector index's files cannot be released without the `vector` feature",
+                    record.graph_source_id
+                )));
+            }
             // Its head is its only file.
-            SourceCopy::Vectors | SourceCopy::Unreadable | SourceCopy::Nothing => {}
+            SourceCopy::Unreadable | SourceCopy::Nothing => {}
         }
         Ok(keep)
     }

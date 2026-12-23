@@ -2422,6 +2422,16 @@ impl crate::Fluree {
             }
         }
 
+        // 2c. A vector index's files (Hard mode)
+        #[cfg(feature = "vector")]
+        if let (DropMode::Hard, Some(record)) = (mode, &record) {
+            if matches!(record.source_type, GraphSourceType::Vector) {
+                let (deleted, warnings) = self.release_vector_files(record).await;
+                report.files_deleted += deleted;
+                report.warnings.extend(warnings);
+            }
+        }
+
         // 3. Retract from nameservice (always attempt, idempotent)
         if let Err(e) = self.publisher()?.retract_graph_source(name, branch).await {
             warn!(name = %name, branch = %branch, error = %e, "Nameservice graph source retract warning");

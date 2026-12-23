@@ -844,7 +844,13 @@ async fn a_vector_index() {
         .iter()
         .flat_map(|c| f64::from(*c).to_le_bytes())
         .collect();
-    let secret = vec![as_f32, as_f64];
+    // As a cosine index stores it: of length one.
+    let length = components.iter().map(|c| c * c).sum::<f32>().sqrt();
+    let as_indexed: Vec<u8> = components
+        .iter()
+        .flat_map(|c| (c / length).to_le_bytes())
+        .collect();
+    let secret = vec![as_f32, as_f64, as_indexed];
     assert!(under(&holder.holding(&secret), "/everywhere-vectors/"));
 
     assert_eq!(
