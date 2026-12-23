@@ -222,6 +222,8 @@ pub struct TouchedTriple {
     pub p: Arc<str>,
     /// The object, where it is a node.
     pub o: Option<Arc<str>>,
+    /// The object's language, where it is a string that has one.
+    pub lang: Option<Arc<str>>,
     /// Asserted, not retracted.
     pub asserted: bool,
 }
@@ -339,13 +341,15 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
 
     /// Which triples the commit asserted or retracted in the default graph:
     /// each one's subject and predicate, and its object where that is a node,
-    /// as full IRIs. For a caller that asks what a commit touched, which
+    /// as full IRIs, or the language of its text. For a caller that asks what a commit touched, which
     /// needs no value written out as [`Self::execute`] does.
     pub async fn touched(self) -> Result<Vec<TouchedTriple>> {
         let read = self.read().await?;
         let compactor = IriCompactor::from_namespaces(read.namespaces);
-        // A commit names few predicates, and a subject's triples together.
+        // A commit names few predicates and languages, and a subject's
+        // triples together.
         let mut predicates: HashMap<&Sid, Arc<str>> = HashMap::new();
+        let mut languages: HashMap<&str, Arc<str>> = HashMap::new();
         let mut subject: Option<(&Sid, Arc<str>)> = None;
         let decode = |sid: &Sid| {
             compactor
@@ -374,10 +378,16 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
                 FlakeValue::Ref(sid) => Some(decode(sid)?),
                 _ => None,
             };
+            let lang = flake.m.as_ref().and_then(|m| m.lang.as_deref());
+            let lang = lang.map(|tag| {
+                let kept = languages.entry(tag).or_insert_with(|| Arc::from(tag));
+                Arc::clone(kept)
+            });
             touched.push(TouchedTriple {
                 s,
                 p,
                 o,
+                lang,
                 asserted: flake.op,
             });
         }

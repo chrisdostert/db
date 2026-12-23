@@ -573,7 +573,7 @@ async fn touched_names_the_triples_execute_lists() {
                     ("@id", fluree_db_api::ResolvedValue::String(iri)) => Some(iri),
                     _ => None,
                 };
-                (f.s, f.p, o, f.op)
+                (f.s, f.p, o, f.lang, f.op)
             })
             .collect();
         let mut touched: Vec<_> = fluree
@@ -588,6 +588,7 @@ async fn touched_names_the_triples_execute_lists() {
                     c.s.to_string(),
                     c.p.to_string(),
                     c.o.map(|o| o.to_string()),
+                    c.lang.map(|l| l.to_string()),
                     c.asserted,
                 )
             })
