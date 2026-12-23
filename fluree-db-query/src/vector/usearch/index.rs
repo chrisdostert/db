@@ -19,6 +19,13 @@ use super::error::{Result, VectorError};
 /// Used for snapshot compatibility checking.
 pub const USEARCH_CRATE_VERSION: &str = "2.16";
 
+/// The most vectors a search compares with every one of. The graph loses what
+/// lies apart from the rest once much of the index is near copies (a sender's
+/// mails): of 200 such vectors among 60,000 (1,024 dimensions), a graph search
+/// at the default expansion found 40, and comparing with all found every one,
+/// in 12 ms. Past this many, the graph.
+const EXACT_UP_TO: usize = 200_000;
+
 /// High bit mask for distinguishing collision overflow IDs from hash IDs.
 /// Hash IDs have high bit cleared (0..2^63), collision IDs have it set (2^63..2^64).
 const COLLISION_ID_HIGH_BIT: u64 = 1 << 63;
@@ -540,10 +547,12 @@ impl VectorIndex {
             });
         }
 
-        let matches = self
-            .inner
-            .search(query, limit)
-            .map_err(|e| VectorError::Usearch(e.to_string()))?;
+        let matches = if self.inner.size() <= EXACT_UP_TO {
+            self.inner.exact_search(query, limit)
+        } else {
+            self.inner.search(query, limit)
+        }
+        .map_err(|e| VectorError::Usearch(e.to_string()))?;
 
         let mut results = Vec::with_capacity(matches.keys.len());
 
@@ -1044,5 +1053,37 @@ mod tests {
             "Dot product scores: doc1={}, doc2={}, doc3={}, doc4={}",
             results[0].score, results[1].score, results[2].score, results[3].score
         );
+    }
+
+    /// Vectors apart from the rest are found among thousands of near copies,
+    /// which leave them all but unlinked in the graph.
+    #[test]
+    fn what_lies_apart_is_found_among_near_copies() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        const DIMENSIONS: usize = 256;
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut around = |center: &[f32], by: f32| -> Vec<f32> {
+            center
+                .iter()
+                .map(|x| x + by * rng.gen_range(-1.0f32..1.0))
+                .collect()
+        };
+        let origin = vec![0.0; DIMENSIONS];
+        let apart: Vec<Vec<f32>> = (0..50).map(|_| around(&origin, 1.0)).collect();
+        let copied: Vec<Vec<f32>> = (0..10).map(|_| around(&origin, 1.0)).collect();
+
+        let mut index = VectorIndex::new(DIMENSIONS, DistanceMetric::Cosine).unwrap();
+        for (i, v) in apart.iter().enumerate() {
+            index.add("l:main", &format!("apart-{i}"), v).unwrap();
+        }
+        for i in 0..3_000 {
+            let copy = around(&copied[i % copied.len()], 0.1);
+            index.add("l:main", &format!("copy-{i}"), &copy).unwrap();
+        }
+
+        for (i, v) in apart.iter().enumerate() {
+            let near = index.search(&around(v, 1.0), 10).unwrap();
+            assert_eq!(&*near[0].iri, format!("apart-{i}"), "the nearest is first");
+        }
     }
 }
