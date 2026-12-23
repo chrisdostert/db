@@ -4125,6 +4125,7 @@ version = "5.0.3"
 dependencies = [
  "async-trait",
  "bigdecimal 0.4.10",
+ "bytemuck",
  "chrono",
  "criterion",
  "fluree-bench-support",
@@ -4149,6 +4150,7 @@ dependencies = [
  "indexmap 2.13.0",
  "lru 0.18.5",
  "md-5",
+ "memmap2",
  "moka",
  "num-bigint",
  "num-traits",
@@ -4165,6 +4167,7 @@ dependencies = [
  "sha1",
  "sha2",
  "smallvec",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

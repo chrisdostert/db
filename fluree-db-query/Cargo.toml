@@ -68,13 +68,15 @@ geo-types = "0.7"
 wkt = { version = "0.11", features = ["geo-types"] }
 # Locks of the vector indexes held in memory
 tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+# Their vectors in full, on disk
+bytemuck = { version = "1", optional = true }
 
 [features]
 # Enable native storage backends in dependencies (used by ignored integration tests that
 # load the on-disk test database).
 native = ["fluree-db-core/native"]
 # Enable embedded vector search (exact nearest neighbors)
-vector = ["dep:tokio"]
+vector = ["dep:tokio", "dep:bytemuck", "dep:memmap2", "dep:tempfile"]
 # Diagnostic control: compile out all cooperative-cancellation checkpoints
 # routed through `fast_path_common::bail_if_cancelled` (leaflet-refill,
 # partition-start, and property-path traversal checks). Build with this
@@ -105,6 +107,8 @@ workspace = true
 # stub trait re-exported through fluree-db-binary-index::wasm_compat.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 moka = { workspace = true }
+memmap2 = { version = "0.9", optional = true }
+tempfile = { version = "3", optional = true }
 fluree-db-spatial = { path = "../fluree-db-spatial" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

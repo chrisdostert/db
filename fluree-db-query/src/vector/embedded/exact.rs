@@ -11,10 +11,14 @@ use hashbrown::HashMap;
 use rayon::prelude::*;
 
 use super::super::DistanceMetric;
+use super::full::Full;
 
 /// Vectors in a block: what a thread scans at a time, and the most that moves
 /// as the vectors grow.
 const BLOCK: usize = 4_096;
+
+/// How many vectors a search reads in full before it looks whether it needs more.
+const READ_FIRST: usize = 512;
 
 /// Vectors by key, each also as one byte a dimension.
 pub(crate) struct ExactVectors {
@@ -30,7 +34,7 @@ pub(crate) struct ExactVectors {
 #[derive(Default)]
 struct Block {
     /// The vectors, end to end; unit vectors when the metric is cosine.
-    full: Vec<f32>,
+    full: Full,
     codes: Vec<i8>,
     rounded: Vec<Rounded>,
 }
@@ -155,6 +159,13 @@ impl ExactVectors {
         self.keys.len()
     }
 
+    /// The memory it needs, about: a byte a dimension, its keys, and the
+    /// last block's vectors in full.
+    pub(crate) fn bytes(&self) -> usize {
+        let last = self.len() % BLOCK * 4 * self.dimensions;
+        self.len() * (self.dimensions + 64) + last
+    }
+
     /// The vector at `place`.
     fn at(&self, place: usize) -> &[f32] {
         &self.blocks[place / BLOCK].full[place % BLOCK * self.dimensions..][..self.dimensions]
@@ -188,7 +199,10 @@ impl ExactVectors {
         let from = block.codes.len();
         block.codes.resize(from + self.dimensions, 0);
         block.rounded.push(round(vector, &mut block.codes[from..]));
-        block.full.extend_from_slice(vector);
+        block.full.extend(vector);
+        if block.rounded.len() == BLOCK {
+            block.full.settle();
+        }
         self.places.insert(key, self.keys.len());
         self.keys.push(key);
     }
@@ -212,7 +226,7 @@ impl ExactVectors {
         if place != last {
             let block = &mut self.blocks[place / BLOCK];
             let to = place % BLOCK * d;
-            block.full[to..to + d].copy_from_slice(&full);
+            block.full.write(to, &full);
             block.codes[to..to + d].copy_from_slice(&codes);
             block.rounded[place % BLOCK] = rounded;
             self.places.insert(self.keys[place], place);
@@ -274,19 +288,36 @@ impl ExactVectors {
         let floors: Vec<_> = bounds.iter().flat_map(|(_, l)| l.iter().copied()).collect();
         let floor = best(floors, k)[k - 1].0;
 
-        let near: Vec<usize> = bounds
+        let mut near: Vec<(f32, usize)> = bounds
             .iter()
             .flat_map(|(highest, _)| highest)
             .enumerate()
             .filter(|(_, highest)| **highest >= floor)
-            .map(|(place, _)| place)
+            .map(|(place, highest)| (*highest, place))
             .collect();
-        let scored = near
-            .par_iter()
-            .with_min_len(256)
-            .map(|&place| self.in_full(&query, place))
-            .collect();
-        best(scored, k)
+        // Those that may score highest are read first: once the `k`th best
+        // read beats all that the rest may, none of them needs to be.
+        let mut found: Vec<Scored> = vec![];
+        let mut next = READ_FIRST.max(k);
+        while !near.is_empty() {
+            let rest = near.len().saturating_sub(next);
+            if rest > 0 {
+                near.select_nth_unstable_by(rest, |a, b| a.0.total_cmp(&b.0));
+            }
+            let read = near.split_off(rest);
+            found.par_extend(
+                read.par_iter()
+                    .with_min_len(256)
+                    .map(|&(_, place)| self.in_full(&query, place)),
+            );
+            found = best(found, k);
+            if found.len() == k {
+                let floor = found[k - 1].0;
+                near.retain(|(highest, _)| *highest >= floor);
+            }
+            next *= 2;
+        }
+        found
             .into_iter()
             .map(|(score, key)| {
                 let distance = match self.metric {

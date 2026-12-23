@@ -458,9 +458,9 @@ impl VectorIndex {
             .filter_map(|(key, vector)| Some((self.id_assigner.get(key)?, vector)))
     }
 
-    /// The memory it takes, about: each dimension five bytes, each document its names.
+    /// The memory it needs, about: its vectors', and each document's names.
     pub fn bytes(&self) -> usize {
-        self.len() * (5 * self.metadata.dimensions + 256)
+        self.inner.bytes() + self.len() * 192
     }
 
     /// Search for similar vectors.

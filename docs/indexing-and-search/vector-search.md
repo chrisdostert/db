@@ -711,7 +711,7 @@ laptop-class hardware.
 - **Best for**: Interactive latency over a whole property, and query shapes the flat-scan fast path doesn't serve
 - **Results**: Exact. The index is **eventually consistent** (it lags the ledger until it syncs), where the flat scan includes what is not indexed yet
 - **Complexity**: O(n) over one byte a dimension, across cores: a median of 5.5 ms for 1M vectors of 1,024 dimensions on laptop-class hardware
-- **Memory**: 5 bytes a dimension of each vector (4 for the vector, 1 to search), and the IRI mapping
+- **Memory**: 1 byte a dimension of each vector, and the IRI mapping: about 1.2 GB for 1M vectors of 1,024 dimensions. The vectors in full (4 bytes a dimension) are in unnamed files in the system's temporary directory, mapped, and in memory only while there is room; a search reads a few hundred of them, or some thousands among near copies
 - **Updates**: Incremental via affected-subject tracking, for indexing queries whose dependencies can be tracked completely (see [Sync Updates](#sync-updates)); a sync stores what changed, merged now and then with earlier changes, so a vector is written a handful of times however large the index
 - **In memory**: An index is read once, held for every search of it, and takes up what later syncs changed. Held indexes have a pool of their own, half the cache budget; beyond it, those searched longest ago are let go
 
