@@ -23,8 +23,8 @@ use fluree_db_core::{
 };
 
 use crate::binary_scan::{
-    encode_bound_object_prefilter, index_type_to_sort_order, object_slice_filters,
-    untyped_numeric_slices,
+    compose_term_handle, encode_bound_object_prefilter, index_type_to_sort_order,
+    object_slice_filters, untyped_numeric_slices,
 };
 
 /// Result of translating overlay flakes into V3 `OverlayOp`s.
@@ -832,6 +832,21 @@ fn binary_range_eq_v3(
                     };
                 filter.o_type = Some(OType::RDF_JSON.as_u16());
                 filter.o_key = Some(str_id as u64);
+            }
+            // A term neither dictionary holds is named by no indexed link: only
+            // novelty can. Hydration asks this of every value it renders, most
+            // of which no annotation names.
+            fluree_db_core::FlakeValue::TripleTerm(term) => {
+                match compose_term_handle(term, store, Some(dict_novelty)) {
+                    Ok((o_type, handle)) => {
+                        filter.o_type = Some(o_type.as_u16());
+                        filter.o_key = Some(handle);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return overlay_only_flakes(store, g_id, index, match_val, opts, overlay)
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             // A bare number matches every numeric datatype holding an equal
             // value: seek each, as `BinaryScanOperator` does. A non-finite

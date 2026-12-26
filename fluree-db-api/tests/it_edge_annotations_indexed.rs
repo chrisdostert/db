@@ -681,3 +681,71 @@ async fn deleting_an_indexed_named_graph_edge_in_lpg_mode_cascades_to_its_claim(
         "the claim's link must not outlive the edge it reifies"
     );
 }
+
+/// What an unannotated subject costs to hydrate doesn't grow with the
+/// annotations of others: the probe for a value no annotation names reads no
+/// links.
+#[tokio::test]
+async fn hydrating_an_unannotated_subject_reads_no_other_links() {
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let path = tmp.path().to_str().unwrap();
+    let ledger_id = "it/edge-annotations-indexed:others";
+    let annotated = |ids: std::ops::Range<usize>| {
+        let people: Vec<JsonValue> = ids
+            .map(|i| {
+                json!({
+                    "@id": format!("ex:p{i}"),
+                    "ex:worksFor": {
+                        "@id": "ex:acme",
+                        "@annotation": { "@id": format!("ex:job{i}"), "ex:role": "Engineer" }
+                    }
+                })
+            })
+            .collect();
+        json!({ "@context": ctx(), "@graph": people })
+    };
+    // Reopened each time, so what the index holds is what answers.
+    let open = || FlureeBuilder::file(path).build().expect("open");
+    let hydrated_after = async |doc: JsonValue| {
+        let fluree = open();
+        let ledger = fluree.ledger(ledger_id).await.expect("ledger");
+        fluree.insert(ledger, &doc).await.expect("insert");
+        fluree
+            .reindex(ledger_id, fluree_db_api::ReindexOptions::default())
+            .await
+            .expect("reindex");
+        drop(fluree);
+        let query = json!({
+            "@context": ctx(),
+            "from": ledger_id,
+            "select": { "ex:plain": ["*"] }
+        });
+        let fluree = open();
+        let answer = fluree
+            .query_from()
+            .jsonld(&query)
+            .track_all()
+            .execute_tracked()
+            .await
+            .expect("hydrate");
+        assert_eq!(answer.status, 200, "{answer:?}");
+        answer.fuel.expect("fuel is tracked")
+    };
+
+    let plain = json!({
+        "@context": ctx(),
+        "@id": "ex:plain",
+        "ex:name": "Plain",
+        "ex:worksFor": { "@id": "ex:acme" }
+    });
+    let fluree = open();
+    let ledger = fluree.create_ledger(ledger_id).await.expect("create");
+    fluree.insert(ledger, &plain).await.expect("plain");
+    drop(fluree);
+    let one = hydrated_after(annotated(0..1)).await;
+    let many = hydrated_after(annotated(1..400)).await;
+    assert!(
+        many < one * 1.5,
+        "one annotation elsewhere: {one}; four hundred: {many}"
+    );
+}
