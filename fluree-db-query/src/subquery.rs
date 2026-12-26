@@ -26,7 +26,7 @@ use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
 use crate::group_aggregate::TryCollectVec;
 use crate::group_aggregate::{binding_to_group_key_normalized, GroupKeyOwned};
-use crate::ir::{Pattern, SubqueryPattern};
+use crate::ir::{GraphName, Pattern, SubqueryPattern};
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::{
     compute_trimmed_vars, effective_schema, trim_batch, BoxedOperator, Operator, OperatorState,
@@ -974,9 +974,11 @@ impl SubqueryOperator {
 const SUBQUERY_MATERIALIZE_MIN_PARENT_ROWS: usize = 8;
 
 /// Variables bound in *every* solution of `patterns` — produced by a top-level
-/// required pattern (triple / property path / R2RML scan), or exported by a slice-free nested
-/// sub-SELECT whose own body always-binds them. NOT vars bound only inside a
-/// `UNION` branch or `OPTIONAL` (conditional), nor a sub-SELECT's pass-throughs.
+/// required pattern (triple / property path / R2RML scan / `VALUES` without
+/// `UNDEF`), by a `GRAPH` or every branch of a `UNION` whose own body always
+/// binds them, or exported by such a slice-free nested sub-SELECT. NOT vars
+/// bound only inside some `UNION` branch or an `OPTIONAL` (conditional), nor a
+/// sub-SELECT's pass-throughs.
 /// These are the only correlation variables safe to use as evaluate-once
 /// hash-join keys. Also used by `GraphOperator` to decide whether seeding the
 /// graph variable into its inner subplan is join-equivalent (issue #1442).
@@ -998,6 +1000,31 @@ pub(crate) fn self_produced_vars(patterns: &[Pattern]) -> HashSet<VarId> {
             Pattern::Subquery(sq) if sq.limit.is_none() && sq.offset.is_none() => {
                 let inner = self_produced_vars(&sq.patterns);
                 produced.extend(sq.select.iter().copied().filter(|v| inner.contains(v)));
+            }
+            // A graph's solutions are its body's, joined with its name.
+            Pattern::Graph { name, patterns } => {
+                produced.extend(self_produced_vars(patterns));
+                if let GraphName::Var(v) = name {
+                    produced.insert(*v);
+                }
+            }
+            // A union's solution is one branch's: what every branch binds.
+            Pattern::Union(branches) => {
+                let of_each = branches.iter().map(|b| self_produced_vars(b));
+                produced.extend(of_each.reduce(|all, one| &all & &one).unwrap_or_default());
+            }
+            // VALUES binds a variable no row leaves UNDEF.
+            Pattern::Values { vars, rows } => {
+                let bound = |i: usize| {
+                    rows.iter()
+                        .all(|r| !matches!(r[i], Binding::Unbound | Binding::Poisoned))
+                };
+                produced.extend(
+                    vars.iter()
+                        .enumerate()
+                        .filter(|(i, _)| bound(*i))
+                        .map(|(_, v)| *v),
+                );
             }
             _ => {}
         }
@@ -1451,6 +1478,51 @@ mod tests {
         assert!(optional.join_keys.is_empty());
         assert_eq!(optional.reconcile_vars, vec![c]);
         assert!(optional.join_mode, "seeds nothing: evaluated once");
+    }
+
+    /// A sub-select over a union of graphs joins its parent by hash on what
+    /// every branch binds, not by comparing every pair of rows; what one
+    /// branch alone binds, or VALUES leaves UNDEF, is reconciled instead.
+    #[test]
+    fn a_union_of_graphs_joins_on_what_every_branch_binds() {
+        use crate::ir::{Ref, Term, TriplePattern};
+        use fluree_db_core::Sid;
+        let (n, p, o, only) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let edge = || Pattern::Triple(TriplePattern::new(Ref::Var(n), Ref::Var(p), Term::Var(o)));
+        let public = |more: Vec<Pattern>| Pattern::Graph {
+            name: GraphName::Iri(Arc::from("http://example.org/public")),
+            patterns: [vec![edge()], more].concat(),
+        };
+        let extra = Pattern::Triple(TriplePattern::new(
+            Ref::Var(n),
+            Ref::Sid(Sid::new(100, "extra")),
+            Term::Var(only),
+        ));
+        let either = Pattern::Union(vec![vec![edge()], vec![public(vec![extra])]]);
+        assert_eq!(
+            self_produced_vars(std::slice::from_ref(&either)),
+            HashSet::from([n, p, o])
+        );
+        let iri = |name: &str| Binding::Sid {
+            sid: Sid::new(100, name),
+            t: None,
+            op: None,
+        };
+        let values = Pattern::Values {
+            vars: vec![n, only],
+            rows: vec![vec![iri("a"), iri("b")], vec![iri("c"), Binding::Unbound]],
+        };
+        assert_eq!(self_produced_vars(&[values]), HashSet::from([n]));
+
+        let parent = SeedOperator::from_row(Arc::from(vec![n, p]), vec![iri("a"), iri("p")]);
+        let op = SubqueryOperator::new(
+            Box::new(parent),
+            SubqueryPattern::new(vec![n, p, only], vec![either]),
+            None,
+            PlanningContext::current(),
+        );
+        assert_eq!(op.join_keys, vec![n, p]);
+        assert!(op.reconcile_vars.is_empty());
     }
 
     /// Verifies that correlation uses SELECT vars, not internal pattern vars.
