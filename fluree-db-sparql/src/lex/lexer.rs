@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use winnow::ascii::digit1;
-use winnow::combinator::{alt, delimited, opt, peek, preceded};
+use winnow::combinator::{alt, delimited, dispatch, opt, peek, preceded};
 use winnow::error::{ContextError, StrContext};
 use winnow::stream::{AsChar, Location, Stream}; // Location trait provides current_token_start()
 use winnow::token::{any, one_of, take_till, take_while};
@@ -218,53 +218,40 @@ fn skip_ws_and_comments(input: &mut Input<'_>, comments: &mut Vec<Comment>) {
     }
 }
 
-/// Parse the next token.
+/// Parse the next token, by the character it starts with: each is tried only
+/// as the tokens that can start so, the longest operator first (`<<(` before
+/// `<<`, `{|` before `{`). What is no token is left where it starts.
 fn next_token(input: &mut Input<'_>) -> ModalResult<TokenKind> {
-    alt((
-        // Multi-char operators (must come before single-char). Grouped into
-        // a nested alt because winnow's alt tuple has a fixed max arity.
-        alt((
-            parse_double_caret,
-            // RDF 1.2 triple-term delimiters MUST come before
-            // parse_triple_start / parse_triple_end so `<<(` and `)>>` win
-            // over `<<` / `>>`.
+    let start = input.checkpoint();
+    dispatch! {peek(any);
+        '<' => alt((
             parse_triple_term_start,
-            parse_triple_term_end,
-            parse_triple_start, // RDF-star << (must come before single <)
-            parse_triple_end,   // RDF-star >> (must come before single >)
-            // RDF 1.2 annotation delimiters MUST come before
-            // parse_double_pipe / parse_punctuation so `{|` and `|}` win
-            // over `{` / `|` / `}`.
-            parse_annotation_open,
-            parse_annotation_close,
-            parse_double_pipe,
-            parse_double_amp,
-            parse_ne,
+            parse_triple_start,
             parse_le,
-            parse_ge,
+            parse_iri_ref,
+            parse_punctuation,
         )),
-        // IRIs
-        parse_iri_ref,
-        // Blank nodes (must come before prefixed names - both can start with '_')
-        parse_blank_node_label,
-        parse_anon,
-        // NIL: () with optional whitespace
-        parse_nil,
-        // Default prefix (:name or just :)
-        parse_default_prefix,
-        // Prefixed names and keywords (handles overlap with 'a' keyword)
-        parse_prefixed_name_or_keyword,
-        // Variables
-        parse_variable,
-        // Literals
-        parse_string_literal,
-        parse_number,
-        // Language tags (must come before punctuation which handles '@')
-        parse_lang_tag,
-        // Single-char punctuation (must come after multi-char)
-        parse_punctuation,
-    ))
+        '>' => alt((parse_triple_end, parse_ge, parse_punctuation)),
+        '(' => alt((parse_nil, parse_punctuation)),
+        ')' => alt((parse_triple_term_end, parse_punctuation)),
+        '{' => alt((parse_annotation_open, parse_punctuation)),
+        '|' => alt((parse_annotation_close, parse_double_pipe, parse_punctuation)),
+        '[' => alt((parse_anon, parse_punctuation)),
+        '^' => alt((parse_double_caret, parse_punctuation)),
+        '!' => alt((parse_ne, parse_punctuation)),
+        '&' => parse_double_amp,
+        '?' | '$' => alt((parse_variable, parse_punctuation)),
+        '"' | '\'' => parse_string_literal,
+        '0'..='9' => parse_number,
+        '+' | '-' | '.' => alt((parse_number, parse_punctuation)),
+        '@' => alt((parse_lang_tag, parse_punctuation)),
+        ':' => parse_default_prefix,
+        '}' | ']' | ',' | ';' | '=' | '*' | '/' | '~' => parse_punctuation,
+        '_' => parse_blank_node_label,
+        _ => parse_prefixed_name_or_keyword,
+    }
     .parse_next(input)
+    .inspect_err(|_| input.reset(&start))
 }
 
 // =============================================================================
