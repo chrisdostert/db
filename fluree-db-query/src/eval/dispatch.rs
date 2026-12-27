@@ -174,6 +174,14 @@ impl Function {
                 geo::eval_geof_distance(args, row, ctx)
             }
 
+            // Exact geometry relations — 5 micro-fuel (parse and walk both boundaries)
+            Function::GeofSfContains | Function::GeofSfWithin | Function::GeofSfIntersects => {
+                if let Some(ctx) = ctx {
+                    ctx.tracker.consume_fuel(5)?;
+                }
+                geo::eval_geof_relation(self, args, row, ctx)
+            }
+
             // Fulltext scoring — 5 micro-fuel (touches multiple corpus stats per match)
             Function::Fulltext => {
                 if let Some(ctx) = ctx {

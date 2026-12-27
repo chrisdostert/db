@@ -528,6 +528,9 @@ pub(crate) fn function_supported_for_bool_cache(func: &Function) -> bool {
             | Function::CosineSimilarity
             | Function::EuclideanDistance
             | Function::GeofDistance
+            | Function::GeofSfContains
+            | Function::GeofSfWithin
+            | Function::GeofSfIntersects
             | Function::T
             | Function::Op
             | Function::Custom(_)

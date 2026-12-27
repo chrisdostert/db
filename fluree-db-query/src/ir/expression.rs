@@ -1252,6 +1252,12 @@ pub enum Function {
     // Geospatial functions
     // =========================================================================
     GeofDistance,
+    /// `geof:sfContains`: the first geometry contains the second.
+    GeofSfContains,
+    /// `geof:sfWithin`: the first geometry is within the second.
+    GeofSfWithin,
+    /// `geof:sfIntersects`: the geometries share a point.
+    GeofSfIntersects,
 
     // =========================================================================
     // Fulltext scoring functions
@@ -1459,6 +1465,9 @@ impl Function {
             | Function::CosineSimilarity
             | Function::EuclideanDistance
             | Function::GeofDistance
+            | Function::GeofSfContains
+            | Function::GeofSfWithin
+            | Function::GeofSfIntersects
             | Function::Bound
             | Function::If
             | Function::Coalesce

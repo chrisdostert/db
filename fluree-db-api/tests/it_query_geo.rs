@@ -461,3 +461,94 @@ async fn spatial_cell_subjects(fluree: &fluree_db_api::Fluree, id: &str) -> Vec<
         .map(|e| e.subject_id)
         .collect()
 }
+
+/// The Simple Features relations answer the same in SPARQL and JSON-LD, over
+/// boundaries and points, before and after indexing.
+#[tokio::test]
+async fn simple_features_relations_answer_before_and_after_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .build()
+        .unwrap();
+    fluree.create_ledger("geo/relations").await.unwrap();
+    let id = "geo/relations:main";
+    for (subject, wkt) in [
+        ("ex:west", "POLYGON((0 0, 5 0, 5 10, 0 10, 0 0))"),
+        // A hole, as a city inside a county it does not belong to.
+        (
+            "ex:east",
+            "POLYGON((5 0, 10 0, 10 10, 5 10, 5 0), (7 4, 8 4, 8 6, 7 6, 7 4))",
+        ),
+        ("ex:inWest", "POINT(2 5)"),
+        ("ex:inHole", "POINT(7.5 5)"),
+    ] {
+        insert_area(&fluree, id, subject, wkt).await;
+    }
+
+    let west = "POLYGON((0 0, 5 0, 5 10, 0 10, 0 0))";
+    let border = "LINESTRING(5 1, 5 9)";
+    let cases = [
+        ("sfContains", "POINT(2 5)", vec!["ex:inWest", "ex:west"]),
+        ("sfContains", "POINT(7.5 5)", vec!["ex:inHole"]),
+        ("sfContains", border, vec![]),
+        ("sfIntersects", border, vec!["ex:east", "ex:west"]),
+        ("sfWithin", west, vec!["ex:inWest", "ex:west"]),
+        (
+            "sfIntersects",
+            west,
+            vec!["ex:east", "ex:inWest", "ex:west"],
+        ),
+    ];
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(id, fluree_db_api::ReindexOptions::default())
+                .await
+                .unwrap();
+        }
+        let ledger = fluree.ledger(id).await.unwrap();
+        for (relation, wkt, expected) in &cases {
+            let sparql = format!(
+                r#"PREFIX ex: <http://example.org/>
+                PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+                PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
+                SELECT ?place WHERE {{
+                    ?place ex:area ?shape
+                    FILTER(geof:{relation}(?shape, "{wkt}"^^geo:wktLiteral))
+                }} ORDER BY ?place"#
+            );
+            let by_sparql = support::query_sparql(&fluree, &ledger, &sparql)
+                .await
+                .unwrap()
+                .to_jsonld(&ledger.snapshot)
+                .unwrap();
+            let rows: Vec<_> = expected.iter().map(|place| json!([place])).collect();
+            assert_eq!(
+                by_sparql,
+                json!(rows),
+                "{relation} {wkt}, indexed {indexed}"
+            );
+
+            let jsonld = json!({
+                "@context": geo_context(),
+                "select": "?place",
+                "where": [
+                    { "@id": "?place", "ex:area": "?shape" },
+                    ["filter", format!("(geof:{relation} ?shape \"{wkt}\")")]
+                ],
+                "orderBy": "?place"
+            });
+            let by_jsonld = support::query_jsonld(&fluree, &ledger, &jsonld)
+                .await
+                .unwrap()
+                .to_jsonld(&ledger.snapshot)
+                .unwrap();
+            assert_eq!(
+                by_jsonld,
+                json!(expected),
+                "{relation} {wkt}, indexed {indexed}"
+            );
+        }
+    }
+}

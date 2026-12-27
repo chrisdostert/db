@@ -2026,6 +2026,15 @@ fn lower_function_name(name: &str) -> Function {
         | "geo_distance"
         | "geodistance"
         | "http://www.opengis.net/def/function/geosparql/distance" => Function::GeofDistance,
+        "geof:sfcontains" | "http://www.opengis.net/def/function/geosparql/sfcontains" => {
+            Function::GeofSfContains
+        }
+        "geof:sfwithin" | "http://www.opengis.net/def/function/geosparql/sfwithin" => {
+            Function::GeofSfWithin
+        }
+        "geof:sfintersects" | "http://www.opengis.net/def/function/geosparql/sfintersects" => {
+            Function::GeofSfIntersects
+        }
         // Fulltext scoring
         "fulltext" | "full_text" => Function::Fulltext,
         // List values & generators (drive UNWIND; also usable in BIND/SELECT)

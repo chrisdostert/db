@@ -774,7 +774,8 @@ impl ObjKey {
     ///
     /// Latitude is scaled from [-90, 90] to [0, 2^30-1].
     /// Longitude is scaled from [-180, 180] to [0, 2^30-1].
-    /// Precision is approximately 0.3mm at the equator.
+    /// A coordinate moves by at most half a step: about 1 cm of latitude, and
+    /// 2 cm of longitude at the equator.
     ///
     /// Rejects non-finite coordinates. Canonicalizes -0.0 to +0.0.
     ///

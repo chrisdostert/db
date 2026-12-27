@@ -207,6 +207,9 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::CosineSimilarity
         | Function::EuclideanDistance
         | Function::GeofDistance
+        | Function::GeofSfContains
+        | Function::GeofSfWithin
+        | Function::GeofSfIntersects
         | Function::Fulltext
         | Function::Bound
         | Function::If

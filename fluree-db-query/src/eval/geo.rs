@@ -1,12 +1,15 @@
 //! Geospatial function implementations
 //!
-//! Implements OGC GeoSPARQL functions: geof:distance
+//! Implements OGC GeoSPARQL functions: geof:distance, geof:sfContains,
+//! geof:sfWithin, geof:sfIntersects
 
 use crate::binding::RowAccess;
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
-use crate::ir::Expression;
-use fluree_db_core::{geo, FlakeValue};
+use crate::ir::{Expression, Function};
+use ::geo::{Geometry, Relate};
+use fluree_db_core::{geo, FlakeValue, GeoPointBits};
+use std::str::FromStr;
 
 use super::helpers::check_arity;
 use super::value::ComparableValue;
@@ -57,12 +60,135 @@ fn extract_geo_coords(val: &Option<ComparableValue>) -> Option<(f64, f64)> {
     }
 }
 
+/// `geof:sfContains`, `geof:sfWithin` and `geof:sfIntersects`: the OGC Simple
+/// Features relation between two geometries, on their CRS84 coordinates.
+///
+/// An argument that is unbound or no geometry has no answer (a SPARQL type
+/// error), so one malformed value never fails the query reading it.
+pub fn eval_geof_relation<R: RowAccess>(
+    func: &Function,
+    args: &[Expression],
+    row: &R,
+    ctx: Option<&ExecutionContext<'_>>,
+) -> Result<Option<ComparableValue>> {
+    check_arity(
+        args,
+        2,
+        "geof:sfContains, geof:sfWithin and geof:sfIntersects",
+    )?;
+    let Some(a) = args[0].eval_to_comparable(row, ctx)?.and_then(geometry) else {
+        return Ok(None);
+    };
+    let Some(b) = args[1].eval_to_comparable(row, ctx)?.and_then(geometry) else {
+        return Ok(None);
+    };
+    let relation = a.relate(&b);
+    let holds = match func {
+        Function::GeofSfContains => relation.is_contains(),
+        Function::GeofSfWithin => relation.is_within(),
+        Function::GeofSfIntersects => relation.is_intersects(),
+        other => {
+            return Err(QueryError::Internal(format!(
+                "{other:?} is not a geometry relation"
+            )))
+        }
+    };
+    Ok(Some(ComparableValue::Bool(holds)))
+}
+
+/// The geometry a value holds: an inline point or WKT text.
+fn geometry(val: ComparableValue) -> Option<Geometry<f64>> {
+    match val {
+        ComparableValue::GeoPoint(bits)
+        | ComparableValue::TypedLiteral {
+            val: FlakeValue::GeoPoint(bits),
+            ..
+        } => Some(point(bits)),
+        ComparableValue::String(wkt) => parse_wkt(&wkt),
+        ComparableValue::TypedLiteral {
+            val: FlakeValue::String(wkt),
+            ..
+        } => parse_wkt(&wkt),
+        _ => None,
+    }
+}
+
+fn point(bits: GeoPointBits) -> Geometry<f64> {
+    ::geo::Point::new(bits.lng(), bits.lat()).into()
+}
+
+/// WKT in CRS84, GeoSPARQL's default reference system, named or not. Text in
+/// another one is no geometry here: its coordinates mean something else.
+///
+/// A point takes the precision a stored one has ([`GeoPointBits`]), so the
+/// same point is equal to itself whether it was stored or written in a query.
+fn parse_wkt(text: &str) -> Option<Geometry<f64>> {
+    const CRS84: &str = "<http://www.opengis.net/def/crs/OGC/1.3/CRS84>";
+    let text = text.trim_start();
+    let text = text.strip_prefix(CRS84).unwrap_or(text);
+    match wkt::Wkt::<f64>::from_str(text).ok()?.try_into().ok()? {
+        Geometry::Point(p) => GeoPointBits::new(p.y(), p.x()).map(point),
+        shape => Some(shape),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `func` over two WKT texts.
+    fn relation(func: Function, a: &str, b: &str) -> Option<bool> {
+        let args = [a, b].map(|wkt| Expression::Const(FlakeValue::String(wkt.to_string())));
+        let batch = Batch::new(
+            Arc::from(vec![VarId(0)].into_boxed_slice()),
+            vec![vec![Binding::Unbound]],
+        )
+        .unwrap();
+        let row = batch.row_view(0).unwrap();
+        match eval_geof_relation(&func, &args, &row, None).unwrap() {
+            Some(ComparableValue::Bool(holds)) => Some(holds),
+            None => None,
+            other => panic!("a relation is true, false or no answer, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relations_follow_simple_features() {
+        use Function::{GeofSfContains, GeofSfIntersects, GeofSfWithin};
+        let donut = "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))";
+        let parts = "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((5 5, 6 5, 6 6, 5 6, 5 5)))";
+        let crs84 = "<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(2 2)";
+        let other = "<http://www.opengis.net/def/crs/EPSG/0/4326> POINT(2 2)";
+        for (func, a, b, expected) in [
+            (GeofSfContains, donut, "POINT(2 2)", Some(true)),
+            (GeofSfWithin, "POINT(2 2)", donut, Some(true)),
+            (GeofSfContains, "POINT(2 2)", donut, Some(false)),
+            // In the hole, and along the edge: touching is not containing.
+            (GeofSfContains, donut, "POINT(5 5)", Some(false)),
+            (GeofSfContains, donut, "LINESTRING(0 1, 0 9)", Some(false)),
+            (GeofSfIntersects, donut, "LINESTRING(0 1, 0 9)", Some(true)),
+            (GeofSfContains, "POINT(2 5)", "POINT(2 5)", Some(true)),
+            (GeofSfContains, parts, "POINT(5.5 5.5)", Some(true)),
+            (GeofSfContains, parts, "POINT(3 3)", Some(false)),
+            // A shape contains itself, and one sharing part of its edge.
+            (GeofSfContains, donut, donut, Some(true)),
+            (
+                GeofSfWithin,
+                "POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))",
+                donut,
+                Some(true),
+            ),
+            (GeofSfContains, donut, crs84, Some(true)),
+            (GeofSfContains, donut, other, None),
+            (GeofSfContains, donut, "not a shape", None),
+        ] {
+            assert_eq!(relation(func.clone(), a, b), expected, "{func:?} {a} {b}");
+        }
+    }
+
     use crate::binding::{Batch, Binding};
     use crate::var_registry::VarId;
-    use fluree_db_core::{GeoPointBits, Sid};
+    use fluree_db_core::Sid;
     use fluree_vocab::namespaces::OGC_GEO;
     use std::sync::Arc;
 
