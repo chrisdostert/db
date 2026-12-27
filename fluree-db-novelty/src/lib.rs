@@ -363,12 +363,16 @@ struct Segment {
     size: usize,
 }
 
+/// How many flakes a batch holds for its four orders to be sorted side by side.
+const SORT_TOGETHER: usize = 2048;
+
 impl Segment {
     /// Build a segment from a batch of flakes, sorting the four index orders.
     ///
-    /// `parallel` uses the rayon pool for each sort — worth it for the large
-    /// single-segment builds in [`Novelty::bulk_apply_commits`], not for the
-    /// small per-commit batches where the pool hand-off would dominate.
+    /// `parallel` uses the rayon pool within each sort — worth it for the large
+    /// single-segment builds in [`Novelty::bulk_apply_commits`]. A batch of
+    /// [`SORT_TOGETHER`] or more is sorted into its orders side by side either
+    /// way; in a smaller one the pool hand-off would dominate.
     fn build(flakes: Vec<Flake>, parallel: bool) -> Self {
         let n = flakes.len();
         let order_by = |index: IndexType| -> Vec<u32> {
@@ -386,10 +390,17 @@ impl Segment {
             v
         };
 
-        let spot = order_by(IndexType::Spot);
-        let psot = order_by(IndexType::Psot);
-        let post = order_by(IndexType::Post);
-        let opst = order_by(IndexType::Opst);
+        let ((spot, psot), (post, opst)) = if n < SORT_TOGETHER {
+            (
+                (order_by(IndexType::Spot), order_by(IndexType::Psot)),
+                (order_by(IndexType::Post), order_by(IndexType::Opst)),
+            )
+        } else {
+            rayon::join(
+                || rayon::join(|| order_by(IndexType::Spot), || order_by(IndexType::Psot)),
+                || rayon::join(|| order_by(IndexType::Post), || order_by(IndexType::Opst)),
+            )
+        };
 
         let mut min_t = i64::MAX;
         let mut max_t = i64::MIN;
