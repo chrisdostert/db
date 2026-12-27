@@ -24,6 +24,7 @@ use fluree_db_binary_index::dict::DictTreeReader;
 use fluree_db_binary_index::format::index_root::IndexRoot;
 use fluree_db_binary_index::format::run_record::{cmp_for_order, RunRecord, RunSortOrder};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use fluree_db_core::content_id::ContentId;
 use fluree_db_core::o_type_registry::OTypeRegistry;
 use fluree_db_core::same_t::op_order;
@@ -213,6 +214,8 @@ pub struct IncrementalNovelty {
     pub new_terms: Vec<(u32, u32, Vec<u8>)>,
     /// Per-predicate term watermarks after this window (base merged with new).
     pub term_watermarks: Vec<(u32, u32)>,
+    /// The cells of every shape the window's events hold.
+    pub shapes: ShapeCells,
     /// The graphs a commit in the window dropped. `base_root` holds nothing
     /// of them, so they merge as graphs the base never indexed.
     pub purged_graphs: Vec<fluree_db_core::GraphId>,
@@ -697,6 +700,7 @@ pub async fn resolve_incremental_commits_v6(
             fulltext_string_bytes: HashMap::new(),
             new_terms: Vec::new(),
             term_watermarks: base_term_watermarks,
+            shapes: ShapeCells::default(),
             purged_graphs,
             purged_cids,
         });
@@ -785,6 +789,34 @@ pub async fn resolve_incremental_commits_v6(
         });
     }
 
+    // The registry knows every datatype the window wrote, as a full
+    // rebuild's does: one first written since the base index has an id past
+    // the root's list, and resolved against the root's list alone it read
+    // as a custom datatype (an `xsd:int` decoded as a string id).
+    let o_type_registry = {
+        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+        let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
+            .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
+            .collect();
+        OTypeRegistry::new(&custom)
+    };
+    // 8c. The cells of the window's shapes, for the map order's rows.
+    let mut shapes = ShapeCells::new(&o_type_registry);
+    crate::run_index::shapes::cover_shapes(
+        &mut shapes,
+        &o_type_registry,
+        &chunk.records,
+        chunk.strings.forward_entries(),
+        |local| {
+            reconcile
+                .string_remap
+                .get(local as usize)
+                .copied()
+                .ok_or_else(|| format!("shape string remap miss: {local}"))
+        },
+    )
+    .map_err(|e| IncrementalResolveError::Io(io::Error::other(e)))?;
+
     // 9. Remap all V1 records in-place, then convert to V2.
     let t0 = Instant::now();
     let mut v1_records = chunk.records;
@@ -833,17 +865,6 @@ pub async fn resolve_incremental_commits_v6(
         )
         .await
         .map_err(IncrementalResolveError::Io)?
-    };
-    // The registry knows every datatype the window wrote, as a full
-    // rebuild's does: one first written since the base index has an id past
-    // the root's list, and resolved against the root's list alone it read
-    // as a custom datatype (an `xsd:int` decoded as a string id).
-    let o_type_registry = {
-        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
-        let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
-            .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
-            .collect();
-        OTypeRegistry::new(&custom)
     };
     let (new_terms, term_watermarks) = {
         let base_refs = root.term_dict.as_ref();
@@ -1088,6 +1109,7 @@ pub async fn resolve_incremental_commits_v6(
         fulltext_string_bytes,
         new_terms,
         term_watermarks,
+        shapes,
         purged_graphs,
         purged_cids,
     })

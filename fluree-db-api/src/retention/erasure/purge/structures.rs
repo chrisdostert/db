@@ -127,6 +127,7 @@ impl IndexStructure {
             total_retracts: _,
             has_annotations: _,
             has_list_meta: _,
+            map_cells: _,
             graph_drops: _,
             // Identifiers.
             namespace_codes: _,

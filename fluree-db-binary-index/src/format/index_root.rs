@@ -388,6 +388,12 @@ pub struct IndexRoot {
     /// legacy zero byte reads as "untracked" rather than "none".
     pub has_list_meta: Option<bool>,
 
+    /// Every geometry this index holds has its rows in the map order
+    /// ([`RunSortOrder::Cell`]), and a graph without that order holds none.
+    /// False on a root built before the order existed: a reader tests its
+    /// geometries one by one, and only a full rebuild gives it the order.
+    pub map_cells: bool,
+
     /// The graphs a commit at or before `index_t` dropped, ascending by g_id,
     /// with what each latest drop left. The index holds none of a dropped
     /// graph's facts from before its floor; this is what tells a reader that
@@ -804,6 +810,16 @@ impl IndexRoot {
     const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
     /// Root ends with `import_ordered_string_ids`.
     const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
+    /// Every geometry has its map rows ([`Self::map_cells`]).
+    const FLAG_EXT2_MAP_CELLS: u8 = 1 << 5;
+
+    /// The registry this root's rows were typed with.
+    pub fn o_type_registry(&self) -> fluree_db_core::o_type_registry::OTypeRegistry {
+        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+        fluree_db_core::o_type_registry::OTypeRegistry::new(
+            self.datatype_iris.get(reserved..).unwrap_or(&[]),
+        )
+    }
 
     /// How many string ids, from 0, are in the UTF-8 byte order of their
     /// strings.
@@ -1035,6 +1051,9 @@ impl IndexRoot {
         }
         buf.push(flags_ext);
         let mut flags_ext2 = 0u8;
+        if self.map_cells {
+            flags_ext2 |= Self::FLAG_EXT2_MAP_CELLS;
+        }
         if wide && self.stats_store.is_some() {
             flags_ext2 |= Self::FLAG_EXT2_HAS_STATS_STORE;
             if self.stats.as_ref().is_some_and(IndexStats::graphs_unfilled) {
@@ -1350,6 +1369,7 @@ impl IndexRoot {
         } else {
             fluree_db_core::NumBigTyping::Declared
         };
+        let map_cells = data[7] & Self::FLAG_EXT2_MAP_CELLS != 0;
         let mut pos = 8; // skip past flags_ext + reserved
         let index_t = read_i64_at(data, &mut pos)?;
         let base_t = read_i64_at(data, &mut pos)?;
@@ -1717,6 +1737,7 @@ impl IndexRoot {
             legacy_annotation_arena,
             term_dict,
             has_list_meta,
+            map_cells,
             graph_drops,
         })
     }
@@ -2097,6 +2118,7 @@ mod tests {
             legacy_annotation_arena: None,
             term_dict: None,
             has_list_meta: None,
+            map_cells: false,
             graph_drops: Vec::new(),
             ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode::default(),
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,

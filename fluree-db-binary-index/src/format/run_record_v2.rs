@@ -931,7 +931,7 @@ mod tests {
             for &order in RunSortOrder::all_build_orders() {
                 let mut wide = [0u8; ORDERED_KEY_V2_SIZE];
                 write_ordered_key_v2(order, &rec, &mut wide);
-                let narrow = narrow_base(order, &rec);
+                let narrow = narrow_base(order.base(), &rec);
                 assert_eq!(narrow.len(), ordered_key_stored_len(order, true));
                 assert_eq!(
                     ordered_key_from_stored(order, &narrow, true),

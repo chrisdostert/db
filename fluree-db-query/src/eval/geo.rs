@@ -8,8 +8,8 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::ir::{Expression, Function};
 use ::geo::{Geometry, Relate};
-use fluree_db_core::{geo, FlakeValue, GeoPointBits};
-use std::str::FromStr;
+use fluree_db_core::{geo, FlakeValue};
+use fluree_db_spatial::cells::{parse_wkt, point};
 
 use super::helpers::check_arity;
 use super::value::ComparableValue;
@@ -113,28 +113,10 @@ fn geometry(val: ComparableValue) -> Option<Geometry<f64>> {
     }
 }
 
-fn point(bits: GeoPointBits) -> Geometry<f64> {
-    ::geo::Point::new(bits.lng(), bits.lat()).into()
-}
-
-/// WKT in CRS84, GeoSPARQL's default reference system, named or not. Text in
-/// another one is no geometry here: its coordinates mean something else.
-///
-/// A point takes the precision a stored one has ([`GeoPointBits`]), so the
-/// same point is equal to itself whether it was stored or written in a query.
-fn parse_wkt(text: &str) -> Option<Geometry<f64>> {
-    const CRS84: &str = "<http://www.opengis.net/def/crs/OGC/1.3/CRS84>";
-    let text = text.trim_start();
-    let text = text.strip_prefix(CRS84).unwrap_or(text);
-    match wkt::Wkt::<f64>::from_str(text).ok()?.try_into().ok()? {
-        Geometry::Point(p) => GeoPointBits::new(p.y(), p.x()).map(point),
-        shape => Some(shape),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_core::GeoPointBits;
 
     /// `func` over two WKT texts.
     fn relation(func: Function, a: &str, b: &str) -> Option<bool> {

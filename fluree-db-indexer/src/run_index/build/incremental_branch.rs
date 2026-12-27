@@ -54,7 +54,7 @@ pub struct BranchUpdateConfig {
     pub leaf_target_rows: usize,
     /// Collect novelty ops that matched an existing base row into
     /// [`BranchUpdateMeta::matched`]. Fact identity is order-independent, so
-    /// callers running all four sort orders enable this for one order only.
+    /// callers running every sort order enable this for one order only.
     pub collect_matched: bool,
     /// History entries retention leaves out of this graph.
     pub history_drop:

@@ -168,7 +168,9 @@ impl OType {
     /// it; they type arena values by declared datatype, `NUM_BIG_INTEGER`
     /// through `NUM_BIG_NEGATIVE_INTEGER`.
     pub const NUM_BIG_OVERFLOW: Self = Self(0x800B);
-    /// Spatial (complex geometry) — `o_key` is a spatial arena handle.
+    /// A shape in the map order (`RunSortOrder::Cell`), which alone holds it:
+    /// `o_key` is a map cell the shape lies in. The fact itself has the type of
+    /// its `geo:wktLiteral` text.
     pub const SPATIAL_COMPLEX: Self = Self(0x800C);
     /// RDF 1.2 triple term — `o_key` is a triple-term dictionary handle
     /// (`(inner p_id << 32) | seq`, see `fluree_db_core::triple_term`).

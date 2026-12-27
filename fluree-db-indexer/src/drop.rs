@@ -248,6 +248,7 @@ mod tests {
             stats_store: None,
             has_annotations: false,
             has_list_meta: None,
+            map_cells: false,
             legacy_annotation_arena: None,
             term_dict: None,
             graph_drops: Vec::new(),

@@ -12,6 +12,8 @@ pub mod leaflet;
 pub mod pool_delta;
 pub mod run_record;
 pub mod run_record_v2;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shape_cells;
 pub mod stats_store;
 pub mod stats_wire;
 pub mod transitions;

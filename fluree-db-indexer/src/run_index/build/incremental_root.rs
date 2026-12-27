@@ -456,6 +456,7 @@ mod tests {
             legacy_annotation_arena: None,
             term_dict: None,
             has_list_meta: None,
+            map_cells: false,
             graph_drops: Vec::new(),
             o_type_table: IndexRoot::build_o_type_table(&[], &[]),
             ns_split_mode: NsSplitMode::default(),

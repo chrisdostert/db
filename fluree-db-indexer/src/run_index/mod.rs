@@ -16,6 +16,7 @@ pub mod build;
 pub mod numfloat_dict;
 pub mod resolve;
 pub mod runs;
+pub(crate) mod shapes;
 pub mod vocab;
 
 // ── Submodule re-exports (preserve `run_index::module::*` paths) ─────────────

@@ -60,7 +60,7 @@ pub struct FdPlan {
 /// `concurrent_orders` is the number of order merges `build_all_indexes` may
 /// run at once for this pipeline: 3 on the import path (SPOT is built
 /// separately, before the secondary orders), 4 on the remapped-rebuild path
-/// (all four orders build together).
+/// (all orders build together).
 pub fn plan_fd_usage(budget: FdBudget, worker_count: usize, concurrent_orders: usize) -> FdPlan {
     let a = budget.available();
     let order_concurrency = worker_count.clamp(1, concurrent_orders.max(1));
@@ -79,13 +79,13 @@ pub fn plan_fd_usage(budget: FdBudget, worker_count: usize, concurrent_orders: u
     }
 }
 
-/// Order-merge concurrency on the import path: PSOT/POST/OPST build in
-/// parallel after SPOT has already completed on its own.
-pub const IMPORT_CONCURRENT_ORDERS: usize = 3;
+/// Order-merge concurrency on the import path: PSOT/POST/OPST and the map order
+/// build in parallel after SPOT has already completed on its own.
+pub const IMPORT_CONCURRENT_ORDERS: usize = 4;
 
-/// Order-merge concurrency on the remapped-rebuild path: all four orders
+/// Order-merge concurrency on the remapped-rebuild path: all five orders
 /// (including SPOT) build through `build_all_indexes` together.
-pub const REBUILD_CONCURRENT_ORDERS: usize = 4;
+pub const REBUILD_CONCURRENT_ORDERS: usize = 5;
 
 #[cfg(test)]
 mod tests {
@@ -98,28 +98,28 @@ mod tests {
         assert_eq!(p.scatter_pool, 56);
         assert_eq!(p.spot_fan_in, 32);
         assert_eq!(p.worker_cap, 8);
-        assert_eq!(p.merge_fan_in_per_order, 17);
+        assert_eq!(p.merge_fan_in_per_order, 12);
 
         // S=256 with a failed raise: the historical worst case must still plan.
         let p = plan_fd_usage(FdBudget::from_soft(256), 8, IMPORT_CONCURRENT_ORDERS);
         assert_eq!(p.scatter_pool, 184);
         assert_eq!(p.spot_fan_in, 96);
         assert_eq!(p.worker_cap, 24);
-        assert_eq!(p.merge_fan_in_per_order, 60);
+        assert_eq!(p.merge_fan_in_per_order, 44);
 
         // S=1024 (AWS Lambda's fixed hard limit).
         let p = plan_fd_usage(FdBudget::from_soft(1024), 8, IMPORT_CONCURRENT_ORDERS);
         assert_eq!(p.scatter_pool, 256);
         assert_eq!(p.spot_fan_in, 480);
         assert_eq!(p.worker_cap, 120);
-        assert_eq!(p.merge_fan_in_per_order, 316);
+        assert_eq!(p.merge_fan_in_per_order, 236);
 
         // S=10240 (macOS after a successful raise).
         let p = plan_fd_usage(FdBudget::from_soft(10_240), 16, IMPORT_CONCURRENT_ORDERS);
         assert_eq!(p.scatter_pool, 256);
         assert_eq!(p.spot_fan_in, 5088);
         assert_eq!(p.worker_cap, 1272);
-        assert_eq!(p.merge_fan_in_per_order, 3388);
+        assert_eq!(p.merge_fan_in_per_order, 2540);
     }
 
     #[test]
@@ -135,16 +135,16 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_divides_by_four_concurrent_orders() {
-        // The remapped-rebuild path runs all four orders concurrently, so its
+    fn rebuild_divides_by_its_concurrent_orders() {
+        // The remapped-rebuild path runs all five orders concurrently, so its
         // per-order share must be smaller than the import path's at the same
         // budget and worker count.
         let import = plan_fd_usage(FdBudget::from_soft(256), 8, IMPORT_CONCURRENT_ORDERS);
         let rebuild = plan_fd_usage(FdBudget::from_soft(256), 8, REBUILD_CONCURRENT_ORDERS);
-        assert_eq!(rebuild.merge_fan_in_per_order, 192 / 4 - 4);
+        assert_eq!(rebuild.merge_fan_in_per_order, 192 / 5 - 4);
         assert!(rebuild.merge_fan_in_per_order < import.merge_fan_in_per_order);
-        // 4 × (fan_in + 1 cascade writer) must fit in A.
-        assert!(4 * (rebuild.merge_fan_in_per_order + 1) <= 192);
+        // 5 × (fan_in + 1 cascade writer) must fit in A.
+        assert!(5 * (rebuild.merge_fan_in_per_order + 1) <= 192);
     }
 
     #[test]

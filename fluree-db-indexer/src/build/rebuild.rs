@@ -592,6 +592,8 @@ where
                 fluree_db_core::o_type_registry::OTypeRegistry::new(&custom)
             };
             let mut term_builder = fluree_db_binary_index::dict::TermDictBuilder::new();
+            let mut shapes =
+                fluree_db_binary_index::format::shape_cells::ShapeCells::new(&term_registry);
 
             let (subject_merge, subject_remaps) =
                 run_index::dict_merge::merge_subject_dicts(&subject_dicts);
@@ -688,6 +690,20 @@ where
             for (ci, records) in chunk_records.iter_mut().enumerate() {
                 let s_remap = &subject_remaps[ci];
                 let str_remap = &string_remaps[ci];
+
+                crate::run_index::shapes::cover_shapes(
+                    &mut shapes,
+                    &term_registry,
+                    records,
+                    string_dicts[ci].forward_entries(),
+                    |local| {
+                        str_remap
+                            .get(local as usize)
+                            .copied()
+                            .ok_or_else(|| format!("shape string remap miss: {local}"))
+                    },
+                )
+                .map_err(|e| IndexerError::StorageWrite(format!("chunk {ci}: {e}")))?;
 
                 // Remap chunk-local IDs → global IDs in-place.
                 for record in records.iter_mut() {
@@ -822,6 +838,7 @@ where
                     types_map_path: Some(types_path),
                     duplicates_removed: 0,
                     term_table: None,
+                    shapes: None,
                     graph_events,
                 });
             }
@@ -862,6 +879,7 @@ where
                         types_map_path: None,
                         duplicates_removed: 0,
                         term_table: None,
+                        shapes: None,
                         graph_events: Vec::new(),
                     });
                 } else {
@@ -1043,6 +1061,8 @@ where
                 "V3 rebuild: building indexes for all graphs"
             );
 
+            let shapes = std::sync::Arc::new(shapes);
+
             // Phase D-V3: Build FLI3/FBR3 per graph from globally-remapped .fsc files.
             // Each graph gets its own run dir and build call, then results are merged.
             let mut merged_order_results: Vec<(
@@ -1097,6 +1117,7 @@ where
                 let v3_result = crate::build_indexes_from_remapped_commits(
                     &sorted_commit_infos,
                     &registry,
+                    &shapes,
                     &v3_config,
                 )
                 .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;

@@ -443,15 +443,17 @@ impl RunSortOrder {
         }
     }
 
-    /// All orders that should be built during index generation.
+    /// All orders that should be built during index generation. The map order
+    /// (last) has rows only for a graph's geometries; the others each hold
+    /// every fact.
     pub fn all_build_orders() -> &'static [RunSortOrder] {
-        &[Self::Spot, Self::Psot, Self::Post, Self::Opst]
+        &[Self::Spot, Self::Psot, Self::Post, Self::Opst, Self::Cell]
     }
 
     /// Secondary orders (all except SPOT). Used when SPOT is built separately
     /// from sorted commit files via streaming k-way merge.
     pub fn secondary_orders() -> &'static [RunSortOrder] {
-        &[Self::Psot, Self::Post, Self::Opst]
+        &[Self::Psot, Self::Post, Self::Opst, Self::Cell]
     }
 
     /// Orders of the pooled tree.
@@ -462,13 +464,28 @@ impl RunSortOrder {
             Self::PsotG,
             Self::PostG,
             Self::OpstG,
+            Self::CellG,
         ]
     }
 
     /// Pooled orders built from run files. `Gspo` comes from the
     /// `(g_id, SPOT)`-sorted commit files, as `Spot` does for a single graph.
     pub fn pool_secondary_orders() -> &'static [RunSortOrder] {
-        &[Self::SpotG, Self::PsotG, Self::PostG, Self::OpstG]
+        &[
+            Self::SpotG,
+            Self::PsotG,
+            Self::PostG,
+            Self::OpstG,
+            Self::CellG,
+        ]
+    }
+
+    /// Whether this is the map order: rows derived from the geometry facts
+    /// (`shape_cells`), so a graph with none has no tree for it, and it is
+    /// never a place to read facts from.
+    #[inline]
+    pub fn is_map(self) -> bool {
+        matches!(self, Self::Cell | Self::CellG)
     }
 
     /// Whether this order belongs to the pooled tree (rows carry `g_id`).
@@ -850,9 +867,9 @@ mod tests {
     fn pooled_orders_map_to_their_base() {
         for &o in RunSortOrder::all_build_orders() {
             assert!(!o.is_pooled());
-            assert_eq!(o.base(), o);
             assert!(o.pooled().is_pooled());
-            assert_eq!(o.pooled().base(), o);
+            assert_eq!(o.pooled().base(), o.base());
+            assert_eq!(o.base() == o, !o.is_map());
         }
         for &o in RunSortOrder::pool_build_orders() {
             assert!(o.is_pooled());
@@ -887,11 +904,12 @@ mod tests {
     #[test]
     fn test_all_build_orders() {
         let orders = RunSortOrder::all_build_orders();
-        assert_eq!(orders.len(), 4);
+        assert_eq!(orders.len(), 5);
         assert_eq!(orders[0], RunSortOrder::Spot);
         assert_eq!(orders[1], RunSortOrder::Psot);
         assert_eq!(orders[2], RunSortOrder::Post);
         assert_eq!(orders[3], RunSortOrder::Opst);
+        assert_eq!(orders[4], RunSortOrder::Cell);
     }
 
     // ---- PSOT comparator tests ----

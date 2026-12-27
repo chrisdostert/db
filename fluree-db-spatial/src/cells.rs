@@ -114,6 +114,26 @@ fn gather(mut n: u64) -> u64 {
     (n | n >> 16) & 0x0000_0000_FFFF_FFFF
 }
 
+/// A stored point as a geometry.
+pub fn point(bits: GeoPointBits) -> Geometry<f64> {
+    geo::Point::new(bits.lng(), bits.lat()).into()
+}
+
+/// WKT in CRS84, GeoSPARQL's default reference system, named or not. Text in
+/// another one is no geometry here: its coordinates mean something else.
+///
+/// A point takes the precision a stored one has ([`GeoPointBits`]), so the
+/// same point is equal to itself whether it was stored or written in a query.
+pub fn parse_wkt(text: &str) -> Option<Geometry<f64>> {
+    const CRS84: &str = "<http://www.opengis.net/def/crs/OGC/1.3/CRS84>";
+    let text = text.trim_start();
+    let text = text.strip_prefix(CRS84).unwrap_or(text);
+    match text.parse::<wkt::Wkt<f64>>().ok()?.try_into().ok()? {
+        Geometry::Point(p) => GeoPointBits::new(p.y(), p.x()).map(point),
+        shape => Some(shape),
+    }
+}
+
 /// A cell of a shape's covering.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Covered {

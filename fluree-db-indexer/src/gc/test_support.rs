@@ -89,6 +89,7 @@ pub(crate) fn fir6_with_named_graph_for(
         legacy_annotation_arena: None,
         term_dict: None,
         has_list_meta: None,
+        map_cells: false,
         decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
         num_big_typing: fluree_db_core::NumBigTyping::Declared,
         graph_drops: Vec::new(),
