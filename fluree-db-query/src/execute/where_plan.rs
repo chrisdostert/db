@@ -3237,7 +3237,8 @@ pub fn build_where_operators_seeded_with_needed(
                         inner_patterns.clone(),
                         stats.clone(),
                         inner_planning,
-                    );
+                    )
+                    .with_downstream(augmented_ref);
                     operator = Some(Box::new(
                         OptionalOperator::with_builder(child, required_schema, Box::new(builder))
                             .with_out_schema(augmented_ref),

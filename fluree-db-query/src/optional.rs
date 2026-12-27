@@ -1481,6 +1481,8 @@ pub struct PlanTreeOptionalBuilder {
     optional_schema: Arc<[VarId]>,
     /// Variables only in optional (not in required)
     optional_only_vars: Vec<VarId>,
+    /// What later operators read, when known: the batched lane holds no other.
+    downstream: Option<Vec<VarId>>,
     /// Shared variables that need unification checks
     unify_instructions: Vec<UnifyInstruction>,
     /// Indices of shared variables in the required schema (for poisoned check)
@@ -1574,6 +1576,7 @@ impl PlanTreeOptionalBuilder {
             inner_patterns,
             optional_schema,
             optional_only_vars,
+            downstream: None,
             unify_instructions,
             shared_var_indices,
             inner_bindable_vars,
@@ -1581,6 +1584,12 @@ impl PlanTreeOptionalBuilder {
             stats,
             planning,
         }
+    }
+
+    /// `downstream` is what later operators read, when known.
+    pub fn with_downstream(mut self, downstream: Option<&[VarId]>) -> Self {
+        self.downstream = downstream.map(<[VarId]>::to_vec);
+        self
     }
 
     /// Check if any shared variable binding is Poisoned
@@ -1846,6 +1855,14 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
         // Build the inner subplan ONCE seeded by the distinct subject-driving
         // tuples; object-only correlation vars stay unbound so the inner
         // produces them subject-first.
+        let is_read = |v: &VarId| self.downstream.as_ref().is_none_or(|read| read.contains(v));
+        let read: Vec<VarId> = self
+            .optional_only_vars
+            .iter()
+            .filter(|v| is_read(v))
+            .chain(&corr_vars)
+            .copied()
+            .collect();
         let seed_schema: Arc<[VarId]> = Arc::from(seed_vars.clone().into_boxed_slice());
         let seed = MaterializedSeedOperator::new(seed_schema, seed_rows, ctx.batch_size)?;
         let mut inner = crate::analyze::adopt(
@@ -1853,14 +1870,14 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
                 Some(Box::new(seed)),
                 &self.inner_patterns,
                 self.stats.clone(),
-                None,
+                Some(&read),
                 &self.planning,
             )?,
             1,
         );
 
         // The inner output must expose every correlation var (for partitioning)
-        // and every optional-only var (for combine). If emission pruning dropped
+        // and every optional-only var that is read (for combine). If emission pruning dropped
         // one, fall back to the per-row path rather than mis-partition.
         let inner_schema = inner.schema().to_vec();
         let mut out_corr_cols: Vec<usize> = Vec::with_capacity(corr_vars.len());
@@ -1870,10 +1887,12 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
                 None => return Ok(None),
             }
         }
-        let mut out_opt_cols: Vec<usize> = Vec::with_capacity(self.optional_only_vars.len());
+        let mut out_opt_cols: Vec<Option<usize>> =
+            Vec::with_capacity(self.optional_only_vars.len());
         for v in &self.optional_only_vars {
             match inner_schema.iter().position(|x| x == v) {
-                Some(c) => out_opt_cols.push(c),
+                _ if !is_read(v) => out_opt_cols.push(None),
+                Some(c) => out_opt_cols.push(Some(c)),
                 None => return Ok(None),
             }
         }
@@ -1907,7 +1926,7 @@ impl OptionalBuilder for PlanTreeOptionalBuilder {
                     .try_collect_vec()?;
                 let projected: Vec<Binding> = out_opt_cols
                     .iter()
-                    .map(|&c| batch.get_by_col(r, c).clone())
+                    .map(|c| c.map_or(Binding::Unbound, |c| batch.get_by_col(r, c).clone()))
                     .collect();
                 buckets.entry(key).or_default().push(projected);
             }
@@ -2062,6 +2081,8 @@ fn inner_pattern_is_hash_join_safe(p: &Pattern) -> bool {
         // ~25ms/row of replanning that turned a 21k-row UNWIND reindex query
         // into minutes of CPU.
         Pattern::TermComponents(_) => true,
+        // A map search reads the row's geometry alone, which seeds it.
+        Pattern::MapSearch(_) => true,
         // The expansion's existence check on the base edge: like a triple, it
         // reads only the row's own bindings.
         Pattern::Exists(inner) => inner.iter().all(|p| matches!(p, Pattern::Triple(_))),

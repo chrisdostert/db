@@ -140,7 +140,7 @@ impl Numbers {
         let less = self.one_of(&["<", "<="]);
         let fact = format!("?s ex:{property} ?x .");
         let kind = self.below(4);
-        match self.below(11) {
+        match self.below(14) {
             0 | 1 => format!("{fact} FILTER(geof:{relation}(?x, {place}){{}})"),
             2 | 3 => format!("{fact} FILTER(geof:{relation}({place}, ?x){{}})"),
             4 => format!("{fact} FILTER(geof:distance(?x, {center}) {less} {radius}{{}})"),
@@ -163,6 +163,15 @@ impl Numbers {
             ),
             9 => format!(
                 "?s ex:kind ex:k{kind} OPTIONAL {{ {fact} FILTER(geof:{relation}(?x, {place}){{}}) }}"
+            ),
+            // An OPTIONAL that looks around what is bound before it, or is not.
+            10 | 11 => format!(
+                "?s ex:kind ex:k{kind} . ?s ex:{property} ?x \
+                 OPTIONAL {{ ?q ex:area ?y FILTER(geof:{relation}(?y, ?x){{}}) }}"
+            ),
+            12 => format!(
+                "?s ex:kind ex:k{kind} OPTIONAL {{ ?s ex:at ?x }} \
+                 OPTIONAL {{ ?q ex:area ?y . ?q ex:kind ?k FILTER(geof:{relation}(?y, ?x){{}}) }}"
             ),
             _ => format!(
                 "?s ex:kind ex:k{kind} FILTER NOT EXISTS {{ {fact} \

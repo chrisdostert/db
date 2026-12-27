@@ -34,7 +34,7 @@ where
     F: Fn(&str) -> Option<Sid>,
 {
     let mut found = Found::default();
-    let patterns = rewrite_scope(patterns, encode_iri, indexes, None, &mut found);
+    let patterns = rewrite_scope(patterns, encode_iri, indexes, None, &[], &mut found);
     if found.shape {
         let outcome = if found.rewritten {
             FastPathOutcome::Proceed
@@ -58,29 +58,43 @@ fn rewrite_scope<F>(
     encode_iri: &F,
     indexes: &dyn Fn(Option<&GraphName>) -> Option<Vec<MapIndex>>,
     scope: Option<&GraphName>,
+    outer: &[VarId],
     found: &mut Found,
 ) -> Vec<Pattern>
 where
     F: Fn(&str) -> Option<Sid>,
 {
     // Nested scopes first. A Service block reads a remote endpoint, which has
-    // no index here, and a Subquery is planned on its own.
+    // no index here, and a Subquery is planned on its own. An OPTIONAL's own
+    // filters read what the patterns before it bind (SPARQL 1.1 §18.2.2.6), so
+    // its search can look around those.
+    let mut before: Vec<VarId> = Vec::new();
     let mut patterns: Vec<Pattern> = patterns
         .into_iter()
-        .map(|p| match p {
-            Pattern::Service(_) | Pattern::Subquery(_) => p,
-            Pattern::Graph { name, patterns } => {
-                let patterns = rewrite_scope(patterns, encode_iri, indexes, Some(&name), found);
-                Pattern::Graph { name, patterns }
-            }
-            other => other
-                .map_subpatterns(&mut |xs| rewrite_scope(xs, encode_iri, indexes, scope, found)),
+        .map(|p| {
+            let produced = p.produced_vars();
+            let p = match p {
+                Pattern::Service(_) | Pattern::Subquery(_) => p,
+                Pattern::Graph { name, patterns } => {
+                    let patterns =
+                        rewrite_scope(patterns, encode_iri, indexes, Some(&name), &[], found);
+                    Pattern::Graph { name, patterns }
+                }
+                Pattern::Optional(inner) => Pattern::Optional(rewrite_scope(
+                    inner, encode_iri, indexes, scope, &before, found,
+                )),
+                other => other.map_subpatterns(&mut |xs| {
+                    rewrite_scope(xs, encode_iri, indexes, scope, &[], found)
+                }),
+            };
+            before.extend(produced);
+            p
         })
         .collect();
 
     let mut read = None;
     while let Some(mut search) =
-        (0..patterns.len()).find_map(|i| search_at(&patterns, i, encode_iri))
+        (0..patterns.len()).find_map(|i| search_at(&patterns, i, outer, encode_iri))
     {
         found.shape = true;
         let Some(read) = read.get_or_insert_with(|| indexes(scope)) else {
@@ -123,7 +137,12 @@ impl Search {
 }
 
 /// The search one of the tests of the filter at `filter` makes, if any does.
-fn search_at<F>(patterns: &[Pattern], filter: usize, encode_iri: &F) -> Option<Search>
+fn search_at<F>(
+    patterns: &[Pattern],
+    filter: usize,
+    outer: &[VarId],
+    encode_iri: &F,
+) -> Option<Search>
 where
     F: Fn(&str) -> Option<Sid>,
 {
@@ -150,6 +169,7 @@ where
                     &args[place],
                     &test,
                     skip,
+                    outer,
                     encode_iri,
                 )
             })
@@ -250,13 +270,15 @@ fn number(expr: &Expression) -> Option<f64> {
     }
 }
 
-/// The search that finds `shape` by a triple of its own, given `place`.
+/// The search that finds `shape` by a triple of its own, given `place`, which
+/// `outer` may bind. A shape it binds is joined with, not searched for.
 fn search_of<F>(
     patterns: &[Pattern],
     shape: &Expression,
     place: &Expression,
     test: &MapTest,
     skip: [Option<usize>; 2],
+    outer: &[VarId],
     encode_iri: &F,
 ) -> Option<(usize, MapSearchPattern)>
 where
@@ -298,7 +320,7 @@ where
             Expression::Var(v) => {
                 v != shape_var
                     && v != subject_var
-                    && others(triple).any(|p| p.produced_vars().contains(v))
+                    && (outer.contains(v) || others(triple).any(|p| p.produced_vars().contains(v)))
             }
             _ => false,
         };
@@ -310,7 +332,7 @@ where
             }
             _ => p.referenced_vars().contains(shape_var),
         });
-        (place_bound && !joined).then(|| {
+        (place_bound && !joined && !outer.contains(shape_var)).then(|| {
             (
                 triple,
                 MapSearchPattern {

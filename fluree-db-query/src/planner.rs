@@ -2789,6 +2789,26 @@ fn reorder_greedy(
         }
     }
 
+    // A map search joins what it finds to where it looks, so what binds where
+    // anchors the group: seeded from the class of what is found instead (`?c a
+    // :County`, say), the group pairs each of that class with each place.
+    let mut around: HashSet<VarId> = patterns
+        .iter()
+        .filter_map(|p| match p {
+            Pattern::MapSearch(search) => Some(search.required_input_vars()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    while let Some(p) = patterns.iter().find(|p| {
+        matches!(p, Pattern::Triple(_))
+            && pattern_shares_variables(p, &around)
+            && !p.produced_vars().iter().all(|v| around.contains(v))
+    }) {
+        around.extend(p.produced_vars());
+    }
+    seed_anchor_vars.extend(around);
+
     let barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
 
     // Classify each pattern by its cardinality category.
@@ -3954,6 +3974,45 @@ mod tests {
         };
         assert!(matches!(first(1.0), Pattern::MapSearch(_)));
         assert!(matches!(first(1e6), Pattern::Triple(_)));
+    }
+
+    /// Which county each airport is in starts from the airports, however few
+    /// the counties: the search joins the two, and nothing else does.
+    #[test]
+    fn a_map_search_starts_from_where_it_looks() {
+        let (airport, at, county, line) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let class = |v, name| {
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(v),
+                Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                Term::Sid(Sid::new(100, name)),
+            ))
+        };
+        let located = triple(airport, "location", at);
+        let search = Pattern::MapSearch(crate::ir::MapSearchPattern {
+            predicate: Sid::new(100, "boundary"),
+            subject_var: county,
+            shape_var: line,
+            place: Expression::Var(at),
+            test: crate::ir::MapTest::Relates {
+                relation: crate::ir::Function::GeofSfContains,
+                shape_first: true,
+            },
+            rows: 4.0,
+        });
+        let ordered = reorder_patterns(
+            &[
+                class(county, "County"),
+                search,
+                class(airport, "Airport"),
+                located,
+            ],
+            None,
+            &HashSet::new(),
+        );
+        let place = |v| ordered.iter().position(|p| p.produced_vars().contains(&v));
+        assert_eq!(place(airport), Some(0), "{ordered:?}");
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
     }
 
     /// #1924: the triple after the OPTIONAL shares `?org`, which nothing before
