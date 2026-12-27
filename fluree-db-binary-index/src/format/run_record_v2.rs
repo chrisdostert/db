@@ -419,6 +419,8 @@ pub fn cmp_v2_for_order(order: RunSortOrder) -> fn(&RunRecordV2, &RunRecordV2) -
         RunSortOrder::PsotG => cmp_v2_psot_g,
         RunSortOrder::PostG => cmp_v2_post_g,
         RunSortOrder::OpstG => cmp_v2_opst_g,
+        RunSortOrder::Cell => cmp_v2_post,
+        RunSortOrder::CellG => cmp_v2_post_g,
     }
 }
 
@@ -599,7 +601,7 @@ pub fn write_ordered_key_v2(
             buf[30..34].copy_from_slice(&g);
         }
         o => {
-            write_base_key(o, rec, &mut buf[0..30]);
+            write_base_key(o.base(), rec, &mut buf[0..30]);
             buf[30..34].fill(0);
         }
     }
@@ -635,7 +637,7 @@ fn read_stored_key(order: RunSortOrder, buf: &[u8], narrow: bool) -> RunRecordV2
             rec.g_id = g_at(base);
             rec
         }
-        o => read_base_key(o, &buf[0..base], narrow),
+        o => read_base_key(o.base(), &buf[0..base], narrow),
     }
 }
 

@@ -470,13 +470,15 @@ impl BinaryFilter {
                 SortField::OKey,
                 SortField::OI,
             ],
-            RunSortOrder::Post | RunSortOrder::PostG => &[
-                SortField::P,
-                SortField::OType,
-                SortField::OKey,
-                SortField::OI,
-                SortField::S,
-            ],
+            RunSortOrder::Post | RunSortOrder::PostG | RunSortOrder::Cell | RunSortOrder::CellG => {
+                &[
+                    SortField::P,
+                    SortField::OType,
+                    SortField::OKey,
+                    SortField::OI,
+                    SortField::S,
+                ]
+            }
             RunSortOrder::Opst | RunSortOrder::OpstG => &[
                 SortField::OType,
                 SortField::OKey,

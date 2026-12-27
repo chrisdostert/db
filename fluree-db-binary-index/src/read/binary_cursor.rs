@@ -971,10 +971,12 @@ fn leading_bound_range(
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
             .into_range(),
         // POST: (p_id, o_type, o_key, o_i, s_id)
-        RunSortOrder::Post | RunSortOrder::PostG => cascade(full, &batch.p_id, filter.p_id)
-            .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
-            .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
-            .into_range(),
+        RunSortOrder::Post | RunSortOrder::PostG | RunSortOrder::Cell | RunSortOrder::CellG => {
+            cascade(full, &batch.p_id, filter.p_id)
+                .and_then(|r| cascade(r, &batch.o_type, filter.o_type))
+                .and_then(|r| cascade(r, &batch.o_key, filter.o_key))
+                .into_range()
+        }
         // OPST: (o_type, o_key, o_i, p_id, s_id)
         RunSortOrder::Opst | RunSortOrder::OpstG => cascade(full, &batch.o_type, filter.o_type)
             .and_then(|r| cascade(r, &batch.o_key, filter.o_key))

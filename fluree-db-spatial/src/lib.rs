@@ -59,6 +59,7 @@ pub mod error;
 
 mod builder;
 mod cell_index;
+pub mod cells;
 pub mod covering;
 pub(crate) mod dedup;
 pub mod geometry;

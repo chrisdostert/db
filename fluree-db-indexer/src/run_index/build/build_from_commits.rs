@@ -1463,7 +1463,7 @@ pub fn build_indexes_from_commits(
     // Total rows from the POST result (canonical count — avoids double-counting).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| o.base() == RunSortOrder::Post)
+        .find(|(o, _)| matches!(o, RunSortOrder::Post | RunSortOrder::PostG))
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results
@@ -1996,7 +1996,7 @@ pub fn build_indexes_from_remapped_commits(
     // Total rows from the POST result (canonical count).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| o.base() == RunSortOrder::Post)
+        .find(|(o, _)| matches!(o, RunSortOrder::Post | RunSortOrder::PostG))
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results

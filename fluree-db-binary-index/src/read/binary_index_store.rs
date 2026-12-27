@@ -1294,7 +1294,7 @@ impl BinaryIndexStore {
     pub fn pooled_order_for(order: RunSortOrder) -> RunSortOrder {
         match order.base() {
             RunSortOrder::Spot | RunSortOrder::Psot => RunSortOrder::Gspo,
-            base => base.pooled(),
+            _ => order.pooled(),
         }
     }
 
