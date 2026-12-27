@@ -285,3 +285,65 @@ async fn a_search_of_the_map_gives_what_the_filter_does() {
         .await;
     }
 }
+
+/// What a place spreads over is where a real share of it lies: a neighbour
+/// it only borders, or whose edge another map draws a hair apart, is none.
+#[tokio::test]
+async fn a_place_is_in_what_holds_a_share_of_it() {
+    const LEDGER: &str = "it/map-share:main";
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .without_indexing()
+        .without_ledger_caching()
+        .build()
+        .unwrap();
+    fluree.create_ledger(LEDGER).await.unwrap();
+    let area = |name: &str, kind: &str, [x0, y0, x1, y1]: [f64; 4]| {
+        format!(
+            "ex:{name} a ex:{kind} ; ex:area \"POLYGON(({x0} {y0}, {x1} {y0}, {x1} {y1}, {x0} {y1}, {x0} {y0}))\"^^geo:wktLiteral . "
+        )
+    };
+    let data = [
+        area("west", "County", [0.0, 0.0, 1.0, 1.0]),
+        area("east", "County", [1.0, 0.0, 2.0, 1.0]),
+        area("far", "County", [5.0, 5.0, 6.0, 6.0]),
+        area("inside", "City", [0.2, 0.2, 0.4, 0.4]),
+        area("borders", "City", [0.8, 0.2, 1.0, 0.4]),
+        area("sliver", "City", [0.8, 0.6, 1.0001, 0.8]),
+        area("spreads", "City", [0.9, 0.4, 1.2, 0.5]),
+    ];
+    update(
+        &fluree,
+        LEDGER,
+        &format!("INSERT DATA {{ {} }}", data.concat()),
+    )
+    .await;
+    let meet = "?city a ex:City ; ex:area ?c . ?county a ex:County ; ex:area ?k . FILTER(geof:sfIntersects(?k, ?c)) ";
+    let nested = format!(
+        "{meet} FILTER(geof:metricArea(geof:intersection(?c, ?k)) > 0.01 * geof:metricArea(?c))"
+    );
+    let bound = format!(
+        "{meet} BIND(geof:intersection(?c, ?k) AS ?both) FILTER(geof:metricArea(?both) > 0.01 * geof:metricArea(?c))"
+    );
+    let expected = serde_json::json!([
+        ["ex:borders", "ex:west"],
+        ["ex:inside", "ex:west"],
+        ["ex:sliver", "ex:west"],
+        ["ex:spreads", "ex:east"],
+        ["ex:spreads", "ex:west"]
+    ]);
+    for when in ["written", "indexed"] {
+        let db = GraphDb::from_ledger_state(&fluree.ledger(LEDGER).await.unwrap());
+        let touching = rows(&fluree, &db, "?city ?county", meet).await;
+        assert_eq!(
+            touching.len(),
+            7,
+            "{when}: touching counts too: {touching:?}"
+        );
+        for patterns in [&nested, &bound] {
+            let found = rows(&fluree, &db, "?city ?county", patterns).await;
+            assert_eq!(serde_json::json!(found), expected, "{when}: {patterns}");
+        }
+        rebuild_and_publish_index(&fluree, LEDGER).await;
+    }
+}

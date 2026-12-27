@@ -1258,6 +1258,10 @@ pub enum Function {
     GeofSfWithin,
     /// `geof:sfIntersects`: the geometries share a point.
     GeofSfIntersects,
+    /// `geof:intersection`: what two geometries share.
+    GeofIntersection,
+    /// `geof:metricArea`: a geometry's area, in square meters.
+    GeofMetricArea,
 
     // =========================================================================
     // Fulltext scoring functions
@@ -1468,6 +1472,8 @@ impl Function {
             | Function::GeofSfContains
             | Function::GeofSfWithin
             | Function::GeofSfIntersects
+            | Function::GeofIntersection
+            | Function::GeofMetricArea
             | Function::Bound
             | Function::If
             | Function::Coalesce

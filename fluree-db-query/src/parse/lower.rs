@@ -2035,6 +2035,12 @@ fn lower_function_name(name: &str) -> Function {
         "geof:sfintersects" | "http://www.opengis.net/def/function/geosparql/sfintersects" => {
             Function::GeofSfIntersects
         }
+        "geof:intersection" | "http://www.opengis.net/def/function/geosparql/intersection" => {
+            Function::GeofIntersection
+        }
+        "geof:metricarea" | "http://www.opengis.net/def/function/geosparql/metricarea" => {
+            Function::GeofMetricArea
+        }
         // Fulltext scoring
         "fulltext" | "full_text" => Function::Fulltext,
         // List values & generators (drive UNWIND; also usable in BIND/SELECT)

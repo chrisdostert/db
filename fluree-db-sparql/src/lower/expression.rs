@@ -391,6 +391,12 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     "http://www.opengis.net/def/function/geosparql/sfIntersects" => {
                         Function::GeofSfIntersects
                     }
+                    "http://www.opengis.net/def/function/geosparql/intersection" => {
+                        Function::GeofIntersection
+                    }
+                    "http://www.opengis.net/def/function/geosparql/metricArea" => {
+                        Function::GeofMetricArea
+                    }
                     FULLTEXT_FUNCTION => Function::Fulltext,
                     // XSD datatype constructor (cast) functions — W3C SPARQL 1.1 §17.5
                     xsd::BOOLEAN => Function::XsdBoolean,

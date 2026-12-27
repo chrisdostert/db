@@ -181,6 +181,12 @@ impl Function {
                 }
                 geo::eval_geof_relation(self, args, row, ctx)
             }
+            Function::GeofIntersection | Function::GeofMetricArea => {
+                if let Some(ctx) = ctx {
+                    ctx.tracker.consume_fuel(5)?;
+                }
+                geo::eval_geof_shape(self, args, row, ctx)
+            }
 
             // Fulltext scoring — 5 micro-fuel (touches multiple corpus stats per match)
             Function::Fulltext => {

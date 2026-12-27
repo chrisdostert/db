@@ -10,6 +10,7 @@ repository.workspace = true
 fluree-db-core = { path = "../fluree-db-core", default-features = false }
 geo = "0.29"
 geo-types = "0.7"
+rstar = "0.12"
 wkt = { version = "0.11", features = ["geo-types"] }
 
 [lints]

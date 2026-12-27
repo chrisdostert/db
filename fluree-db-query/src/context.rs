@@ -595,6 +595,9 @@ pub struct ExecutionContext<'a> {
     /// Per-query memo for `STR()` of late-materialized subjects — see
     /// [`SubjectIriCache`].
     pub subject_iri_cache: SubjectIriCache,
+    /// The shapes the query read last — see
+    /// [`ShapeCache`](crate::eval::geo::ShapeCache).
+    pub shape_cache: crate::eval::geo::ShapeCache,
     /// [`Self::term_view`], built once for the callers that decode a value at
     /// a time ([`Self::with_term_view`]): under a union, building it walks
     /// the dataset and its members. Kept with the store and dictionary
@@ -848,6 +851,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -913,6 +917,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -982,6 +987,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1044,6 +1050,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1105,6 +1112,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1168,6 +1176,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -2450,6 +2459,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: self.const_sid_cache.clone(),
             lang_tag_cache: self.lang_tag_cache.clone(),
             subject_iri_cache: self.subject_iri_cache.clone(),
+            shape_cache: self.shape_cache.clone(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
@@ -2577,6 +2587,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             // The R2RML parent-lookup memo, by contrast, is SAFE to share here
             // (F19): its key carries `graph_source_id` + `as_of_t`

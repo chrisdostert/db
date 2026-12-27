@@ -209,6 +209,8 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::GeofSfContains
         | Function::GeofSfWithin
         | Function::GeofSfIntersects
+        | Function::GeofIntersection
+        | Function::GeofMetricArea
         | Function::Fulltext
         | Function::Bound
         | Function::If

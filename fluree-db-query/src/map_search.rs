@@ -16,12 +16,12 @@ use crate::binding::{Batch, Binding};
 use crate::context::{ExecutionContext, WellKnownDatatypes};
 use crate::dict_overlay::DictOverlay;
 use crate::error::{QueryError, Result};
-use crate::eval::geo::{as_point, distance, geometry_of, relates};
+use crate::eval::geo::{distance, geometry_of, relates};
 use crate::eval::iter::EmptyRow;
 use crate::fast_path_common::{cached_ops_entry, translate_predicate_overlay, SharedOverlayOps};
 use crate::ir::{Function, MapSearchPattern, MapTest};
 use crate::operator::{
-    compute_trimmed_vars, effective_schema, trim_batch, BoxedOperator, Operator, OperatorState,
+    compute_trimmed_vars, effective_schema, BoxedOperator, Operator, OperatorState,
 };
 use crate::search_readability::{all_facts_readable, fact_readable};
 use crate::var_registry::VarId;
@@ -40,8 +40,9 @@ use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{FlakeValue, GeoPointBits, GraphId, Sid};
-use fluree_db_spatial::cells::{cells_near, cover, parse_wkt, point, Cell};
-use geo::{CoordsIter, Geometry};
+use fluree_db_spatial::cells::{cells_near, cover, Cell};
+use fluree_db_spatial::shape::Shape;
+use geo::CoordsIter;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
@@ -51,6 +52,10 @@ use std::sync::{Arc, OnceLock};
 
 /// Rows to find before a batch is given out.
 const BATCH_ROWS: usize = 1024;
+
+/// The shapes' text a batch holds at most, but for its last: a boundary may
+/// take megabytes, and each row has its own copy.
+const BATCH_BYTES: usize = 32 << 20;
 
 pub struct MapSearchOperator {
     child: BoxedOperator,
@@ -115,14 +120,19 @@ struct Work {
     wanted: Wanted,
     reads: VecDeque<Read>,
     cursor: Option<(BinaryCursor, Read)>,
+    /// What was read and is still to be tested and bound, by shape.
+    hits: VecDeque<Hit>,
     /// The shapes met, each with its place: one has a row per cell.
     seen: FxHashSet<(u32, u64, u64)>,
 }
 
 /// The geometry one row of the child is searched for.
+#[derive(Clone)]
 struct Place {
     row: usize,
-    shape: Arc<Geometry<f64>>,
+    /// The one geometry of all rows. Those of a batch's own rows would be
+    /// hundreds of megabytes, and are read as they are tested.
+    shape: Option<Arc<Shape>>,
     point: Option<GeoPointBits>,
 }
 
@@ -197,11 +207,19 @@ impl MapSearchOperator {
         }
     }
 
-    /// Whether the geometry `shape` passes against `place`, and its distance.
-    fn passes(&self, shape: &Geometry<f64>, place: &Place) -> Result<Option<f64>> {
+    /// Whether the geometry `shape` passes against a place of `work`, and its
+    /// distance.
+    fn passes(
+        &self,
+        shape: &Shape,
+        work: &Work,
+        place: u32,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Option<f64>> {
+        let place = &work.places[place as usize];
         match &self.pattern.test {
             MapTest::Near { meters, closed, .. } => {
-                let (Some(a), Some(b)) = (as_point(shape), place.point) else {
+                let (Some(a), Some(b)) = (shape.as_point(), place.point) else {
                     return Ok(None);
                 };
                 let away = distance(a, b);
@@ -211,10 +229,17 @@ impl MapSearchOperator {
                 relation,
                 shape_first,
             } => {
-                let place = &*place.shape;
+                let place = match &place.shape {
+                    Some(shape) => Arc::clone(shape),
+                    None => {
+                        let view = work.input.row_view(place.row).expect("a row of the batch");
+                        geometry_of(&self.pattern.place, &view, Some(ctx))?
+                            .expect("the geometry the search was planned with")
+                    }
+                };
                 let (a, b) = match shape_first {
-                    true => (shape, place),
-                    false => (place, shape),
+                    true => (shape, &*place),
+                    false => (&*place, shape),
                 };
                 Ok(relates(relation, a, b)?.then_some(0.0))
             }
@@ -223,36 +248,40 @@ impl MapSearchOperator {
 
     /// What to read for a batch of the child's rows.
     fn plan(&self, source: &Source, input: Batch, ctx: &ExecutionContext<'_>) -> Result<Work> {
-        let mut places = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
         let mut wanted = Wanted::default();
         // One geometry for all rows is worked out once.
         let constant = self.pattern.place.referenced_vars().is_empty();
         let mut cells = Vec::new();
         for row in 0..input.len() {
-            let view = input.row_view(row).expect("a row of the batch");
-            if !constant || row == 0 {
-                let Some(shape) = geometry_of(&self.pattern.place, &view, Some(ctx))? else {
-                    if constant {
-                        break;
+            let place = match places.first() {
+                Some(first) if constant => Place {
+                    row,
+                    ..first.clone()
+                },
+                _ => {
+                    let view = input.row_view(row).expect("a row of the batch");
+                    let Some(shape) = geometry_of(&self.pattern.place, &view, Some(ctx))? else {
+                        if constant {
+                            break;
+                        }
+                        continue;
+                    };
+                    cells = place_cells(&self.pattern.test, &shape, constant);
+                    Place {
+                        row,
+                        point: shape.as_point(),
+                        shape: constant.then_some(shape),
                     }
-                    continue;
-                };
-                let place = Place {
-                    row,
-                    point: as_point(&shape),
-                    shape: Arc::new(shape),
-                };
-                cells = place_cells(&self.pattern.test, &place.shape);
-                places.push(place);
-            } else {
-                let first: &Place = &places[0];
-                places.push(Place {
-                    row,
-                    shape: Arc::clone(&first.shape),
-                    point: first.point,
-                });
-            }
-            wanted.add((places.len() - 1) as u32, self.side, &cells, places.last());
+                }
+            };
+            wanted.add(
+                places.len() as u32,
+                self.side,
+                &cells,
+                place.point.is_some(),
+            );
+            places.push(place);
         }
         let reads = self.reads(source, &wanted);
         Ok(Work {
@@ -261,6 +290,7 @@ impl MapSearchOperator {
             wanted,
             reads,
             cursor: None,
+            hits: VecDeque::new(),
             seen: FxHashSet::default(),
         })
     }
@@ -292,17 +322,18 @@ impl MapSearchOperator {
         o_type: OType,
         (s_id, o_key, o_i): (u64, u64, u64),
         hits: &mut Vec<Hit>,
+        ctx: &ExecutionContext<'_>,
     ) -> Result<()> {
         let Some(cell) = Cell::from_id(o_key) else {
             return Err(QueryError::Internal(format!("{o_key} is no map cell")));
         };
         if let (true, Some(at)) = (o_type == OType::GEO_POINT, cell.as_point()) {
-            let shape = point(at);
+            let shape = Shape::from(at);
             for asked in work.wanted.at(cell) {
                 let sure = asked.sure && self.side != Side::Near;
                 let passed = match sure {
                     true => Some(0.0),
-                    false => self.passes(&shape, &work.places[asked.place as usize])?,
+                    false => self.passes(&shape, work, asked.place, ctx)?,
                 };
                 hits.extend(passed.map(|distance| Hit {
                     place: asked.place,
@@ -358,7 +389,7 @@ impl MapSearchOperator {
         source: &Source,
         work: &mut Work,
         ctx: &ExecutionContext<'_>,
-    ) -> Result<Vec<Hit>> {
+    ) -> Result<VecDeque<Hit>> {
         let mut hits = Vec::new();
         while hits.len() < BATCH_ROWS {
             let Some((cursor, read)) = &mut work.cursor else {
@@ -386,30 +417,36 @@ impl MapSearchOperator {
                         o_key,
                         batch.o_i.get_or(i, LIST_INDEX_NONE),
                     );
-                    self.meet(work, read.o_type, row, &mut hits)?;
+                    self.meet(work, read.o_type, row, &mut hits, ctx)?;
                 }
             }
         }
-        Ok(hits)
+        Ok(hits.into())
     }
 
-    /// Test what the map did not settle, then bind what passed.
+    /// Test what the map did not settle, then bind what passed: all of `hits`,
+    /// or as many as fill a batch.
     async fn bind(
         &self,
         source: &Source,
         work: &Work,
-        mut hits: Vec<Hit>,
+        hits: &mut VecDeque<Hit>,
         ctx: &ExecutionContext<'_>,
-    ) -> Result<Vec<Vec<Binding>>> {
+    ) -> Result<Batch> {
         let out = effective_schema(&self.out_schema, &self.schema);
+        // A column nothing reads is not made: a boundary's text is long.
+        let made: Vec<usize> = (0..self.schema.len())
+            .filter(|&i| out.contains(&self.schema[i]))
+            .collect();
         let checked = !all_facts_readable(ctx);
         let valued = checked || out.contains(&self.pattern.shape_var);
-        // Each shape is read once, for all the places it is tested against.
-        hits.sort_by_key(|hit| (hit.value, hit.place));
-        let mut columns: Vec<Vec<Binding>> = vec![Vec::new(); self.schema.len()];
+        let mut columns: Vec<Vec<Binding>> = vec![Vec::new(); made.len()];
+        let mut rows = 0;
         let mut text: Option<(u32, String)> = None;
-        let mut shape: Option<(u32, Option<Geometry<f64>>)> = None;
-        for hit in hits {
+        let mut shape: Option<(u32, Option<Arc<Shape>>)> = None;
+        let mut bytes = 0;
+        while bytes < BATCH_BYTES {
+            let Some(hit) = hits.pop_front() else { break };
             if let Value::Shape(id) = hit.value {
                 if (valued || !hit.sure) && text.as_ref().is_none_or(|(held, _)| *held != id) {
                     ctx.check_cancelled()?;
@@ -419,12 +456,12 @@ impl MapSearchOperator {
             let mut away = hit.distance;
             if let (false, Value::Shape(id), Some((_, text))) = (hit.sure, hit.value, &text) {
                 if shape.as_ref().is_none_or(|(held, _)| *held != id) {
-                    shape = Some((id, parse_wkt(text)));
+                    shape = Some((id, ctx.shape_cache.shape(text)));
                 }
                 let Some((_, Some(shape))) = &shape else {
                     continue;
                 };
-                match self.passes(shape, &work.places[hit.place as usize])? {
+                match self.passes(shape, work, hit.place, ctx)? {
                     Some(distance) => away = distance,
                     None => continue,
                 }
@@ -433,9 +470,10 @@ impl MapSearchOperator {
                 .terms
                 .resolve_subject_sid(hit.s_id)
                 .map_err(|e| QueryError::from_io("map search subject", e))?;
-            let value = match (hit.value, &text) {
+            let mut value = match (hit.value, &text) {
                 (Value::Point(at), _) => Some(FlakeValue::GeoPoint(GeoPointBits(at))),
                 (Value::Shape(_), Some((_, text))) if valued => {
+                    bytes += text.len();
                     Some(FlakeValue::String(text.clone()))
                 }
                 _ => None,
@@ -448,29 +486,30 @@ impl MapSearchOperator {
             }
             let row = work.places[hit.place as usize].row;
             let kept = self.child.schema().len();
-            for (i, column) in columns.iter_mut().enumerate().take(kept) {
-                column.push(work.input.column_by_idx(i).expect("a child's column")[row].clone());
+            for (column, &i) in columns.iter_mut().zip(&made) {
+                // As `produced_vars` lists them, after the child's.
+                column.push(match i.checked_sub(kept) {
+                    None => work.input.column_by_idx(i).expect("a child's column")[row].clone(),
+                    Some(0) => Binding::sid(subject.clone()),
+                    Some(1) => value.take().map_or(Binding::Unbound, |value| {
+                        Binding::lit(value, self.datatypes.geo_wkt_literal.clone())
+                    }),
+                    Some(_) => {
+                        Binding::lit(FlakeValue::Double(away), self.datatypes.xsd_double.clone())
+                    }
+                });
             }
-            // As `produced_vars` lists them.
-            columns[kept].push(Binding::sid(subject));
-            columns[kept + 1].push(match value {
-                Some(value) => Binding::lit(value, self.datatypes.geo_wkt_literal.clone()),
-                None => Binding::Unbound,
-            });
-            if let Some(column) = columns.get_mut(kept + 2) {
-                column.push(Binding::lit(
-                    FlakeValue::Double(away),
-                    self.datatypes.xsd_double.clone(),
-                ));
-            }
+            rows += 1;
         }
-        Ok(columns)
+        if columns.is_empty() {
+            return Ok(Batch::empty_schema_with_len(rows));
+        }
+        Ok(Batch::new(out.into(), columns)?)
     }
 }
 
 impl Wanted {
-    fn add(&mut self, place: u32, side: Side, cells: &[(Cell, bool)], shape: Option<&Place>) {
-        let is_point = shape.is_some_and(|place| place.point.is_some());
+    fn add(&mut self, place: u32, side: Side, cells: &[(Cell, bool)], is_point: bool) {
         if side == Side::Around {
             for &(cell, _) in cells {
                 for around in std::iter::once(cell).chain(cell.ancestors()) {
@@ -656,9 +695,13 @@ impl Source {
 }
 
 /// The cells of a place: each with whether the place contains all of it.
-fn place_cells(test: &MapTest, place: &Geometry<f64>) -> Vec<(Cell, bool)> {
+///
+/// More cells save exact tests, and take time to work out: worth it for the
+/// `only` place of a search, not for each of thousands.
+fn place_cells(test: &MapTest, place: &Shape, only: bool) -> Vec<(Cell, bool)> {
     match (Side::of(test), test) {
-        (_, MapTest::Near { meters, .. }) => as_point(place)
+        (_, MapTest::Near { meters, .. }) => place
+            .as_point()
             .into_iter()
             .flat_map(|at| cells_near(at, *meters))
             .map(|cell| (cell, false))
@@ -666,17 +709,21 @@ fn place_cells(test: &MapTest, place: &Geometry<f64>) -> Vec<(Cell, bool)> {
         // What contains the place contains each of its points: one tells
         // where to look.
         (Side::Around, _) => place
+            .geometry()
             .coords_iter()
             .next()
             .and_then(|c| GeoPointBits::new(c.y, c.x))
             .map(|at| (Cell::of_point(at), false))
             .into_iter()
             .collect(),
-        // More cells cost little here, and each saves exact tests.
-        _ => cover(place, (place.coords_count() / 4).clamp(32, 512))
-            .into_iter()
-            .map(|covered| (covered.cell, covered.inside))
-            .collect(),
+        _ => {
+            let place = place.geometry();
+            let most = if only { 512 } else { 32 };
+            cover(place, (place.coords_count() / 4).clamp(32, most))
+                .into_iter()
+                .map(|covered| (covered.cell, covered.inside))
+                .collect()
+        }
     }
 }
 
@@ -724,7 +771,7 @@ pub fn estimated_rows(pattern: &MapSearchPattern, indexes: &[MapIndex]) -> f64 {
     let Some(place) = place else {
         return 1.0;
     };
-    let cells = place_cells(&pattern.test, &place);
+    let cells = place_cells(&pattern.test, &place, true);
     let ranges = ranges(cells.into_iter().map(|(cell, _)| cell));
     let mut rows = 0.0;
     for (store, g_id) in indexes {
@@ -865,14 +912,20 @@ impl Operator for MapSearchOperator {
                 }
                 continue;
             };
-            let hits = self.read(source, &mut work, ctx)?;
-            let columns = self.bind(source, &work, hits, ctx).await?;
-            if work.cursor.is_some() || !work.reads.is_empty() {
+            let mut hits = std::mem::take(&mut work.hits);
+            if hits.is_empty() {
+                hits = self.read(source, &mut work, ctx)?;
+                // Each shape is read once, for all the places it is tested against.
+                hits.make_contiguous()
+                    .sort_by_key(|hit| (hit.value, hit.place));
+            }
+            let batch = self.bind(source, &work, &mut hits, ctx).await?;
+            work.hits = hits;
+            if work.cursor.is_some() || !work.reads.is_empty() || !work.hits.is_empty() {
                 self.work = Some(work);
             }
-            if !columns[0].is_empty() {
-                let batch = Batch::new(Arc::clone(&self.schema), columns)?;
-                return Ok(trim_batch(&self.out_schema, batch));
+            if !batch.is_empty() {
+                return Ok(Some(batch));
             }
         }
         Ok(None)

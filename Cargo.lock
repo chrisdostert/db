@@ -4297,6 +4297,7 @@ dependencies = [
  "fluree-db-core",
  "geo",
  "geo-types",
+ "rstar",
  "wkt",
 ]
 

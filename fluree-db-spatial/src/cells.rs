@@ -165,6 +165,11 @@ pub fn parse_wkt(text: &str) -> Option<Geometry<f64>> {
     }
 }
 
+/// `shape` as WKT, in CRS84: what [`parse_wkt`] reads.
+pub fn write_wkt(shape: &Geometry<f64>) -> String {
+    wkt::ToWkt::wkt_string(shape)
+}
+
 /// Whether `at` is a longitude and a latitude.
 fn on_map(at: Coord<f64>) -> bool {
     at.x.abs() <= 180.0 && at.y.abs() <= 90.0
