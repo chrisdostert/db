@@ -3311,14 +3311,15 @@ fn demote_disconnected_class_anchors(
 /// its rows are bound: they name predicates, and no subject or object. Over
 /// `?s ?p ?o`, a hundred subjects are a hundred lookups; two predicates are
 /// read whole, whatever else narrows the subjects waiting to discard their
-/// rows. A table nothing joins leads nowhere.
+/// rows. A table nothing joins leads nowhere, and another table or a
+/// sub-select, evaluated once whichever seeds, tells nothing.
 fn leads_to_scans(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
     let own: HashSet<VarId> = remaining[k].pattern.produced_vars().into_iter().collect();
     let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
     let mut joins = remaining
         .iter()
         .filter(|rp| {
-            !matches!(rp.pattern, Pattern::Values { .. })
+            !matches!(rp.pattern, Pattern::Values { .. } | Pattern::Subquery(_))
                 && pattern_shares_variables(&rp.pattern, &own)
         })
         .peekable();
@@ -8316,6 +8317,33 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A sub-select over the same two tables, grouped by both: it reads what it
+    /// reads whichever leads, so the subjects still do.
+    #[test]
+    fn a_sub_select_makes_no_lookup_of_values_of_predicates() {
+        let (s, p, o, best) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let heard = VarId(4);
+        let tables = || vec![values_of(s, "thing", 100), values_of(p, "property", 80)];
+        for (read, again) in anywhere(s, p, o).into_iter().zip(anywhere(s, p, heard)) {
+            let mut inner = tables();
+            inner.push(again);
+            let mut group = tables();
+            group.push(read);
+            group.push(Pattern::Subquery(
+                SubqueryPattern::new(vec![s, p, best], inner)
+                    .with_grouping(count_all_grouping(vec![s, p], best)),
+            ));
+            let ordered = reorder_patterns(&group, None, &HashSet::new());
+            let at = |v: VarId| {
+                position_of(
+                    &ordered,
+                    |q| matches!(q, Pattern::Values { vars, .. } if vars == &[v]),
+                )
+            };
+            assert!(at(s) < at(p), "{ordered:?}");
         }
     }
 
