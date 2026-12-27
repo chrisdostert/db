@@ -86,6 +86,7 @@ pub mod materializer;
 pub(crate) mod membership_join;
 pub mod merged_cursor;
 pub mod minus;
+mod novel_words;
 pub(crate) mod object_binding;
 pub mod offset;
 pub mod operator;
@@ -234,13 +235,13 @@ pub fn query_planner_stats_view(
 
 /// Drop every value this process decoded from a ledger and keeps across
 /// queries outside a store: overlay translations, recent roots' value
-/// tables, full-text novelty deltas and reasoning results. Each is keyed by
+/// tables, novelty's words and reasoning results. Each is keyed by
 /// the state it was read from; when stored history is erased, none may
 /// outlive it here.
 pub fn clear_decoded_values() {
     binary_scan::clear_translated_overlay_ops();
     stats_cache::clear_recent_value_counts();
-    eval::clear_novelty_deltas();
+    eval::clear_novelty_texts();
     reasoning::global_reasoning_cache().clear();
 }
 use fluree_db_core::GraphDbRef;

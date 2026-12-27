@@ -22,7 +22,7 @@ mod datetime;
 mod dispatch;
 mod fluree;
 pub(crate) mod fulltext;
-pub(crate) use fulltext::clear_novelty_deltas;
+pub(crate) use fulltext::clear_novelty_texts;
 mod geo;
 mod hash;
 mod helpers;

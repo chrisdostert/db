@@ -33,6 +33,7 @@ use crate::binding::RowAccess;
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::ir::Expression;
+use crate::novel_words::{novel_words, novelty_of, Languages, Novel, NovelWords, Posting};
 
 use super::helpers::check_arity;
 use super::value::ComparableValue;
@@ -40,10 +41,9 @@ use super::value::ComparableValue;
 use fluree_db_binary_index::analyzer::{Analyzer, Language};
 use fluree_db_binary_index::arena::fulltext::DocBoW;
 use fluree_db_binary_index::FulltextArena;
-use fluree_db_core::comparator::IndexType;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::value_id::ObjKind;
-use fluree_db_core::{Flake, FlakeValue, OverlayProvider, Sid};
+use fluree_db_core::FlakeValue;
 use fluree_vocab::namespaces::FLUREE_DB;
 
 /// BM25 parameters
@@ -52,23 +52,6 @@ const B: f64 = 0.75;
 
 /// Analyzer version constant — bump when the analyzer changes to invalidate cached deltas.
 const ANALYZER_VERSION: u8 = 1;
-
-// =============================================================================
-// Novelty delta types
-// =============================================================================
-
-/// What novelty changes of one predicate's texts in one language
-/// ([`build_novelty_deltas`]).
-#[derive(Default)]
-struct NoveltyFulltextDelta {
-    /// Precomputed delta_df per term: net change in document frequency.
-    /// Built once during delta construction; O(1) lookup at scoring time.
-    delta_df: HashMap<String, i64>,
-    /// Aggregate: net change in triple count.
-    delta_n: i64,
-    /// Aggregate: net change in sum of (triple_count × doc_len).
-    delta_sum_dl: i64,
-}
 
 /// A text analyzed: what scoring reads of a value no arena holds.
 pub(crate) struct AnalyzedText {
@@ -108,10 +91,6 @@ pub(crate) fn analyzed(language: Language, text: &str) -> Arc<AnalyzedText> {
     })
 }
 
-// =============================================================================
-// Novelty delta cache
-// =============================================================================
-
 /// A bucket's language: its id in the index's language dictionary, or the
 /// tag of one only novelty holds (no index has held a value in it yet).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -120,135 +99,11 @@ enum LangKey {
     Tag(Arc<str>),
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct NoveltyCacheKey {
-    /// The graph, index, overlay and `t` the delta is built from.
-    state: fluree_db_core::ReadState,
-    p_id: u32,
-    analyzer_version: u8,
-}
-
-/// One predicate's deltas, by the language that analyzes its texts.
-type NoveltyDeltas = HashMap<Language, NoveltyFulltextDelta>;
-
-/// The most deltas [`NOVELTY_CACHE`] keeps, by the bytes of their terms.
-const NOVELTY_BYTES: u64 = 32 << 20;
-
-/// By weight, not count: one search asks this of every predicate it reads.
-static NOVELTY_CACHE: Lazy<SyncCache<NoveltyCacheKey, Arc<NoveltyDeltas>>> = Lazy::new(|| {
-    SyncCache::builder()
-        .max_capacity(NOVELTY_BYTES)
-        .weigher(|_, deltas: &Arc<NoveltyDeltas>| {
-            let terms: usize = deltas
-                .values()
-                .flat_map(|d| d.delta_df.keys())
-                .map(|t| t.len() + 48)
-                .sum();
-            u32::try_from(terms + 256).unwrap_or(u32::MAX)
-        })
-        .build()
-});
-
-/// Drop every novelty delta kept across queries: each holds the terms of
-/// the full-text values novelty asserted.
-pub(crate) fn clear_novelty_deltas() {
-    NOVELTY_CACHE.invalidate_all();
-    NOVELTY_CACHE.run_pending_tasks();
+/// Drop every text analyzed and word of novelty's kept across queries.
+pub(crate) fn clear_novelty_texts() {
+    crate::novel_words::clear_novel_words();
     ANALYZED.invalidate_all();
     ANALYZED.run_pending_tasks();
-}
-
-// =============================================================================
-// Delta build
-// =============================================================================
-
-/// What novelty changes of `target_p_sid`'s texts, in every language it
-/// holds them, by one scan of its flakes.
-///
-/// Each text counts in the language that analyzes it, as the arenas have it:
-/// a tagged string its tag's ([`Language::from_bcp47`]), a string without a
-/// tag and an `@fulltext` value English.
-///
-/// De-stales overlay ops: keeps only the latest op (by `t`) per triple
-/// `(subject, text, list_index)`, so re-assertions and retractions
-/// are counted correctly.
-fn build_novelty_deltas(
-    overlay: &dyn OverlayProvider,
-    g_id: fluree_db_core::GraphId,
-    target_p_sid: &Sid,
-    to_t: i64,
-) -> NoveltyDeltas {
-    let fulltext_dt_sid = Sid::new(FLUREE_DB, "fullText");
-
-    // Phase 1: Scan overlay and de-stale — keep latest op per triple.
-    // Triple key: (language, subject Sid, text, list_index) — collision-free.
-    // List index distinguishes multiple values of the same string on one subject
-    // (e.g., JSON-LD arrays where the same text appears at different positions).
-    // Value: (t, op)
-    type TripleKey = (
-        Language,
-        Sid,
-        String,
-        Option<fluree_db_core::list_index::ListPlace>,
-    );
-    let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
-
-    // The predicate's own flakes alone: a search asks this of every property
-    // it reads, after every commit.
-    let first = Flake::min_for_predicate(target_p_sid.clone());
-    let last = Flake::max_for_predicate(target_p_sid.clone());
-
-    overlay.for_each_overlay_flake(
-        g_id,
-        IndexType::Psot,
-        Some(&first),
-        Some(&last),
-        false,
-        to_t,
-        &mut |flake| {
-            if flake.p != *target_p_sid {
-                return;
-            }
-            let FlakeValue::String(text) = &flake.o else {
-                return;
-            };
-            let language = match flake.m.as_ref().and_then(|m| m.lang.as_deref()) {
-                Some(tag) if flake.dt != fulltext_dt_sid => Language::from_bcp47(tag),
-                _ => Language::English,
-            };
-            // Include the list place for multi-valued properties
-            let list_idx = flake.m.as_ref().and_then(fluree_db_core::FlakeMeta::place);
-            let triple_key = (language, flake.s.clone(), text.clone(), list_idx);
-
-            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op);
-        },
-    );
-
-    // Phase 2: Per text, its assertions less its retractions.
-    let mut net: HashMap<(Language, &str), i64> = HashMap::new();
-    for ((language, _, text, _), (_t, op)) in &latest_ops {
-        *net.entry((*language, text)).or_insert(0) += if *op { 1 } else { -1 };
-    }
-
-    // Phase 3: Each language's aggregates, and per term the documents that
-    // hold it, so per-row scoring is O(query_terms) and not
-    // O(query_terms × novelty_docs).
-    let mut deltas = NoveltyDeltas::new();
-    for ((language, text), count) in net.into_iter().filter(|(_, count)| *count != 0) {
-        let text = analyzed(language, text);
-        let delta = deltas.entry(language).or_default();
-        delta.delta_n += count;
-        delta.delta_sum_dl += count * i64::from(text.doc_len);
-        for term in text.term_freqs.keys() {
-            match delta.delta_df.get_mut(term) {
-                Some(df) => *df += count,
-                None => {
-                    delta.delta_df.insert(term.clone(), count);
-                }
-            }
-        }
-    }
-    deltas
 }
 
 /// Resolve string text → string_id using persisted dict then novelty dict.
@@ -270,86 +125,57 @@ fn resolve_string_id(
     None
 }
 
-/// What novelty changes of `p_id`'s texts, by language, kept per read state.
-fn novelty_deltas(
+/// The words of `p_id`'s texts novelty writes.
+fn words_of(
     ctx: &ExecutionContext<'_>,
     g_id: fluree_db_core::GraphId,
     p_id: u32,
-) -> Option<Arc<NoveltyDeltas>> {
+) -> Result<Option<Arc<NovelWords>>> {
     if !crate::fast_path_common::overlay_has_novelty(ctx) {
-        return None;
+        return Ok(None);
     }
-    let overlay = ctx.overlay?;
-    let binary_store = ctx.binary_store()?;
-
-    // Resolve target predicate Sid for overlay filtering
-    let pred_iri = binary_store.resolve_predicate_iri(p_id)?;
-    let target_p_sid = binary_store.encode_iri(pred_iri);
-
-    // Nothing to keep for a predicate novelty does not touch.
-    if crate::fast_path_common::predicate_overlay_extent(ctx, g_id, &target_p_sid) == Some(0) {
-        return None;
-    }
-
-    let to_t = ctx.to_t;
-    let build = || Arc::new(build_novelty_deltas(overlay, g_id, &target_p_sid, to_t));
-    // The binary store is the snapshot's, which the state names by its root.
-    let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, to_t);
-    let Ok(state) = fluree_db_core::ReadState::of(db) else {
-        return Some(build());
+    let Some(store) = ctx.binary_store() else {
+        return Ok(None);
     };
-    let key = NoveltyCacheKey {
-        state,
-        p_id,
-        analyzer_version: ANALYZER_VERSION,
+    let Some(iri) = store.resolve_predicate_iri(p_id) else {
+        return Ok(None);
     };
-    Some(NOVELTY_CACHE.get_with(key, build))
+    let pred_sid = store.encode_iri(iri);
+    let mut languages = Languages::new(store);
+    let Some(ops) = novelty_of(ctx, &mut languages, g_id, &pred_sid)? else {
+        return Ok(None);
+    };
+    novel_words(ctx, &languages, g_id, &pred_sid, &ops).map(Some)
 }
 
 // =============================================================================
 // Unified BM25 scoring
 // =============================================================================
 
-/// Compute effective corpus stats from arena + optional novelty delta.
+/// The corpus an arena and novelty hold together.
 struct EffectiveStats {
     n: f64,
     avgdl: f64,
 }
 
-fn compute_effective_stats(
-    arena: &FulltextArena,
-    delta: Option<&NoveltyFulltextDelta>,
-) -> EffectiveStats {
-    let delta_n = delta.map(|d| d.delta_n).unwrap_or(0);
-    let delta_sum_dl = delta.map(|d| d.delta_sum_dl).unwrap_or(0);
-    let n = (arena.stats().n as i64 + delta_n).max(1) as f64;
-    let sum_dl = (arena.stats().sum_dl as i64 + delta_sum_dl).max(1) as f64;
+fn compute_effective_stats(arena: &FulltextArena, novel: &Novel<'_>) -> EffectiveStats {
+    let n = (arena.stats().n as i64 + novel.n()).max(1) as f64;
+    let sum_dl = (arena.stats().sum_dl as i64 + novel.sum_dl()).max(1) as f64;
     EffectiveStats {
         n,
         avgdl: sum_dl / n,
     }
 }
 
-/// Compute effective df for a query term: arena_df + delta_df.
-///
-/// Uses the precomputed `delta_df` map for O(1) lookup per term.
-fn effective_df(
-    term: &str,
-    arena: &FulltextArena,
-    delta: Option<&NoveltyFulltextDelta>,
-    n_prime: f64,
-) -> f64 {
+/// The facts that hold a query term, the arena's and novelty's.
+fn effective_df(term: &str, arena: &FulltextArena, novel: &Novel<'_>, n_prime: f64) -> f64 {
     let arena_df = arena
         .term_id(term)
         .map(|tid| arena.stats().df[tid as usize] as i64)
         .unwrap_or(0);
 
-    let delta_df_val = delta
-        .map(|d| d.delta_df.get(term).copied().unwrap_or(0))
-        .unwrap_or(0);
-
     // Clamp to [0, N']
-    let df = (arena_df + delta_df_val).max(0) as f64;
+    let df = (arena_df + novel.df(term)).max(0) as f64;
     df.min(n_prime)
 }
 
@@ -399,7 +225,7 @@ fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
 fn query_stems(
     analyzer: &Analyzer,
     arena: &FulltextArena,
-    delta: Option<&NoveltyFulltextDelta>,
+    novel: &Novel<'_>,
     query_text: &str,
 ) -> Vec<String> {
     let (words, prefixes) = words_and_prefixes(query_text);
@@ -421,16 +247,13 @@ fn query_stems(
                     arena.terms()[id as usize].as_str(),
                 )
             }));
-            if let Some(d) = delta {
-                terms.extend(
-                    d.delta_df
-                        .iter()
-                        .filter(|(t, df)| {
-                            t.starts_with(form.as_str()) && **df > 0 && arena.term_id(t).is_none()
-                        })
-                        .map(|(t, df)| (*df, t.as_str())),
-                );
-            }
+            terms.extend(
+                novel
+                    .with_prefix(form)
+                    .into_iter()
+                    .filter(|(t, df)| *df > 0 && arena.term_id(t).is_none())
+                    .map(|(t, df)| (df, t)),
+            );
         }
         terms.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
         terms.dedup_by(|a, b| a.1 == b.1);
@@ -453,11 +276,11 @@ fn query_stems(
 /// One analyzed query stem with its precomputed scoring inputs.
 pub(crate) struct PreparedTerm {
     /// The analyzed stem — used to probe novelty-doc term freqs.
-    stem: String,
+    pub(crate) stem: String,
     /// Arena term id, if the stem is indexed — used to probe DocBoW.
     pub(crate) arena_term_id: Option<u32>,
     /// Effective-IDF weight: `ln((N' - df' + 0.5) / (df' + 0.5) + 1)`,
-    /// where `N'`/`df'` are arena stats merged with the novelty delta.
+    /// where `N'`/`df'` are arena stats merged with what novelty changes.
     pub(crate) idf: f64,
 }
 
@@ -476,7 +299,7 @@ pub(crate) struct PreparedFulltextQuery {
     /// the analyze+dedup produces, so score accumulation matches the
     /// unprepared reference formula term-for-term).
     pub(crate) terms: Vec<PreparedTerm>,
-    /// Effective average document length (arena + novelty delta).
+    /// Effective average document length (arena and novelty).
     pub(crate) avgdl: f64,
 }
 
@@ -487,15 +310,15 @@ impl PreparedFulltextQuery {
     /// [`get_or_prepare`].
     fn compute(
         arena: &FulltextArena,
-        delta: Option<&NoveltyFulltextDelta>,
+        novel: &Novel<'_>,
         language: Language,
         stems: Vec<String>,
     ) -> Self {
-        let stats = compute_effective_stats(arena, delta);
+        let stats = compute_effective_stats(arena, novel);
         let terms = stems
             .into_iter()
             .map(|stem| {
-                let df = effective_df(&stem, arena, delta, stats.n);
+                let df = effective_df(&stem, arena, novel, stats.n);
                 let idf = ((stats.n - df + 0.5) / (df + 0.5) + 1.0).ln();
                 PreparedTerm {
                     arena_term_id: arena.term_id(&stem),
@@ -535,6 +358,17 @@ impl PreparedFulltextQuery {
         score
     }
 
+    /// Score an unindexed text from its words' postings, each with the place
+    /// of its term in [`Self::terms`], in order.
+    pub(crate) fn score_postings<'p>(
+        &self,
+        held: impl Iterator<Item = (usize, &'p Posting)>,
+    ) -> f64 {
+        held.fold(0.0, |score, (at, p)| {
+            score + self.terms[at].idf * self.tf_norm(p.tf.into(), p.doc_len.into())
+        })
+    }
+
     /// Score an unindexed (novelty/decoded) doc from analyzed term freqs.
     pub(crate) fn score_novelty_doc(
         &self,
@@ -554,8 +388,7 @@ impl PreparedFulltextQuery {
 }
 
 /// Cache key for prepared per-query scoring state: the read state names the
-/// arena whose term ids it holds and the novelty delta baked into its IDF
-/// weights.
+/// arena whose term ids it holds and the novelty baked into its IDF weights.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PreparedKey {
     state: fluree_db_core::ReadState,
@@ -567,6 +400,19 @@ struct PreparedKey {
 
 static PREPARED_CACHE: Lazy<SyncCache<PreparedKey, Arc<PreparedFulltextQuery>>> =
     Lazy::new(|| SyncCache::builder().max_capacity(64).build());
+
+/// The state kept under `key`, prepared if there is none.
+fn prepared_once(
+    key: PreparedKey,
+    prepare: impl FnOnce() -> Result<Arc<PreparedFulltextQuery>>,
+) -> Result<Arc<PreparedFulltextQuery>> {
+    if let Some(kept) = PREPARED_CACHE.get(&key) {
+        return Ok(kept);
+    }
+    let prepared = prepare()?;
+    PREPARED_CACHE.insert(key, Arc::clone(&prepared));
+    Ok(prepared)
+}
 
 /// What the one-slot memo compares on every row. The store's process-unique
 /// id and the overlay's content version tell states apart as the read state
@@ -599,7 +445,7 @@ pub(crate) fn get_or_prepare(
     p_id: u32,
     lang_id: u16,
     query_str: &Arc<str>,
-) -> Arc<PreparedFulltextQuery> {
+) -> Result<Arc<PreparedFulltextQuery>> {
     let prepare = || {
         // Bucket's BCP-47 tag → analyzer; same choice that built the arena.
         // `lang_id == 0` shouldn't appear as a bucket key (buckets are keyed
@@ -631,7 +477,7 @@ pub(crate) fn get_or_prepare(
             .filter(|(last, _)| *last == probe)
             .map(|(_, v)| Arc::clone(v))
     }) {
-        return hit;
+        return Ok(hit);
     }
 
     let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, ctx.to_t);
@@ -644,20 +490,20 @@ pub(crate) fn get_or_prepare(
                 analyzer_version: ANALYZER_VERSION,
                 query: Arc::clone(query_str),
             };
-            PREPARED_CACHE.get_with(key, prepare)
+            prepared_once(key, prepare)?
         }
         // Not kept across queries, but the probe is still exact across rows.
-        Err(_) => prepare(),
+        Err(_) => prepare()?,
     };
 
     LAST_PREPARED.with(|slot| {
         *slot.borrow_mut() = Some((probe, Arc::clone(&prepared)));
     });
-    prepared
+    Ok(prepared)
 }
 
-/// The prepared scoring state of one bucket: its analyzer, the novelty
-/// delta of its language, the query's terms and their IDF weights.
+/// The prepared scoring state of one bucket: its analyzer, what novelty
+/// changes of it, the query's terms and their IDF weights.
 fn prepare_bucket(
     ctx: &ExecutionContext<'_>,
     arena: &FulltextArena,
@@ -665,14 +511,15 @@ fn prepare_bucket(
     p_id: u32,
     bucket_tag: &str,
     query_str: &Arc<str>,
-) -> Arc<PreparedFulltextQuery> {
+) -> Result<Arc<PreparedFulltextQuery>> {
     let language = Language::from_bcp47(bucket_tag);
-    let deltas = novelty_deltas(ctx, g_id, p_id);
-    let delta = deltas.as_ref().and_then(|d| d.get(&language));
-    let stems = query_stems(Analyzer::shared(language), arena, delta, query_str);
-    Arc::new(PreparedFulltextQuery::compute(
-        arena, delta, language, stems,
-    ))
+    let words = words_of(ctx, g_id, p_id)?;
+    let novel = words.as_ref().map(|w| w.of_arena(bucket_tag));
+    let novel = novel.unwrap_or_default();
+    let stems = query_stems(Analyzer::shared(language), arena, &novel, query_str);
+    Ok(Arc::new(PreparedFulltextQuery::compute(
+        arena, &novel, language, stems,
+    )))
 }
 
 /// The arena of a configured property no index has held a value of in a
@@ -691,7 +538,7 @@ pub(crate) fn get_or_prepare_novel(
     p_id: u32,
     tag: &str,
     query_str: &Arc<str>,
-) -> Arc<PreparedFulltextQuery> {
+) -> Result<Arc<PreparedFulltextQuery>> {
     let lang = LangKey::Tag(Arc::from(tag.to_ascii_lowercase()));
     let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, tag, query_str);
     let Some(overlay) = ctx.overlay else {
@@ -699,7 +546,7 @@ pub(crate) fn get_or_prepare_novel(
     };
     let db = fluree_db_core::GraphDbRef::new(ctx.active_snapshot, g_id, overlay, ctx.to_t);
     match fluree_db_core::ReadState::of(db) {
-        Ok(state) => PREPARED_CACHE.get_with(
+        Ok(state) => prepared_once(
             PreparedKey {
                 state,
                 p_id,
@@ -795,7 +642,7 @@ pub fn eval_fulltext<R: RowAccess>(
                         .or_else(|| ctx.fulltext_configured(*p_id).then(empty_arena));
                     if let Some(arena) = arena {
                         let prepared =
-                            get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str);
+                            get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str)?;
                         if prepared.terms.is_empty() {
                             return Ok(Some(ComparableValue::Double(0.0)));
                         }
@@ -898,13 +745,13 @@ pub fn eval_fulltext<R: RowAccess>(
                 let bucket = match indexed {
                     Some((arena, l)) => Some((
                         arena,
-                        get_or_prepare(ctx, arena, g_id, *p_id, l, &query_str),
+                        get_or_prepare(ctx, arena, g_id, *p_id, l, &query_str)?,
                     )),
                     None if ctx.fulltext_configured(*p_id) => Some((
                         empty_arena(),
                         match lang_id {
                             Some(l) => {
-                                get_or_prepare(ctx, empty_arena(), g_id, *p_id, l, &query_str)
+                                get_or_prepare(ctx, empty_arena(), g_id, *p_id, l, &query_str)?
                             }
                             None => get_or_prepare_novel(
                                 ctx,
@@ -912,7 +759,7 @@ pub fn eval_fulltext<R: RowAccess>(
                                 *p_id,
                                 tag.unwrap_or("en"),
                                 &query_str,
-                            ),
+                            )?,
                         },
                     )),
                     None => None,
@@ -992,45 +839,10 @@ pub(crate) fn score_tf_saturation(doc_text: &str, query_text: &str) -> f64 {
     score
 }
 
-/// Keep the op that holds for `key` (the highest `t`; at one `t` the assert,
-/// `fluree_db_core::same_t`), whatever order the overlay yields them in.
-fn keep_latest_op<K: std::hash::Hash + Eq>(
-    latest: &mut HashMap<K, (i64, bool)>,
-    key: K,
-    t: i64,
-    op: bool,
-) {
-    match latest.entry(key) {
-        std::collections::hash_map::Entry::Vacant(e) => {
-            e.insert((t, op));
-        }
-        std::collections::hash_map::Entry::Occupied(mut e) => {
-            let &(t0, op0) = e.get();
-            if fluree_db_core::same_t::supersedes((t, op), (t0, op0)) {
-                e.insert((t, op));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A retraction and an assertion of one value at one `t` leave the
-    /// assertion, in either order; a later retraction then removes it.
-    #[test]
-    fn keep_latest_op_holds_the_assertion_at_one_t() {
-        for ops in [[false, true], [true, false]] {
-            let mut latest: HashMap<u32, (i64, bool)> = HashMap::new();
-            for op in ops {
-                keep_latest_op(&mut latest, 7, 5, op);
-            }
-            assert!(latest[&7].1, "ops {ops:?}");
-            keep_latest_op(&mut latest, 7, 6, false);
-            assert_eq!(latest[&7], (6, false));
-        }
-    }
+    use crate::novel_words::Words;
 
     #[test]
     fn test_score_basic_match() {
@@ -1092,13 +904,9 @@ mod tests {
     }
 
     /// Prepared English-bucket scoring state for `query` against `arena`.
-    fn prepare(
-        arena: &FulltextArena,
-        delta: Option<&NoveltyFulltextDelta>,
-        query: &str,
-    ) -> PreparedFulltextQuery {
+    fn prepare(arena: &FulltextArena, novel: &Novel<'_>, query: &str) -> PreparedFulltextQuery {
         let stems = analyze_and_dedup_query_with(Analyzer::shared(Language::English), query);
-        PreparedFulltextQuery::compute(arena, delta, Language::English, stems)
+        PreparedFulltextQuery::compute(arena, novel, Language::English, stems)
     }
 
     /// Helper to build a FulltextArena from text strings (analyze + insert).
@@ -1152,7 +960,7 @@ mod tests {
             (30, "database query engine performance"),
         ]);
 
-        let prepared = prepare(&arena, None, "cargo");
+        let prepared = prepare(&arena, &Novel::default(), "cargo");
 
         // Indexed scoring with no delta
         let bow_10 = arena.doc_bow(10).unwrap();
@@ -1181,7 +989,7 @@ mod tests {
             (20, "database performance tuning"),
         ]);
 
-        let prepared = prepare(&arena, None, "cargo runner");
+        let prepared = prepare(&arena, &Novel::default(), "cargo runner");
 
         // Score with unified (no delta) should produce same result as arena.score_bm25
         let bow = arena.doc_bow(10).unwrap();
@@ -1209,15 +1017,11 @@ mod tests {
         ]);
 
         // Create a delta simulating one novelty assertion with "cargo" in it
-        let delta = NoveltyFulltextDelta {
-            delta_df: HashMap::from([("cargo".to_string(), 1)]),
-            delta_n: 1,
-            delta_sum_dl: 3,
-        };
+        let delta = Words::of_texts(&[(30, 1, "cargo ship sails")]);
 
         let bow = arena.doc_bow(10).unwrap();
-        let score_no_delta = prepare(&arena, None, "cargo").score_indexed(bow);
-        let score_with_delta = prepare(&arena, Some(&delta), "cargo").score_indexed(bow);
+        let score_no_delta = prepare(&arena, &Novel::default(), "cargo").score_indexed(bow);
+        let score_with_delta = prepare(&arena, &Novel(vec![&delta]), "cargo").score_indexed(bow);
 
         // With an extra doc containing "cargo", the IDF of "cargo" should decrease
         // (it's now present in more documents), so the score should be lower
@@ -1234,7 +1038,7 @@ mod tests {
             (20, "database performance tuning"),
         ]);
 
-        let prepared = prepare(&arena, None, "cargo");
+        let prepared = prepare(&arena, &Novel::default(), "cargo");
 
         // A novelty doc with the same content as doc 10 should score identically
         let doc_term_freqs =
@@ -1255,14 +1059,10 @@ mod tests {
         let arena = build_test_arena(&[(10, "cargo nextest runner")]);
 
         // Create delta with large negative df (shouldn't happen, but test clamping)
-        let delta = NoveltyFulltextDelta {
-            delta_df: HashMap::from([("cargo".to_string(), -100)]),
-            delta_n: -100,
-            delta_sum_dl: -100,
-        };
+        let delta = Words::of_texts(&[(10, -100, "cargo")]);
 
-        let stats = compute_effective_stats(&arena, Some(&delta));
-        let df = effective_df("cargo", &arena, Some(&delta), stats.n);
+        let stats = compute_effective_stats(&arena, &Novel(vec![&delta]));
+        let df = effective_df("cargo", &arena, &Novel(vec![&delta]), stats.n);
 
         // df should be clamped to [0, N']
         assert!(df >= 0.0, "df should be >= 0, got {df}");
@@ -1284,105 +1084,6 @@ mod tests {
         assert_eq!(
             cargo_count, 1,
             "Duplicate query terms should be deduplicated"
-        );
-    }
-
-    #[test]
-    fn test_delta_df_precomputed() {
-        // Verify that precomputed delta_df values are used correctly by effective_df.
-        let arena = build_test_arena(&[
-            (10, "cargo nextest runner"),
-            (20, "database performance tuning"),
-        ]);
-
-        // "cargo" in both docs: delta_df cancels out (1 assert + 1 retract = 0)
-        // "build" only asserted: delta_df = +1
-        // "runner" only retracted: delta_df = -1
-        let delta = NoveltyFulltextDelta {
-            delta_df: HashMap::from([
-                ("cargo".to_string(), 0),
-                ("build".to_string(), 1),
-                ("runner".to_string(), -1),
-            ]),
-            delta_n: 0,
-            delta_sum_dl: 0,
-        };
-
-        let stats = compute_effective_stats(&arena, Some(&delta));
-
-        // "cargo" has arena_df=1 (in doc 10) + delta_df=0 = 1
-        let df_cargo = effective_df("cargo", &arena, Some(&delta), stats.n);
-        assert_eq!(df_cargo, 1.0);
-
-        // "build" has arena_df=0 (not in arena) + delta_df=1 = 1
-        let df_build = effective_df("build", &arena, Some(&delta), stats.n);
-        assert_eq!(df_build, 1.0);
-
-        // "missing" has arena_df=0 + delta_df=0 = 0
-        let df_missing = effective_df("missing", &arena, Some(&delta), stats.n);
-        assert_eq!(df_missing, 0.0);
-    }
-
-    #[test]
-    fn test_de_staling_key_includes_list_index() {
-        // Two assertions of the same string on the same subject but at different
-        // list indices should be counted as separate triples (triple_count_delta = +2).
-        //
-        // This tests the de-staling key shape: (Sid, text, list place).
-        // Without list_index in the key, these would collapse to a single entry.
-        use fluree_db_core::flake::{Flake, FlakeMeta};
-
-        let subject = Sid::new(0, "ex:item1");
-        let pred = Sid::new(0, "ex:content");
-        let fulltext_dt = Sid::new(FLUREE_DB, "fullText");
-        let text = "cargo nextest runner".to_string();
-
-        // Simulate two overlay flakes: same subject, same string, different list indices
-        let flake_i0 = Flake {
-            g: None,
-            s: subject.clone(),
-            p: pred.clone(),
-            o: FlakeValue::String(text.clone()),
-            dt: fulltext_dt.clone(),
-            t: 1,
-            op: true,
-            m: Some(FlakeMeta {
-                lang: None,
-                i: Some(0),
-                list: 0,
-            }),
-        };
-        let flake_i1 = Flake {
-            g: None,
-            s: subject.clone(),
-            p: pred.clone(),
-            o: FlakeValue::String(text.clone()),
-            dt: fulltext_dt.clone(),
-            t: 1,
-            op: true,
-            m: Some(FlakeMeta {
-                lang: None,
-                i: Some(1),
-                list: 0,
-            }),
-        };
-
-        // Build the de-staling map the same way build_novelty_deltas does
-        type TripleKey = (Sid, String, Option<fluree_db_core::list_index::ListPlace>);
-        let mut latest_ops: HashMap<TripleKey, (i64, bool)> = HashMap::new();
-
-        for flake in [&flake_i0, &flake_i1] {
-            let list_idx = flake.m.as_ref().and_then(fluree_db_core::FlakeMeta::place);
-            let triple_key = (flake.s.clone(), text.clone(), list_idx);
-            keep_latest_op(&mut latest_ops, triple_key, flake.t, flake.op);
-        }
-
-        // With list_index in the key, we should have 2 separate entries
-        assert_eq!(
-            latest_ops.len(),
-            2,
-            "Same string at different list indices should produce 2 de-staled entries, got {}",
-            latest_ops.len()
         );
     }
 }

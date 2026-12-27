@@ -489,8 +489,10 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
         json!([]),
     )
     .await;
+    let mut unindexed = std::collections::HashMap::new();
     for (pattern, query) in patterns.iter().flat_map(|p| queries.map(|q| (*p, q))) {
-        served(&fluree, &ledger, pattern, query).await;
+        let found = served(&fluree, &ledger, pattern, query).await;
+        unindexed.insert((pattern, query), found);
     }
     let found = served(&fluree, &ledger, patterns[1], "australie").await;
     assert_eq!(
@@ -500,7 +502,8 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
     );
     assert!(found.iter().all(|r| !r.contains("ex:n2")), "{found:?}");
 
-    // Indexed, the same values are found by the arenas that now hold them.
+    // Indexed, the same values are found by the arenas that now hold them,
+    // with the scores novelty's words gave them.
     // (Not `ex:motto`'s: no config names it, so its arena holds its values
     // typed as full text alone, and row by row scores its others by it too.)
     fluree
@@ -510,7 +513,11 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
     let ledger = fluree.ledger(ledger_id).await.expect("indexed");
     let configured = patterns.iter().filter(|p| !p.contains("ex:motto"));
     for (pattern, query) in configured.flat_map(|p| queries.map(|q| (*p, q))) {
-        served(&fluree, &ledger, pattern, query).await;
+        let found = served(&fluree, &ledger, pattern, query).await;
+        // (A tag in another case than novelty wrote names it only indexed.)
+        if !pattern.contains("FR") {
+            assert_eq!(found, unindexed[&(pattern, query)], "{pattern} {query}");
+        }
     }
     let found = served(&fluree, &ledger, patterns[1], "australie").await;
     assert_eq!(found.len(), 2, "the French names, indexed: {found:?}");
