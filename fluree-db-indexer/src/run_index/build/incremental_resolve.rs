@@ -1928,9 +1928,8 @@ async fn walk_commit_chain_since(
                             commits_so_far = commits.len(),
                             "V6 incremental resolve: commit-chain walk exceeded byte budget, aborting"
                         );
-                        return Err(IncrementalResolveError::CommitChain(format!(
-                            "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget}); \
-                             falling back to full rebuild"
+                        return Err(IncrementalResolveError::NeedsRebuild(format!(
+                            "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget})"
                         )));
                     }
                 }
@@ -1991,9 +1990,8 @@ async fn walk_commit_chain_since(
                     commits_so_far = commits.len(),
                     "V6 incremental resolve: commit-chain walk exceeded byte budget, aborting"
                 );
-                return Err(IncrementalResolveError::CommitChain(format!(
-                    "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget}); \
-                     falling back to full rebuild"
+                return Err(IncrementalResolveError::NeedsRebuild(format!(
+                    "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget})"
                 )));
             }
         }
