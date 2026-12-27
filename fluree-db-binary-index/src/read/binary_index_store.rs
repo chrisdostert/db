@@ -4887,6 +4887,25 @@ impl TermView {
         self.store.decode_value_v3(o_type, o_key, p_id, g_id)
     }
 
+    /// [`BinaryIndexStore::decode_term_object`], novelty-aware: a provisional
+    /// term's key can name a text only dictionary novelty holds. A lexical
+    /// form is keyed by the persisted dictionary alone, so the store reads it.
+    pub fn decode_term_object(
+        &self,
+        key: &fluree_db_core::triple_term::TermKey,
+    ) -> io::Result<FlakeValue> {
+        if fluree_db_core::triple_term::is_lexical_term_object(key.o_type) {
+            self.charge_dict_touch()?;
+            return self.store.decode_term_object(key);
+        }
+        self.decode_value_in(
+            key.o_type.as_u16(),
+            key.o_key,
+            key.p_id,
+            fluree_db_core::DEFAULT_GRAPH_ID,
+        )
+    }
+
     /// Decode a value from `(o_kind, dt_id, lang_id)` fields. Novelty-aware.
     ///
     /// `arena_g_id` is the graph whose arena an arena-backed literal (a big

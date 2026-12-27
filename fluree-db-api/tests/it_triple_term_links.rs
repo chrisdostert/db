@@ -1941,6 +1941,57 @@ async fn triple_constructs_the_terms_links_hold() {
     );
 }
 
+/// The object of a term is read where its text is: a text only novelty holds
+/// is not in the index's packs, whatever datatype it is typed by.
+#[tokio::test]
+async fn a_terms_object_reads_back_when_only_novelty_holds_its_text() {
+    // The index knows each datatype, so a new value of it has a key.
+    const TYPED: &str = r#"VERSION "1.2"
+@prefix ex: <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+ex:old ex:page "https://example.org/old"^^xsd:anyURI ~ ex:o1 ; ex:takes "P1Y"^^xsd:duration ~ ex:o2 ;
+  ex:code "stale"^^ex:custom ~ ex:o3 ; ex:data "{\"k\":0}"^^rdf:JSON ~ ex:o4 ; ex:says "said" ~ ex:o5 .
+"#;
+    let (fluree, ledger) = import(
+        &[("typed.ttl", TYPED)],
+        "it/triple-term-links:novel-objects",
+    )
+    .await;
+    let ledger = fluree
+        .insert_turtle(
+            ledger,
+            "VERSION \"1.2\"\n@prefix ex: <http://example.org/> .\n\
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+             ex:doc ex:page \"https://example.org/new\"^^xsd:anyURI ~ ex:n1 {| ex:source ex:web |} ;\n\
+             ex:takes \"P1Y2M3DT4H\"^^xsd:duration ~ ex:n2 {| ex:source ex:web |} ;\n\
+             ex:code \"fresh\"^^ex:custom ~ ex:n3 {| ex:source ex:web |} ;\n\
+             ex:data \"{\\\"k\\\":1}\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> ~ ex:n4 {| ex:source ex:web |} ;\n\
+             ex:says \"plain\" ~ ex:n5 {| ex:source ex:web |} .\n",
+        )
+        .await
+        .expect("novelty")
+        .ledger;
+    let want = strings(&[
+        &["ex:n1", "https://example.org/new"],
+        &["ex:n2", "P1Y2M3DT4H"],
+        &["ex:n3", "fresh"],
+        &["ex:n4", r#"{"k":1}"#],
+        &["ex:n5", "plain"],
+    ]);
+    // By the accessor, and by a quoted pattern.
+    for body in [
+        "SELECT ?r (OBJECT(?t) AS ?o) WHERE { ?r rdf:reifies ?t ; ex:source ex:web } ORDER BY ?r",
+        "SELECT ?r ?o WHERE { ?r rdf:reifies <<( ex:doc ?p ?o )>> ; ex:source ex:web } ORDER BY ?r",
+    ] {
+        assert_eq!(
+            run_link_query(&fluree, &ledger, body.to_string()).await,
+            want,
+            "{body}"
+        );
+    }
+}
+
 /// A SHACL SPARQL constraint over a quoted pattern validates the post-state
 /// with the transaction's own annotations in it, as a committed read would.
 #[cfg(feature = "shacl")]

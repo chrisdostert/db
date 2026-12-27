@@ -626,8 +626,10 @@ pub(crate) fn term_object_binding(
         .binary_store()
         .map(Arc::as_ref)
         .ok_or_else(|| QueryError::Internal("term object decode without a store".into()))?;
-    let val = store
-        .decode_term_object(key)
+    let val = ctx
+        .with_term_view(|terms| terms.decode_term_object(key))
+        .or_else(|| Some(ctx.store_term_view()?.decode_term_object(key)))
+        .unwrap_or_else(|| store.decode_term_object(key))
         .map_err(|e| QueryError::from_io("decode_term_object", e))?;
     Ok(materialized_object_binding(
         store,
