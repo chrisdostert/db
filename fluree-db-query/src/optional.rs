@@ -778,16 +778,8 @@ impl OptionalBuilder for PatternOptionalBuilder {
         )
     }
 
-    /// The bound-object lane coalesces at most the window the join's own
-    /// bound-object lane flushes at: the POST pass costs a seek per distinct
-    /// object, so a larger window saves little, while main answered these
-    /// OPTIONALs row by row and buffered nothing.
     fn seed_coalesce_cap(&self) -> usize {
-        if self.object_probe_column().is_some() {
-            fluree_db_core::BATCHED_JOIN_SIZE.min(optional_seed_coalesce_cap())
-        } else {
-            optional_seed_coalesce_cap()
-        }
+        index_probe_coalesce_cap()
     }
 
     fn build(
@@ -1199,6 +1191,10 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
                 Err(_) | Ok(ProbeLanePlan::Decline)
             )
         })
+    }
+
+    fn seed_coalesce_cap(&self) -> usize {
+        index_probe_coalesce_cap()
     }
 
     fn build(
@@ -2249,6 +2245,14 @@ fn optional_seed_coalesce_cap() -> usize {
             .filter(|&n| n > 0)
             .unwrap_or(512 * 1024)
     })
+}
+
+/// The cap for a lane that probes the index by the driving rows' own subjects
+/// or objects: the window the join's own lanes flush at. Each window is one
+/// sorted pass over what its rows match, so a larger one saves no scan, and
+/// holds every row's answer at once: 500 MB for three OPTIONALs of 250,000.
+fn index_probe_coalesce_cap() -> usize {
+    fluree_db_core::BATCHED_JOIN_SIZE.min(optional_seed_coalesce_cap())
 }
 
 /// Single-shot operator that emits a precomputed set of rows (the distinct
