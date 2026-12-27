@@ -1141,6 +1141,55 @@ async fn sparql_ground_subquery_does_not_wipe_outer_pattern() {
     );
 }
 
+/// Two sub-queries joined on a value each computes: every pair that agrees, one
+/// whose value is unbound agreeing with all (SPARQL 1.2 §18.4), in either
+/// order, and in a time that does not grow with the product of the two.
+#[tokio::test]
+async fn sparql_subqueries_join_on_a_computed_value() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_people(&fluree, "people:main").await;
+    let rows = async |query: String| {
+        let result = support::query_sparql(&fluree, &ledger, &query)
+            .await
+            .unwrap();
+        normalize_rows(&result.to_jsonld(&ledger.snapshot).expect("to_jsonld"))
+    };
+    let one = r#"{ SELECT ?a (LCASE(?x) AS ?key) WHERE { VALUES (?a ?x) { (1 "Ab") (2 "aB") (3 "c") (4 "d") } } }"#;
+    let whole = r#"{ SELECT ?b (LCASE(?y) AS ?key) WHERE { VALUES (?b ?y) { (5 "AB") (6 "C") (7 "e") } } }"#;
+    let some =
+        r#"{ SELECT ?b (LCASE(?y) AS ?key) WHERE { VALUES (?b ?y) { (5 "AB") (6 UNDEF) } } }"#;
+    for (other, expected) in [
+        (whole, json!([[1, 5], [2, 5], [3, 6]])),
+        (
+            some,
+            json!([[1, 5], [2, 5], [1, 6], [2, 6], [3, 6], [4, 6]]),
+        ),
+    ] {
+        for patterns in [[one, other], [other, one]] {
+            let query = format!("SELECT ?a ?b WHERE {{ {} }}", patterns.concat());
+            assert_eq!(rows(query).await, normalize_rows(&expected));
+        }
+    }
+    let many = |v: &str, of: &str| {
+        let values = (0..20_000)
+            .map(|i| format!("(\"{of}{i}\")"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{{ SELECT {v} (LCASE({v}) AS ?key) WHERE {{ VALUES ({v}) {{ {values} }} }} }}")
+    };
+    let query = format!(
+        "SELECT (COUNT(*) AS ?n) WHERE {{ {} {} }}",
+        many("?a", "N"),
+        many("?b", "n")
+    );
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(30), rows(query)).await;
+    assert_eq!(
+        joined.expect("each row against its own"),
+        normalize_rows(&json!([[20_000]]))
+    );
+}
+
 #[tokio::test]
 async fn sparql_subquery_aggregate_order_by_with_limit() {
     // Pattern 2: aggregate ORDER BY `DESC(COUNT(?favNum))` inside a subquery.
