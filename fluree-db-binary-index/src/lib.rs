@@ -50,7 +50,7 @@ pub use format::run_record::{cmp_for_order, cmp_psot, cmp_spot, RunRecord, RunSo
 pub use format::wire_helpers::{
     BinaryGarbageRef, BinaryPrevIndexRef, ClassSegmentRef, ClassStoreRefs, DictPackRefs, DictRefs,
     DictTreeRefs, FulltextArenaRef, GraphArenaRefs, NumBigArenaRef, NumBigChunkRef,
-    PackBranchEntry, SpatialArenaRef, StatsSegmentRef, StatsStoreRefs, TermDictRefs, VectorDictRef,
+    PackBranchEntry, StatsSegmentRef, StatsStoreRefs, TermDictRefs, VectorDictRef,
 };
 
 // ── Arena ───────────────────────────────────────────────────────────────────

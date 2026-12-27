@@ -432,7 +432,7 @@ Rejected:
   solutions a slice keeps depends on how much the fixpoint has derived so far,
   so the rule would derive different facts depending on round order.
 - **Graph-source reads** (a `GRAPH <iri>` naming a graph source, SERVICE,
-  full-text / vector / geo / S2 search): they read data the fixpoint does not
+  full-text / vector / map search): they read data the fixpoint does not
   own and the reasoning cache key does not cover, so a derived fact could
   outlive the source it came from. Naming the source in the query's dataset
   (`fromNamed`, `FROM NAMED`) does not change this: rule bodies read the

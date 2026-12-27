@@ -62,10 +62,9 @@ percent-encoding = "2"
 hashbrown = { workspace = true }
 # Stable bucket positions for resumable subquery join probes
 indexmap = { workspace = true }
-# GeoRust ecosystem for WKT parsing and geometry types (S2 search)
+# Geometry relations, and the map cells geometries are found by
 geo = "0.29"
-geo-types = "0.7"
-wkt = { version = "0.11", features = ["geo-types"] }
+fluree-db-spatial = { path = "../fluree-db-spatial" }
 # Locks of the vector indexes held in memory
 tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
 # Their vectors in full, on disk
@@ -103,13 +102,10 @@ harness = false
 [lints]
 workspace = true
 
-# Real spatial provider (s2 geometry stack) is native-only; wasm32 uses the
-# stub trait re-exported through fluree-db-binary-index::wasm_compat.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 moka = { workspace = true }
 memmap2 = { version = "0.9", optional = true }
 tempfile = { version = "3", optional = true }
-fluree-db-spatial = { path = "../fluree-db-spatial" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # rand/uuid need a JS randomness source on wasm32-unknown-unknown

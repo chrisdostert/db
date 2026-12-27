@@ -17,6 +17,8 @@ mod it_differential_fastpath;
 mod it_filter_pushdown_operators;
 #[path = "it_jsonld_join_batched_lane.rs"]
 mod it_jsonld_join_batched_lane;
+#[path = "it_map_search.rs"]
+mod it_map_search;
 #[path = "it_materializer_decode_errors.rs"]
 mod it_materializer_decode_errors;
 #[path = "it_nested_select_modifiers.rs"]

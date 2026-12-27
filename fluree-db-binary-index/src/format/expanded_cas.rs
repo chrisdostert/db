@@ -428,7 +428,6 @@ mod tests {
             ns_split_mode: fluree_db_core::ns_encoding::NsSplitMode::default(),
             decimal_encoding: fluree_db_core::DecimalEncoding::ArenaOnly,
             num_big_typing: fluree_db_core::NumBigTyping::Declared,
-            map_cells: false,
             pool: None,
             class_store: None,
         }

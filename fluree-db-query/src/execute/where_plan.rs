@@ -119,8 +119,7 @@ pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => false,
+        | Pattern::MapSearch(_) => false,
     })
 }
 
@@ -3403,38 +3402,27 @@ pub fn build_where_operators_seeded_with_needed(
                 i += 1;
             }
 
-            Pattern::GeoSearch(gsp) => {
-                // Geographic proximity search against binary index
+            Pattern::MapSearch(search) => {
                 let child = get_or_empty_seed(operator.take());
                 let augmented_rwv = augmented_at(i + 1);
-                let augmented_ref = augmented_rwv.as_deref();
-
-                operator = Some(Box::new(
-                    crate::geo_search::GeoSearchOperator::new(child, gsp.clone())
-                        .with_out_schema(augmented_ref),
-                ));
+                // A subject already bound has a geometry or two to read and
+                // test: reading them beats reading all that lies in the place.
+                operator = Some(if child.schema().contains(&search.subject_var) {
+                    build_where_operators_seeded(
+                        Some(child),
+                        &search.as_written(),
+                        stats.clone(),
+                        augmented_rwv.as_deref(),
+                        planning,
+                    )?
+                } else {
+                    Box::new(crate::map_search::MapSearchOperator::new(
+                        child,
+                        search.clone(),
+                        augmented_rwv.as_deref(),
+                    ))
+                });
                 i += 1;
-            }
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Pattern::S2Search(s2p) => {
-                // S2 spatial search against spatial index sidecar
-                let child = get_or_empty_seed(operator.take());
-                let augmented_rwv = augmented_at(i + 1);
-                let augmented_ref = augmented_rwv.as_deref();
-
-                operator = Some(Box::new(
-                    crate::s2_search::S2SearchOperator::new(child, s2p.clone())
-                        .with_out_schema(augmented_ref),
-                ));
-                i += 1;
-            }
-            // Spatial search is unsupported on wasm32 (s2 stack is native-only).
-            #[cfg(target_arch = "wasm32")]
-            Pattern::S2Search(_) => {
-                return Err(crate::error::QueryError::UnsupportedFeature(
-                    "spatial (S2) search is unsupported on wasm32".into(),
-                ));
             }
 
             Pattern::Graph {

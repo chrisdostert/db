@@ -365,7 +365,7 @@ fluree mcp serve --toolsets all   # stdio: docs search + memory, for Claude Desk
 | **Vector search** | [Embedded or remote service](docs/indexing-and-search/vector-search.md) |
 | **Reasoning** | [RDFS, OWL 2 QL, OWL 2 RL, Datalog rules](docs/reference/owl-rdfs-support.md) |
 | **Access control** | [Triple-level policy enforcement](docs/concepts/policy-enforcement.md) |
-| **Geospatial** | [GeoSPARQL, S2 cell indexing](docs/indexing-and-search/geospatial.md) |
+| **Geospatial** | [GeoSPARQL, indexed by place](docs/indexing-and-search/geospatial.md) |
 | **Verifiability** | [JWS-signed transactions, Verifiable Credentials](docs/api/signed-requests.md) |
 | **Data sources** | [Apache Iceberg](docs/graph-sources/iceberg.md), [R2RML relational mappings](docs/graph-sources/r2rml.md) |
 | **Storage backends** | [Memory, file, AWS S3 + DynamoDB, IPFS](docs/operations/storage.md) |

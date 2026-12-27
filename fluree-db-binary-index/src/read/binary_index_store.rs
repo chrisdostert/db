@@ -327,7 +327,6 @@ struct GraphIndex {
     order_cids: HashMap<RunSortOrder, ContentId>,
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
-    spatial: HashMap<u32, Arc<dyn crate::wasm_compat::SpatialIndexProvider>>,
     /// Fulltext arenas keyed by `(p_id, lang_id)` — one arena per language
     /// on each property. `@fulltext`-datatype and configured-English content
     /// both resolve to the dict-assigned id for `"en"` and share a bucket.
@@ -341,7 +340,6 @@ impl GraphIndex {
             order_cids: HashMap::new(),
             numbig: HashMap::new(),
             vectors: HashMap::new(),
-            spatial: HashMap::new(),
             fulltext: HashMap::new(),
         }
     }
@@ -860,7 +858,6 @@ impl BinaryIndexStore {
             let gi = graph_indexes.entry(g_id).or_insert_with(GraphIndex::empty);
             gi.numbig = arenas.numbig;
             gi.vectors = arenas.vectors;
-            gi.spatial = arenas.spatial;
             gi.fulltext = arenas.fulltext;
         }
 
@@ -2229,8 +2226,8 @@ impl BinaryIndexStore {
                 let f64_vec: Vec<f64> = vs.as_f32().iter().map(|&x| x as f64).collect();
                 Ok(FlakeValue::Vector(f64_vec.into()))
             }
-            DecodeKind::SpatialArena => Err(io::Error::other(
-                "spatial arena decode not yet implemented in V6",
+            DecodeKind::MapCell => Err(io::Error::other(
+                "a map cell is no value: its fact holds the geometry",
             )),
             DecodeKind::TripleTermDict => self.decode_triple_term(o_key),
         }
@@ -3295,7 +3292,6 @@ impl BinaryIndexStore {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             })
         });
@@ -3894,23 +3890,14 @@ impl BinaryIndexStore {
         &self.dicts.namespaces
     }
 
+    /// Whether the index has the map order: all but `main`'s format do.
+    pub fn has_map(&self) -> bool {
+        self.num_big_typing() == fluree_db_core::NumBigTyping::Declared
+    }
+
     /// Access the o_type table.
     pub fn o_type_table(&self) -> &[OTypeTableEntry] {
         &self.o_type_table
-    }
-
-    /// Spatial provider map for query context configuration.
-    pub fn spatial_provider_map(
-        &self,
-    ) -> HashMap<String, Arc<dyn crate::wasm_compat::SpatialIndexProvider>> {
-        let mut map = HashMap::new();
-        for (g_id, gi) in &self.graph_indexes {
-            for (p_id, provider) in &gi.spatial {
-                let key = format!("{g_id}:{p_id}");
-                map.insert(key, Arc::clone(provider));
-            }
-        }
-        map
     }
 
     /// Fulltext provider map for query context configuration.
@@ -5483,7 +5470,6 @@ async fn build_dictionary_set(
 struct LoadedArenas {
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
-    spatial: HashMap<u32, Arc<dyn crate::wasm_compat::SpatialIndexProvider>>,
     /// Keyed by `(p_id, lang_id)` — one bucket per language on each property.
     fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
 }
@@ -5578,47 +5564,6 @@ async fn load_per_graph_arenas(
             vectors.insert(entry.p_id, arena);
         }
 
-        // Spatial and fulltext arenas.
-        #[allow(unused_mut)]
-        let mut spatial = HashMap::new();
-        // Spatial search is unsupported on wasm32 (s2 geometry stack is
-        // native-only); the provider map stays empty. SEAM(wasm).
-        #[cfg(not(target_arch = "wasm32"))]
-        for sp_ref in &ga.spatial {
-            let root_bytes = cs.get(&sp_ref.root_cid).await.map_err(storage_io_error)?;
-            let spatial_root: fluree_db_spatial::SpatialIndexRoot =
-                serde_json::from_slice(&root_bytes).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("spatial root: {e}"))
-                })?;
-
-            // Pre-fetch all spatial blobs, keyed by digest_hex.
-            let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
-            for cid in [&sp_ref.manifest, &sp_ref.arena]
-                .into_iter()
-                .chain(sp_ref.leaflets.iter())
-            {
-                let bytes = cs.get(cid).await.map_err(storage_io_error)?;
-                blob_cache.insert(cid.address_digest(), bytes.into_vec());
-            }
-            let blob_cache = Arc::new(blob_cache);
-
-            let snapshot =
-                fluree_db_spatial::SpatialIndexSnapshot::load_from_cas(spatial_root, move |hash| {
-                    blob_cache.get(hash).cloned().ok_or_else(|| {
-                        fluree_db_spatial::SpatialError::ChunkNotFound(hash.to_string())
-                    })
-                })
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("spatial snapshot load: {e}"),
-                    )
-                })?;
-            let provider: Arc<dyn crate::wasm_compat::SpatialIndexProvider> =
-                Arc::new(fluree_db_spatial::EmbeddedSpatialProvider::new(snapshot));
-            spatial.insert(sp_ref.p_id, provider);
-        }
-
         // One arena per property and language: a ledger of text in many
         // languages has hundreds, each small, so they are fetched at once.
         let fulltext = {
@@ -5647,7 +5592,6 @@ async fn load_per_graph_arenas(
             LoadedArenas {
                 numbig,
                 vectors,
-                spatial,
                 fulltext,
             },
         );
@@ -6055,7 +5999,6 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    spatial: HashMap::new(),
                     fulltext: HashMap::new(),
                 })
                 .vectors
@@ -6867,7 +6810,6 @@ pub(crate) mod tests {
             g_id: 0,
             numbig: Vec::new(),
             vectors: Vec::new(),
-            spatial: Vec::new(),
             fulltext,
         };
         let started = Instant::now();
@@ -6970,7 +6912,6 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    spatial: HashMap::new(),
                     fulltext: HashMap::new(),
                 }),
             );
@@ -7806,7 +7747,6 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             }),
         );
@@ -7869,7 +7809,6 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             }),
         );

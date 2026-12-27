@@ -81,8 +81,7 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
         | Pattern::Values { .. }
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => None,
+        | Pattern::MapSearch(_) => None,
     }
 }
 

@@ -160,6 +160,29 @@ impl Holder {
         replayed
     }
 
+    /// How many rows the index's map order has, those only history holds
+    /// included.
+    async fn on_map(&self) -> usize {
+        use fluree_db_binary_index::RunSortOrder;
+        use fluree_db_core::ContentStore as _;
+        let root = self.root().await;
+        let store = self.fluree.branched_content_store(&self.id).await.unwrap();
+        let mut rows = 0;
+        for order in &root.default_graph_orders {
+            for leaf in order
+                .leaves
+                .iter()
+                .filter(|_| order.order == RunSortOrder::Cell)
+            {
+                rows += leaf.row_count as usize;
+                if let Some(history) = &leaf.sidecar_cid {
+                    rows += store.get(history).await.unwrap().len();
+                }
+            }
+        }
+        rows
+    }
+
     /// The files under storage holding any of `needles`.
     fn holding(&self, needles: &[Vec<u8>]) -> Vec<PathBuf> {
         files_holding(self.dir.path(), needles)
@@ -348,7 +371,10 @@ async fn an_erased_value_is_left_in_no_structure_of_the_index() {
     let mut run = |name: &'static str, case: tokio::task::JoinHandle<()>| cases.push((name, case));
     for &structure in IndexStructure::ALL {
         match structure {
-            IndexStructure::Rows => run("number", tokio::spawn(a_number_in_its_row())),
+            IndexStructure::Rows => {
+                run("number", tokio::spawn(a_number_in_its_row()));
+                run("geometry", tokio::spawn(a_geometry()));
+            }
             IndexStructure::PooledRows => {
                 run("pooled string", tokio::spawn(a_string_in_a_pooled_graph()));
             }
@@ -360,7 +386,6 @@ async fn an_erased_value_is_left_in_no_structure_of_the_index() {
             IndexStructure::Identifiers => run("reference", tokio::spawn(a_reference())),
             IndexStructure::BigNumbers => run("big number", tokio::spawn(a_big_number())),
             IndexStructure::Vectors => run("vector", tokio::spawn(a_vector())),
-            IndexStructure::Geometries => run("geometry", tokio::spawn(a_geometry())),
             IndexStructure::FullText => run("full text", tokio::spawn(a_full_text_value())),
             IndexStructure::TripleTerms => {
                 run("triple term", tokio::spawn(a_string_a_triple_term_spells()));
@@ -552,15 +577,16 @@ async fn a_geometry() {
         IndexerConfig::default(),
     )
     .await;
-    holder.assert_has(IndexStructure::Geometries).await;
     let secret = text("42.3601");
-    assert!(under(&holder.holding(&secret), "/index/spatial/"));
+    assert!(!holder.holding(&secret).is_empty());
+    assert!(holder.on_map().await > 0);
 
     assert_eq!(
         holder.erase(all_of("alice", "track")).await,
-        Rewrote::Rebuilt
+        Rewrote::Leafwise
     );
     assert_eq!(holder.holding(&secret), no_files());
+    assert_eq!(holder.on_map().await, 0);
     assert_eq!(holder.objects("alice", "age").await, vec![json!(41)]);
 }
 

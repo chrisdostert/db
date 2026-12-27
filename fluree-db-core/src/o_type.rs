@@ -171,7 +171,7 @@ impl OType {
     /// A shape in the map order (`RunSortOrder::Cell`), which alone holds it:
     /// `o_key` is a map cell the shape lies in. The fact itself has the type of
     /// its `geo:wktLiteral` text.
-    pub const SPATIAL_COMPLEX: Self = Self(0x800C);
+    pub const MAP_CELL: Self = Self(0x800C);
     /// RDF 1.2 triple term — `o_key` is a triple-term dictionary handle
     /// (`(inner p_id << 32) | seq`, see `fluree_db_core::triple_term`).
     pub const TRIPLE_TERM: Self = Self(0x800D);
@@ -575,7 +575,7 @@ impl OType {
             0x8009 => DecodeKind::VectorArena,
             0x800A => DecodeKind::StringDict, // fulltext (string dict + BM25)
             0x800B => DecodeKind::NumBigArena,
-            0x800C => DecodeKind::SpatialArena,
+            0x800C => DecodeKind::MapCell,
             0x800D => DecodeKind::TripleTermDict,
             0x800E..=0x8014 => DecodeKind::NumBigArena,
             _ => DecodeKind::Sentinel, // future Fluree domains
@@ -635,8 +635,8 @@ pub enum DecodeKind {
     VectorArena,
     /// NumBig arena handle (per-predicate).
     NumBigArena,
-    /// Spatial arena handle (per-predicate).
-    SpatialArena,
+    /// Map cell: a row of the map order, whose fact holds the value.
+    MapCell,
     /// Triple-term dictionary handle (ledger-global, partitioned by inner predicate).
     TripleTermDict,
     /// Exact inline `xsd:decimal` — o_key is an order-preserving base-10 float
@@ -671,7 +671,7 @@ impl DecodeKind {
             20 => Some(Self::JsonArena),
             21 => Some(Self::VectorArena),
             22 => Some(Self::NumBigArena),
-            23 => Some(Self::SpatialArena),
+            23 => Some(Self::MapCell),
             24 => Some(Self::TripleTermDict),
             25 => Some(Self::Decimal),
             _ => None,
@@ -729,7 +729,7 @@ impl fmt::Debug for OType {
             0x8009 => write!(f, "OType::VECTOR"),
             0x800A => write!(f, "OType::FULLTEXT"),
             0x800B => write!(f, "OType::NUM_BIG_OVERFLOW"),
-            0x800C => write!(f, "OType::SPATIAL_COMPLEX"),
+            0x800C => write!(f, "OType::MAP_CELL"),
             0x800D => write!(f, "OType::TRIPLE_TERM"),
             0x800E => write!(f, "OType::NUM_BIG_INTEGER"),
             0x800F => write!(f, "OType::NUM_BIG_DECIMAL"),

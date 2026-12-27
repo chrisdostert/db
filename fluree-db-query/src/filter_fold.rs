@@ -368,8 +368,7 @@ fn rename_is_sound_in_body(body: &[Pattern], drop: VarId) -> bool {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => !p.referenced_vars().contains(&drop),
+        | Pattern::MapSearch(_) => !p.referenced_vars().contains(&drop),
     })
 }
 

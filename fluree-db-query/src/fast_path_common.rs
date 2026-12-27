@@ -2948,7 +2948,7 @@ pub(crate) fn overlay_ops_cached(
     in_execution || crate::reasoning_ops::cached(ctx, store, g_id, order, pred_sid)
 }
 
-fn cached_ops_entry(
+pub(crate) fn cached_ops_entry(
     ctx: &ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
     g_id: GraphId,

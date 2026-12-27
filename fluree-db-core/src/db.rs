@@ -941,10 +941,10 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     }
     let version = bytes[4];
     // `main`'s roots (FIR6 version 2 adds `lang_id` to each
-    // `FulltextArenaRef`) and v5 roots (version 4). The authoritative parser
+    // `FulltextArenaRef`) and v5 roots (version 5). The authoritative parser
     // (`IndexRoot::decode` in `fluree-db-binary-index`) enforces version
     // matching for the full-root deserialization path.
-    if !matches!(version, 1 | 2 | 4) {
+    if !matches!(version, 1 | 2 | 5) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("FIR6: unsupported version {version}"),
@@ -976,19 +976,19 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
     const FLAG_EXT_HAS_POOL: u8 = 1 << 4;
     const FLAG_EXT_HAS_TERM_DICT: u8 = 1 << 7;
     let flags_ext = bytes[6];
-    let has_term_dict_section = version == 4 && flags_ext & FLAG_EXT_HAS_TERM_DICT != 0;
+    let has_term_dict_section = version == 5 && flags_ext & FLAG_EXT_HAS_TERM_DICT != 0;
     let has_graph_drops_section = flags_ext & FLAG_EXT_GRAPH_DROPS != 0;
     // Second extended-flags byte at bytes[7] (v5 only): the statistics store.
     const FLAG_EXT2_HAS_STATS_STORE: u8 = 1 << 0;
     const FLAG_EXT2_GRAPH_STATS_IN_STORE: u8 = 1 << 1;
-    let has_stats_store_section = version == 4 && bytes[7] & FLAG_EXT2_HAS_STATS_STORE != 0;
+    let has_stats_store_section = version == 5 && bytes[7] & FLAG_EXT2_HAS_STATS_STORE != 0;
     let graph_stats_in_store =
         has_stats_store_section && bytes[7] & FLAG_EXT2_GRAPH_STATS_IN_STORE != 0;
     // The per-graph class tables, and maybe their union, in the statistics
     // store's class objects, whose references follow the store's.
     const FLAG_EXT2_CLASS_DETAIL_IN_STORE: u8 = 1 << 2;
     const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
-    let class_detail_in_store = version == 4 && bytes[7] & FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0;
+    let class_detail_in_store = version == 5 && bytes[7] & FLAG_EXT2_CLASS_DETAIL_IN_STORE != 0;
     let class_union_in_store =
         class_detail_in_store && bytes[7] & FLAG_EXT2_CLASS_UNION_IN_STORE != 0;
     let has_list_meta = if flags_ext & FLAG_EXT_LIST_META_TRACKED == 0 {
@@ -1145,7 +1145,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
 
     /// A graph id or graph count: 16-bit in `main`'s v2 roots, 32-bit in v5.
     fn read_graph_width(bytes: &[u8], pos: &mut usize, version: u8) -> std::io::Result<u32> {
-        if version >= 4 {
+        if version >= 5 {
             read_u32(bytes, pos)
         } else {
             read_u16(bytes, pos).map(u32::from)
@@ -1160,7 +1160,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         let nb_count = read_u16(bytes, pos)? as usize;
         for _ in 0..nb_count {
             let _p_id = read_u32(bytes, pos)?;
-            if version >= 4 {
+            if version >= 5 {
                 let chunk_count = read_u32(bytes, pos)?;
                 for _ in 0..chunk_count {
                     let _entries = read_u32(bytes, pos)?;
@@ -1180,17 +1180,12 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
                 skip_cid(bytes, pos)?;
             }
         }
-        // spatial
-        let sp_count = read_u16(bytes, pos)? as usize;
-        for _ in 0..sp_count {
-            let _p_id = read_u32(bytes, pos)?;
-            skip_cid(bytes, pos)?; // root_cid
-            skip_cid(bytes, pos)?; // manifest
-            skip_cid(bytes, pos)?; // arena
-            let leaflet_count = read_u16(bytes, pos)? as usize;
-            for _ in 0..leaflet_count {
-                skip_cid(bytes, pos)?;
-            }
+        // `main`'s spatial stores, which `IndexRoot::decode` refuses alike.
+        if version < 5 && read_u16(bytes, pos)? != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "FIR6: a spatial store of `main`: reindex",
+            ));
         }
         // fulltext (v2 adds `lang_id: u16` per entry)
         let ft_count = read_u16(bytes, pos)? as usize;
@@ -1297,7 +1292,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         for _ in 0..leaf_count {
             // first_key + last_key (RunRecordV2 ordered key): 34 bytes, the
             // 30 of `main`'s roots, whose keys hold a 32-bit `o_i`.
-            let record_v2_wire_size: usize = if version >= 4 { 34 } else { 30 };
+            let record_v2_wire_size: usize = if version >= 5 { 34 } else { 30 };
             ensure(bytes, pos, record_v2_wire_size, "RunRecordV2 first_key")?;
             pos += record_v2_wire_size;
             ensure(bytes, pos, record_v2_wire_size, "RunRecordV2 last_key")?;
@@ -1458,7 +1453,7 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
 
     // How many string ids a bulk import left in the order of their strings.
     const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
-    if version == 4 && bytes[7] & FLAG_EXT2_ORDERED_STRING_IDS != 0 {
+    if version == 5 && bytes[7] & FLAG_EXT2_ORDERED_STRING_IDS != 0 {
         ensure(bytes, pos, 4, "ordered string ids")?;
         pos += 4;
     }

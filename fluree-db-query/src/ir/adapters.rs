@@ -2,13 +2,13 @@
 //! RDF graph, exposed to the query pipeline as if they were triple matches.
 //!
 //! Each pattern in this module wraps a non-graph source — a BM25 full-text
-//! index, a vector index, a geo binary index, an S2 spatial sidecar, an
-//! Iceberg table reachable via R2RML mappings — and gives it a plug shape
+//! index, a vector index, the map order of the binary index, an Iceberg table reachable via R2RML mappings — and gives it a plug shape
 //! that fits where a `Pattern::Triple` would otherwise sit.
 
-use crate::ir::Expression;
+use crate::ir::triple::{Ref, Term, TriplePattern};
+use crate::ir::{Expression, Function, Pattern};
 use crate::var_registry::VarId;
-use fluree_db_core::Sid;
+use fluree_db_core::{FlakeValue, Sid};
 
 // ============================================================================
 // Index Search Pattern (BM25 Full-Text Search)
@@ -303,251 +303,122 @@ impl VectorSearchPattern {
 }
 
 // ============================================================================
-// GeoSearch Pattern
+// MapSearch Pattern
 // ============================================================================
 
-/// Geographic proximity search pattern - index-accelerated spatial queries.
+/// The facts of one property whose geometry passes a test against another
+/// geometry, read from the map order of the index.
 ///
-/// Queries the binary index for GeoPoint values within a specified radius
-/// of a center point. Uses the latitude-primary encoding for efficient
-/// latitude-band scans, then applies haversine post-filter for exact distance.
-///
-/// # Source Patterns
-///
-/// Created by `geo_rewrite` from Triple + Bind(geof:distance) + Filter patterns:
-///
-/// ```json
-/// { "@id": "?place", "ex:location": "?loc" },
-/// ["bind", "?dist", "(geof:distance ?loc \"POINT(2.3522 48.8566)\")"],
-/// ["filter", "(<= ?dist 500000)"]
-/// ```
-#[derive(Debug, Clone)]
-pub struct GeoSearchPattern {
-    /// Predicate SID for the location property to search
-    pub predicate: Sid,
-
-    /// Center point for proximity search
-    pub center: GeoSearchCenter,
-
-    /// Search radius in meters
-    pub radius_meters: f64,
-
-    /// Maximum number of results (optional)
-    pub limit: Option<usize>,
-
-    /// Variable to bind the subject IRI (required)
-    pub subject_var: VarId,
-
-    /// Variable to bind the distance in meters (optional)
-    pub distance_var: Option<VarId>,
-
-    /// Variable to bind the matching point, as the `geo:wktLiteral` the
-    /// triple it replaces would bind (optional)
-    pub location_var: Option<VarId>,
-}
-
-/// Center point for geo search - can be constant or variable.
-#[derive(Debug, Clone)]
-pub enum GeoSearchCenter {
-    /// Constant lat/lng coordinates
-    Const { lat: f64, lng: f64 },
-    /// Variable reference (bound at runtime to a GeoPoint value)
-    Var(VarId),
-}
-
-impl GeoSearchPattern {
-    /// Create a new geo search pattern
-    pub fn new(
-        predicate: Sid,
-        center: GeoSearchCenter,
-        radius_meters: f64,
-        subject_var: VarId,
-    ) -> Self {
-        Self {
-            predicate,
-            center,
-            radius_meters,
-            limit: None,
-            subject_var,
-            distance_var: None,
-            location_var: None,
-        }
-    }
-
-    /// Set the result limit
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-
-    /// Set the distance binding variable
-    pub fn with_distance_var(mut self, var: VarId) -> Self {
-        self.distance_var = Some(var);
-        self
-    }
-
-    /// Set the variable bound to the matching point
-    pub fn with_location_var(mut self, var: VarId) -> Self {
-        self.location_var = Some(var);
-        self
-    }
-
-    /// Variables this pattern adds to the row's binding set: the matching
-    /// subject IRI, plus the optional distance and point bindings.
-    pub fn produced_vars(&self) -> Vec<VarId> {
-        let mut vars = vec![self.subject_var];
-        vars.extend(self.distance_var);
-        vars.extend(self.location_var);
-        vars
-    }
-
-    /// Variables mentioned anywhere in this pattern: produced bindings plus
-    /// the center point when it's a variable rather than a constant.
-    pub fn referenced_vars(&self) -> Vec<VarId> {
-        let mut vars = self.produced_vars();
-        if let GeoSearchCenter::Var(v) = &self.center {
-            vars.push(*v);
-        }
-        vars
-    }
-}
-
-// ============================================================================
-// S2 Spatial Search Pattern
-// ============================================================================
-
-/// S2-based spatial search pattern for complex geometry queries.
-///
-/// Uses the S2 spatial index sidecar for efficient queries on non-point
-/// geometries (polygons, linestrings, etc.). Supports:
-/// - `within`: subjects whose geometry is within query geometry
-/// - `contains`: subjects whose geometry contains query geometry
-/// - `intersects`: subjects whose geometry intersects query geometry
-///
-/// # Example (within query)
+/// `map_rewrite` makes it from a triple and the filter over its object, and it
+/// gives the rows those would:
 ///
 /// ```sparql
-/// ?building geo:sfWithin "POLYGON((...))".
+/// ?county ex:boundary ?shape
+/// FILTER(geof:sfContains(?shape, ?point))
 /// ```
 #[derive(Debug, Clone)]
-pub struct S2SearchPattern {
-    /// Spatial predicate type
-    pub operation: S2SpatialOp,
-
-    /// Variable to bind matching subject IRIs
+pub struct MapSearchPattern {
+    /// The triple's property.
+    pub predicate: Sid,
+    /// The triple's subject.
     pub subject_var: VarId,
-
-    /// Query geometry specification (WKT literal or variable)
-    pub query_geom: S2QueryGeom,
-
-    /// Predicate IRI whose geometries are indexed (e.g., "http://example.org/hasGeometry").
-    ///
-    /// Used to route to the correct spatial index provider when multiple predicates
-    /// have spatial indexes. If None, uses the default/only provider.
-    pub predicate: Option<String>,
-
-    /// Optional variable to bind distance (for nearby queries)
-    pub distance_var: Option<VarId>,
-
-    /// Optional limit on results
-    pub limit: Option<usize>,
-
-    /// Spatial index alias (e.g., "geo-index:main")
-    pub spatial_index_alias: Option<String>,
+    /// The triple's object: the geometry that passed.
+    pub shape_var: VarId,
+    /// The geometry it is tested against: a constant or a variable.
+    pub place: Expression,
+    pub test: MapTest,
+    /// About how many rows the index holds where it looks.
+    pub rows: f64,
 }
 
-/// Spatial operation types for S2 queries.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum S2SpatialOp {
-    /// Subject geometry is within query geometry
-    Within,
-    /// Subject geometry contains query geometry
-    Contains,
-    /// Subject geometry intersects query geometry
-    Intersects,
-    /// Proximity query (like GeoSearch but using S2 sidecar)
-    Nearby { radius_meters: f64 },
-}
-
-/// Query geometry for S2 searches - constant WKT or variable reference.
+/// How a [`MapSearchPattern`]'s geometry must stand to its `place`.
 #[derive(Debug, Clone)]
-pub enum S2QueryGeom {
-    /// Constant WKT literal
-    Wkt(String),
-    /// Variable reference (bound to WKT string or GeoPoint at runtime)
-    Var(VarId),
-    /// Constant point (for nearby queries)
-    Point { lat: f64, lng: f64 },
+pub enum MapTest {
+    /// A point at most `meters` away, or nearer than that unless `closed`.
+    Near {
+        meters: f64,
+        closed: bool,
+        /// Bound to the distance.
+        distance_var: Option<VarId>,
+    },
+    /// `relation(shape, place)`, or `relation(place, shape)` unless
+    /// `shape_first`: one of `geof:sfContains`, `geof:sfWithin`,
+    /// `geof:sfIntersects`.
+    Relates {
+        relation: Function,
+        shape_first: bool,
+    },
 }
 
-impl S2SearchPattern {
-    fn new(operation: S2SpatialOp, subject_var: VarId, query_geom: S2QueryGeom) -> Self {
-        Self {
-            operation,
-            subject_var,
-            query_geom,
-            predicate: None,
-            distance_var: None,
-            limit: None,
-            spatial_index_alias: None,
+impl MapSearchPattern {
+    /// The patterns it stands for: its property's triple, then its test.
+    pub fn as_written(&self) -> Vec<Pattern> {
+        let shape = Expression::Var(self.shape_var);
+        let triple = Pattern::Triple(TriplePattern::new(
+            Ref::Var(self.subject_var),
+            Ref::Sid(self.predicate.clone()),
+            Term::Var(self.shape_var),
+        ));
+        match &self.test {
+            MapTest::Near {
+                meters,
+                closed,
+                distance_var,
+            } => {
+                let distance =
+                    Expression::call(Function::GeofDistance, vec![shape, self.place.clone()]);
+                let within = |distance| {
+                    let meters = Expression::Const(FlakeValue::Double(*meters));
+                    Pattern::Filter(match closed {
+                        true => Expression::le(distance, meters),
+                        false => Expression::lt(distance, meters),
+                    })
+                };
+                match distance_var {
+                    Some(var) => vec![
+                        triple,
+                        Pattern::Bind {
+                            var: *var,
+                            expr: distance,
+                        },
+                        within(Expression::Var(*var)),
+                    ],
+                    None => vec![triple, within(distance)],
+                }
+            }
+            MapTest::Relates {
+                relation,
+                shape_first,
+            } => {
+                let args = match shape_first {
+                    true => vec![shape, self.place.clone()],
+                    false => vec![self.place.clone(), shape],
+                };
+                vec![
+                    triple,
+                    Pattern::Filter(Expression::call(relation.clone(), args)),
+                ]
+            }
         }
     }
 
-    /// Create a new within pattern
-    pub fn within(subject_var: VarId, query_geom: S2QueryGeom) -> Self {
-        Self::new(S2SpatialOp::Within, subject_var, query_geom)
-    }
-
-    /// Create a new contains pattern
-    pub fn contains(subject_var: VarId, query_geom: S2QueryGeom) -> Self {
-        Self::new(S2SpatialOp::Contains, subject_var, query_geom)
-    }
-
-    /// Create a new intersects pattern
-    pub fn intersects(subject_var: VarId, query_geom: S2QueryGeom) -> Self {
-        Self::new(S2SpatialOp::Intersects, subject_var, query_geom)
-    }
-
-    /// Create a new nearby pattern
-    pub fn nearby(subject_var: VarId, center: S2QueryGeom, radius_meters: f64) -> Self {
-        Self::new(S2SpatialOp::Nearby { radius_meters }, subject_var, center)
-    }
-
-    /// Set the predicate IRI for index routing
-    pub fn with_predicate(mut self, predicate: impl Into<String>) -> Self {
-        self.predicate = Some(predicate.into());
-        self
-    }
-
-    /// Set distance variable (for nearby queries)
-    pub fn with_distance_var(mut self, var: VarId) -> Self {
-        self.distance_var = Some(var);
-        self
-    }
-
-    /// Set limit
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-
-    /// Variables this pattern adds to the row's binding set: the matching
-    /// subject IRI, plus the optional distance binding.
+    /// The variables it binds.
     pub fn produced_vars(&self) -> Vec<VarId> {
-        let mut vars = vec![self.subject_var];
-        if let Some(v) = self.distance_var {
-            vars.push(v);
+        let mut vars = vec![self.subject_var, self.shape_var];
+        if let MapTest::Near { distance_var, .. } = &self.test {
+            vars.extend(*distance_var);
         }
         vars
     }
 
-    /// Variables mentioned anywhere in this pattern: produced bindings plus
-    /// the query geometry when it's a variable rather than a constant.
+    /// The variables that must be bound before it.
+    pub fn required_input_vars(&self) -> Vec<VarId> {
+        self.place.referenced_vars()
+    }
+
     pub fn referenced_vars(&self) -> Vec<VarId> {
         let mut vars = self.produced_vars();
-        if let S2QueryGeom::Var(v) = &self.query_geom {
-            vars.push(*v);
-        }
+        vars.extend(self.required_input_vars());
         vars
     }
 }

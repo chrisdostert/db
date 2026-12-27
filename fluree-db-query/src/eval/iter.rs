@@ -127,7 +127,7 @@ pub fn eval_reduce<R: RowAccess>(
 
 /// A [`RowAccess`] that binds nothing — the base for evaluating a predicate
 /// that references only its own overlaid locals.
-struct EmptyRow;
+pub(crate) struct EmptyRow;
 
 impl RowAccess for EmptyRow {
     fn get(&self, _var: VarId) -> Option<&Binding> {

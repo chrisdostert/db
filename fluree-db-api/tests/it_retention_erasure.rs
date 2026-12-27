@@ -3561,11 +3561,10 @@ async fn a_value_outside_the_leaves_is_purged_by_a_rebuild() {
         .is_empty());
 }
 
-/// A geometry's text is kept in its graph's spatial arena as well as the
-/// string dictionary, which leaf by leaf erasure does not rewrite: the
-/// holder's index is rebuilt, and no index file keeps the text.
+/// A geometry goes leaf by leaf, its rows on the map with it, and no index
+/// file keeps the text.
 #[tokio::test]
-async fn an_erased_geometry_is_purged_by_a_rebuild() {
+async fn an_erased_geometry_is_purged_leaf_by_leaf() {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
@@ -3582,16 +3581,6 @@ async fn an_erased_geometry_is_purged_by_a_rebuild() {
     )
     .await;
     reindex(&fluree, &id).await;
-    let in_spatial_index = |dir: &std::path::Path| {
-        files_holding(dir, "LINESTRING")
-            .into_iter()
-            .filter(|f| f.to_string_lossy().contains("/index/spatial/"))
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        !in_spatial_index(dir.path()).is_empty(),
-        "fixture: the spatial arena holds the geometry"
-    );
     publish_erasure(
         &fluree,
         &id,
@@ -3610,12 +3599,8 @@ async fn an_erased_geometry_is_purged_by_a_rebuild() {
     let report = fluree.run_purge_pass(&id, Duration::ZERO).await.unwrap();
     assert_eq!(
         (report.purged, report.leafwise, report.rebuilt),
-        (1, 0, 1),
+        (1, 1, 0),
         "{report:?}"
-    );
-    assert_eq!(
-        in_spatial_index(dir.path()),
-        Vec::<std::path::PathBuf>::new()
     );
     assert_eq!(
         files_holding(dir.path(), "42.3601"),

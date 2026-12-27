@@ -90,8 +90,7 @@ macro_rules! walk {
                     | Pattern::IndexSearch(_)
                     | Pattern::VectorSearch(_)
                     | Pattern::R2rml(_)
-                    | Pattern::GeoSearch(_)
-                    | Pattern::S2Search(_)
+                    | Pattern::MapSearch(_)
                     | Pattern::Service(_) => {}
                 }
             }

@@ -50,7 +50,7 @@ Storage of RDF 1.2 edge annotations: the `rdf:reifies` link as the record, the t
 
 ### [Spatial Index](spatial-index.md)
 
-Geospatial indexing internals: inline GeoPoint encoding (packed 60-bit lat/lng for POINT geometries with latitude-band scans) and the S2 cell-based index for complex geometries, plus the query pipeline and time-travel semantics.
+Geospatial indexing internals: map cells, the map order of the main index, and how geometry filters read it.
 
 ### [Namespace allocation and fallback modes](namespace-allocation.md)
 

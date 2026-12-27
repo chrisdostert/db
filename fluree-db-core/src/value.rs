@@ -51,8 +51,8 @@ use std::sync::Arc;
 /// - Longitude scaled from [-180, 180] to [0, 2^30-1] in lower 30 bits
 /// - Precision is approximately 0.3mm at the equator
 ///
-/// **Important**: The sort order is latitude-primary (south-to-north), which
-/// enables efficient latitude-band scans for proximity queries.
+/// The sort order is latitude-primary (south-to-north). Points are found by
+/// place in the map order of the index, whose keys are map cells.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct GeoPointBits(pub u64);

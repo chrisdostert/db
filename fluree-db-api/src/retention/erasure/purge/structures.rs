@@ -61,7 +61,6 @@ index_structures! {
     Identifiers,
     BigNumbers,
     Vectors,
-    Geometries,
     /// The terms of each full-text value.
     FullText,
     TripleTerms,
@@ -127,7 +126,6 @@ impl IndexStructure {
             total_retracts: _,
             has_annotations: _,
             has_list_meta: _,
-            map_cells: _,
             graph_drops: _,
             // Identifiers.
             namespace_codes: _,
@@ -165,26 +163,19 @@ impl IndexStructure {
         if pool.is_some() {
             present.push(Self::PooledRows);
         }
-        let mut arenas = [false; 4];
+        let mut arenas = [false; 3];
         for arena in graph_arenas {
             let GraphArenaRefs {
                 g_id: _,
                 numbig,
                 vectors,
-                spatial,
                 fulltext,
             } = arena;
             arenas[0] |= !numbig.is_empty();
             arenas[1] |= !vectors.is_empty();
-            arenas[2] |= !spatial.is_empty();
-            arenas[3] |= !fulltext.is_empty();
+            arenas[2] |= !fulltext.is_empty();
         }
-        let of_arenas = [
-            Self::BigNumbers,
-            Self::Vectors,
-            Self::Geometries,
-            Self::FullText,
-        ];
+        let of_arenas = [Self::BigNumbers, Self::Vectors, Self::FullText];
         present.extend(
             of_arenas
                 .into_iter()
@@ -230,10 +221,13 @@ impl IndexStructure {
             | DecodeKind::GeoPoint
             | DecodeKind::BlankNode => Self::Rows,
             DecodeKind::IriRef => Self::Identifiers,
-            DecodeKind::StringDict | DecodeKind::JsonArena | DecodeKind::Duration => Self::Strings,
+            // A shape's rows on the map name its text.
+            DecodeKind::StringDict
+            | DecodeKind::MapCell
+            | DecodeKind::JsonArena
+            | DecodeKind::Duration => Self::Strings,
             DecodeKind::NumBigArena => Self::BigNumbers,
             DecodeKind::VectorArena => Self::Vectors,
-            DecodeKind::SpatialArena => Self::Geometries,
             DecodeKind::TripleTermDict => Self::TripleTerms,
         }
     }
@@ -263,14 +257,6 @@ impl IndexStructure {
             // No vector has a key yet, so its erasure rebuilds before this is
             // asked; this arm is for when one does.
             Self::BigNumbers | Self::Vectors => kept_in == self,
-            // A geometry's text is a string its graph's arena keeps too.
-            Self::Geometries => {
-                kept_in == self
-                    || (kept_in == Self::Strings
-                        && in_its_graphs_arenas(&|arena| {
-                            arena.spatial.iter().any(|s| s.p_id == event.p_id)
-                        }))
-            }
             Self::FullText => {
                 kept_in == Self::Strings
                     && (o_type == OType::FULLTEXT
@@ -294,7 +280,6 @@ impl IndexStructure {
             | Self::Identifiers
             | Self::BigNumbers
             | Self::Vectors
-            | Self::Geometries
             | Self::FullText
             | Self::TripleTerms => Reported::Dictionary,
             Self::ValueStatistics | Self::ClassStatistics => Reported::Statistics,
@@ -312,9 +297,7 @@ impl IndexStructure {
             Self::Rows => found(replays(reading, false).await?),
             Self::PooledRows => found(replays(reading, true).await?),
             Self::Identifiers => Residue::Clean,
-            Self::Vectors | Self::Geometries | Self::FullText | Self::TripleTerms => {
-                Residue::Unread
-            }
+            Self::Vectors | Self::FullText | Self::TripleTerms => Residue::Unread,
             Self::Strings => match reading.index {
                 Some(index) => found(interns_an_erased_string(reading, index)?),
                 None => Residue::Unread,

@@ -102,7 +102,6 @@ impl Index {
     /// Every graph's map rows are its geometries' cells at every `t`. Returns
     /// how many there are now.
     fn check(&self, when: &str) -> usize {
-        assert!(self.root.map_cells, "{when}");
         let mut shapes = ShapeCells::new(&self.root.o_type_registry());
         let mut now = 0;
         for g_id in 0..=self.root.graph_iris.len() as GraphId {

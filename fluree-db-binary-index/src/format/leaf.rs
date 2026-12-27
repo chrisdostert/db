@@ -1045,8 +1045,9 @@ pub struct LeafletDirEntryV3 {
 impl LeafletDirEntryV3 {
     /// Whether this leaflet's directory keys allow one of `keys` (sorted
     /// ascending): subjects for SPOT; for PSOT, `p_id`'s subjects, or the
-    /// leaflet's own predicate's when `p_id` is `None`; objects for a
-    /// single-`o_type` OPST leaflet. A leaflet its keys can't bound may hold
+    /// leaflet's own predicate's when `p_id` is `None`; objects for an
+    /// OPST leaflet of one `o_type`, and a POST or map leaflet of one predicate
+    /// and `o_type`. A leaflet its keys can't bound may hold
     /// any key. Rows a history replay restores can lie outside these keys.
     pub fn may_hold_keys(&self, order: RunSortOrder, p_id: Option<u32>, keys: &[u64]) -> bool {
         let first = read_ordered_key_v2(order, &self.first_key);
@@ -1081,6 +1082,9 @@ impl LeafletDirEntryV3 {
                 (first.s_id.as_u64(), last.s_id.as_u64())
             }
             (RunSortOrder::Opst, _) if first.o_type == last.o_type => (first.o_key, last.o_key),
+            (RunSortOrder::Post, _) if (first.p_id, first.o_type) == (last.p_id, last.o_type) => {
+                (first.o_key, last.o_key)
+            }
             _ => return true,
         };
         let i = keys.partition_point(|&k| k < lo);

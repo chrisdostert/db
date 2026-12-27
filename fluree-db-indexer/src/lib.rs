@@ -23,7 +23,6 @@
 //! - [`build::incremental`]: Incremental index update (Phase 1..5)
 //! - [`build::upload`]: CAS upload primitives + index artifact upload
 //! - [`build::upload_dicts`]: Dictionary flat-file upload
-//! - [`build::spatial`]: Spatial index building
 //! - [`build::root_assembly`]: Common root finalization
 //! - [`build::commit_chain`]: Commit chain walking
 
@@ -46,7 +45,6 @@ pub mod hll {
 pub mod mem;
 pub mod orchestrator;
 pub mod run_index;
-pub mod spatial_hook;
 pub mod stats;
 
 // Re-export main types

@@ -237,11 +237,6 @@ pub struct LedgerState {
     /// Set by `Fluree::ledger()` when a binary index is available. Used by
     /// the query engine to enable `BinaryScanOperator` for IRI resolution.
     pub binary_store: Option<TypeErasedStore>,
-    /// Type-erased spatial index providers, keyed by predicate IRI.
-    ///
-    /// Each entry is `Arc<dyn SpatialIndexProvider>`. Set by `Fluree::ledger()`
-    /// when spatial indexes are available in the binary index root.
-    pub spatial_indexes: Option<TypeErasedStore>,
     /// Temporal metadata of the HEAD commit (event time + dual-stamp flag).
     ///
     /// `None` means "not yet observed" — the ledger was loaded with no
@@ -579,7 +574,6 @@ impl LedgerState {
                     head_index_id,
                     ns_record: Some(record),
                     binary_store: None,
-                    spatial_indexes: None,
                     head_temporal,
                 });
             }
@@ -602,7 +596,6 @@ impl LedgerState {
             head_index_id,
             ns_record: Some(record),
             binary_store: None,
-            spatial_indexes: None,
             // Index == head: no commit was walked, so the head's temporal
             // metadata is unknown. The commit build path resolves it lazily
             // (one head-commit fetch per loaded ledger, only when writing).
@@ -820,7 +813,6 @@ impl LedgerState {
             head_index_id: None,
             ns_record: None,
             binary_store: None,
-            spatial_indexes: None,
             head_temporal: None,
         }
     }

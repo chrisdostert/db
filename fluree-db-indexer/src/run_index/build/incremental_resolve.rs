@@ -303,8 +303,6 @@ pub async fn resolve_incremental_commits_v6(
         shared.link_synth.enable();
     }
 
-    // Enable spatial hook for non-POINT geometry detection.
-    shared.spatial_hook = Some(crate::spatial_hook::SpatialHook::new());
     // Enable fulltext hook.
     shared.fulltext_hook = Some(crate::fulltext_hook::FulltextHook::new());
 
@@ -771,23 +769,6 @@ pub async fn resolve_incremental_commits_v6(
         }
     };
     let t_remap_fulltext_ms = t0.elapsed().as_millis() as u64;
-
-    // 8b. Remap spatial hook entries' chunk-local subject ids.
-    if let Some(ref mut spatial) = shared.spatial_hook {
-        spatial.retain_mut(|entry| {
-            let local_s = entry.subject_id as usize;
-            match reconcile.subject_remap.get(local_s) {
-                Some(&global_s) => {
-                    entry.subject_id = global_s;
-                    true
-                }
-                None => {
-                    tracing::warn!(local_s, "spatial entry subject_id remap miss; skipping");
-                    false
-                }
-            }
-        });
-    }
 
     // The registry knows every datatype the window wrote, as a full
     // rebuild's does: one first written since the base index has an id past
@@ -1372,7 +1353,7 @@ pub(crate) fn apply_lifecycles(
 ///
 /// The root's drop records follow the window's drops and revivals. A graph
 /// whose latest drop is in the window keeps nothing from before that drop
-/// — not the base's routing, statistics or full-text and spatial arenas; the
+/// — not the base's routing, statistics or full-text arenas; the
 /// resolver already left out what the window wrote to it earlier
 /// ([`SharedResolverState::set_graph_floors`]) — so it merges as a graph the
 /// base never held. Its numeric and vector arenas stay: records address them
@@ -1413,14 +1394,10 @@ fn purge_dropped_graphs(
     for arenas in &mut root.graph_arenas {
         if purged.contains(&arenas.g_id) {
             arenas.fulltext.clear();
-            arenas.spatial.clear();
         }
     }
     root.graph_arenas.retain(|arenas| {
-        !(arenas.numbig.is_empty()
-            && arenas.vectors.is_empty()
-            && arenas.spatial.is_empty()
-            && arenas.fulltext.is_empty())
+        !(arenas.numbig.is_empty() && arenas.vectors.is_empty() && arenas.fulltext.is_empty())
     });
     if let Some(stats) = root.stats.as_mut() {
         if let Some(held) = stats.graph_classes.as_mut() {

@@ -21,7 +21,6 @@ use fluree_db_core::{
 };
 
 use crate::term_source::{binary_range_provider, TermSource};
-use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
 use fluree_vocab::namespaces::{FLUREE_DB, JSON_LD, OGC_GEO, RDF, XSD};
 use fluree_vocab::{geo_names, xsd_names};
 use rustc_hash::FxHashMap;
@@ -494,12 +493,6 @@ pub struct ExecutionContext<'a> {
     pub binary_g_id: GraphId,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
-    /// Optional spatial index providers for `Pattern::S2Search`.
-    ///
-    /// Keys are graph-scoped: `"g{g_id}:{predicate_iri}"`.
-    /// The S2SearchOperator routes queries to the appropriate provider based on
-    /// the graph ID and predicate.
-    pub spatial_providers: Option<&'a HashMap<String, Arc<dyn SpatialIndexProvider>>>,
     /// Optional fulltext BoW arenas for `fulltext()` function BM25 scoring.
     ///
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
@@ -840,7 +833,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -906,7 +898,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -976,7 +967,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1039,7 +1029,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1101,7 +1090,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1165,7 +1153,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1225,15 +1212,6 @@ impl<'a> ExecutionContext<'a> {
     ) -> Self {
         self.r2rml_provider = Some(mapping_provider);
         self.r2rml_table_provider = Some(table_provider);
-        self
-    }
-
-    /// Attach spatial index providers to this context (for S2Search patterns).
-    pub fn with_spatial_providers(
-        mut self,
-        providers: &'a HashMap<String, Arc<dyn SpatialIndexProvider>>,
-    ) -> Self {
-        self.spatial_providers = Some(providers);
         self
     }
 
@@ -2134,8 +2112,7 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// Whether this context reads the index store the query was given, whose
-    /// arenas the provider maps ([`Self::fulltext_providers`],
-    /// [`Self::spatial_providers`]) hold under that store's predicate ids. A
+    /// arenas the provider map ([`Self::fulltext_providers`]) holds under that store's predicate ids. A
     /// context derived for a graph read through another store (the ledger at
     /// another time) does not.
     pub(crate) fn reads_query_store(&self) -> bool {
@@ -2458,7 +2435,6 @@ impl<'a> ExecutionContext<'a> {
             terms: self.terms.clone(),
             binary_g_id,
             runtime_small_dicts: self.runtime_small_dicts,
-            spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
@@ -2575,7 +2551,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: graph.g_id,
             runtime_small_dicts,
-            spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,

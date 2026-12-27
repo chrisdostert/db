@@ -498,7 +498,7 @@ required-features = ["native"]
 name = "it_fastpath_1863_regression"
 path = "tests/it_fastpath_1863_regression.rs"
 
-# Own binary: asserts the geo_search routing stamp through a captured
+# Own binary: asserts the map_search routing stamp through a captured
 # subscriber, which concurrently running tests would disturb.
 [[test]]
 name = "it_geo_search_routing"
@@ -1161,7 +1161,6 @@ fluree-db-redaction = { path = "../fluree-db-redaction", default-features = fals
 fluree-db-erasure = { path = "../fluree-db-erasure" }
 fluree-db-transact = { path = "../fluree-db-transact", features = ["import"] }
 fluree-db-indexer = { path = "../fluree-db-indexer" }
-fluree-db-spatial = { path = "../fluree-db-spatial" }
 tokio = { workspace = true }
 # Platform directory resolution (XDG on Linux, Application Support on macOS)
 dirs = "5"

@@ -11,6 +11,7 @@
 //! [`cover`] gives the cells a shape lies in, each marked [`Covered::inside`]
 //! when the shape contains all of it: a point there needs no look at the shape.
 
+use fluree_db_core::geo::EARTH_RADIUS_M;
 use fluree_db_core::GeoPointBits;
 use geo::CoordsIter;
 use geo_types::{Coord, Geometry, LineString};
@@ -42,6 +43,12 @@ impl Cell {
         Cell(((spread(bits & mask) | spread((bits >> BITS) & mask) << 1) << 1) | 1)
     }
 
+    /// The stored point a smallest cell is; none for a larger one.
+    pub fn as_point(self) -> Option<GeoPointBits> {
+        let bits = self.0 >> 1;
+        (self.low_bit() == 1).then(|| GeoPointBits(gather(bits) | gather(bits >> 1) << BITS))
+    }
+
     /// The cell `id` names, if it names one.
     pub fn from_id(id: u64) -> Option<Cell> {
         (id != 0 && id.trailing_zeros().is_multiple_of(2) && id >> (2 * BITS + 1) == 0)
@@ -68,8 +75,29 @@ impl Cell {
     }
 
     fn parent(self) -> Option<Cell> {
-        let low = self.low_bit() << 2;
-        (self != Self::WORLD).then(|| Cell(self.0 & !(low - 1) | low))
+        (self != Self::WORLD).then(|| self.at_height(self.height() + 1))
+    }
+
+    /// How many times larger than the smallest cells it is, as a power of 4:
+    /// 0 for a stored point's, 30 for the whole map.
+    pub fn height(self) -> u32 {
+        self.0.trailing_zeros() / 2
+    }
+
+    /// The cell of `height`, no less than its own, that this one lies in.
+    pub fn at_height(self, height: u32) -> Cell {
+        debug_assert!((self.height()..=BITS).contains(&height));
+        let low = 1 << (2 * height);
+        Cell(self.0 & !(low - 1) | low)
+    }
+
+    /// Whether this cell lies in `outer` and away from its border, so that
+    /// whatever comes near this cell is in that one.
+    pub fn clear_within(self, outer: Cell) -> bool {
+        let ((a, inner_side), (b, side)) = (self.square(), outer.square());
+        [(a.x, b.x), (a.y, b.y)]
+            .iter()
+            .all(|(low, outer_low)| low > outer_low && low + inner_side < outer_low + side)
     }
 
     fn children(self) -> Option<[Cell; 4]> {
@@ -130,8 +158,64 @@ pub fn parse_wkt(text: &str) -> Option<Geometry<f64>> {
     let text = text.strip_prefix(CRS84).unwrap_or(text);
     match text.parse::<wkt::Wkt<f64>>().ok()?.try_into().ok()? {
         Geometry::Point(p) => GeoPointBits::new(p.y(), p.x()).map(point),
-        shape => Some(shape),
+        shape => {
+            let valid = shape.coords_iter().all(on_map);
+            valid.then_some(shape)
+        }
     }
+}
+
+/// Whether `at` is a longitude and a latitude.
+fn on_map(at: Coord<f64>) -> bool {
+    at.x.abs() <= 180.0 && at.y.abs() <= 90.0
+}
+
+/// The cells that hold every place within `meters` of a point, a few more
+/// besides, none in another: those of the box around the circle, two boxes
+/// where it crosses the antimeridian.
+pub fn cells_near(at: GeoPointBits, meters: f64) -> Vec<Cell> {
+    const LIMIT: usize = 16;
+    let angle = meters / EARTH_RADIUS_M;
+    let (lat, lng) = (at.lat().to_radians(), at.lng());
+    // Beyond rounding, both the stored points' and this function's.
+    let wider = |radians: f64| radians.to_degrees() * (1.0 + 1e-9) + 1e-6;
+    let (south, north) = (at.lat() - wider(angle), at.lat() + wider(angle));
+    // A circle with a pole in it has every longitude.
+    let east = if south <= -90.0 || north >= 90.0 {
+        180.0
+    } else {
+        wider((angle.sin() / lat.cos()).min(1.0).asin())
+    };
+    let sides = match (lng - east, lng + east) {
+        _ if east >= 180.0 => vec![(-180.0, 180.0)],
+        (west, east) if west < -180.0 => vec![(west + 360.0, 180.0), (-180.0, east)],
+        (west, east) if east > 180.0 => vec![(west, 180.0), (-180.0, east - 360.0)],
+        sides => vec![sides],
+    };
+    let mut cells: Vec<Cell> = sides
+        .into_iter()
+        .flat_map(|(west, east)| {
+            let corner = |x: f64, y: f64| Coord {
+                x: x.clamp(-180.0, 180.0),
+                y: y.clamp(-90.0, 90.0),
+            };
+            cover(
+                &geo_types::Rect::new(corner(west, south), corner(east, north)).into(),
+                LIMIT,
+            )
+        })
+        .map(|covered| covered.cell)
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    // The two boxes can share a coarse cell: keep the cells disjoint.
+    let all = cells.clone();
+    cells.retain(|cell| {
+        !cell
+            .ancestors()
+            .any(|outer| all.binary_search(&outer).is_ok())
+    });
+    cells
 }
 
 /// A cell of a shape's covering.
@@ -259,7 +343,6 @@ struct Edges {
 
 impl Edges {
     fn of(shape: &Geometry<f64>) -> Option<Edges> {
-        let on_map = |c: Coord<f64>| c.x.abs() <= 180.0 && c.y.abs() <= 90.0;
         if !shape.coords_iter().all(on_map) {
             return None;
         }
@@ -494,5 +577,79 @@ mod tests {
         assert!(cover(&world.into(), 16).iter().any(|c| c.inside));
         assert!(cover(&point! { x: 181.0, y: 0.0 }.into(), 8).is_empty());
         assert!(cover(&LineString::<f64>::new(vec![]).into(), 8).is_empty());
+    }
+
+    #[test]
+    fn a_point_is_its_cell_and_back() {
+        let mut numbers = Numbers(3);
+        for _ in 0..1000 {
+            let at = GeoPointBits::new(
+                numbers.next() * 180.0 - 90.0,
+                numbers.next() * 360.0 - 180.0,
+            )
+            .unwrap();
+            let cell = Cell::of_point(at);
+            assert_eq!((cell.height(), cell.as_point()), (0, Some(at)));
+            let outer = cell.at_height(1 + (numbers.next() * 29.0) as u32);
+            assert_eq!(outer.as_point(), None);
+            assert!(cell.ancestors().any(|c| c == outer));
+            assert!((outer.first()..=outer.last()).contains(&cell.id()));
+        }
+        let corner = Cell::of_point(GeoPointBits::new(-90.0, -180.0).unwrap());
+        assert!(!corner.clear_within(corner.at_height(3)));
+        assert!(!corner.clear_within(corner));
+    }
+
+    /// Whatever the circle, over a pole or the antimeridian, no place in it
+    /// is outside its cells, and each is in one of them.
+    #[test]
+    fn the_cells_near_a_point_hold_every_place_near_it() {
+        let mut numbers = Numbers(9);
+        let mut near = 0;
+        for round in 0..400 {
+            let (lat, lng) = match round % 4 {
+                0 => (89.0 + numbers.next(), numbers.next() * 360.0 - 180.0),
+                1 => (numbers.next() * 180.0 - 90.0, 179.5 + numbers.next() / 2.0),
+                2 => (-numbers.next() - 89.0, -180.0),
+                _ => (
+                    numbers.next() * 180.0 - 90.0,
+                    numbers.next() * 360.0 - 180.0,
+                ),
+            };
+            let at = GeoPointBits::new(lat, lng).unwrap();
+            let meters = 10f64.powf(numbers.next() * 7.4);
+            let cells = cells_near(at, meters);
+            for _ in 0..200 {
+                // Around the point, by its radius and direction.
+                let (away, turn) = (
+                    meters / EARTH_RADIUS_M * (numbers.next() * 1.1),
+                    numbers.next() * std::f64::consts::TAU,
+                );
+                let (from, x) = (at.lat().to_radians(), at.lng().to_radians());
+                let to = (from.sin() * away.cos() + from.cos() * away.sin() * turn.cos()).asin();
+                let y = x
+                    + (turn.sin() * away.sin() * from.cos())
+                        .atan2(away.cos() - from.sin() * to.sin());
+                let lng = (y.to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+                let place = GeoPointBits::new(to.to_degrees().clamp(-90.0, 90.0), lng).unwrap();
+                let d = fluree_db_core::geo::haversine_distance(
+                    at.lat(),
+                    at.lng(),
+                    place.lat(),
+                    place.lng(),
+                );
+                let id = Cell::of_point(place).id();
+                let holding = cells
+                    .iter()
+                    .filter(|c| (c.first()..=c.last()).contains(&id))
+                    .count();
+                assert!(holding <= 1, "cells overlap");
+                if d <= meters {
+                    near += 1;
+                    assert_eq!(holding, 1, "{d} m of {meters} around {at:?}: {place:?}");
+                }
+            }
+        }
+        assert!(near > 10_000);
     }
 }

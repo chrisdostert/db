@@ -136,80 +136,6 @@ async fn fetch_noting_local(
     Ok((content_store.get(id).await?, false))
 }
 
-/// Append the geometries a spatial index holds as `SpatialEntry`s, one per
-/// distinct (subject, geometry, t, op). The cell index has one entry per
-/// covering cell, so re-adding per cell entry would multiply the index by its
-/// covering size on every rebuild.
-async fn load_prior_spatial_entries(
-    content_store: &dyn ContentStore,
-    g_id: fluree_db_core::GraphId,
-    sp_ref: &fluree_db_binary_index::SpatialArenaRef,
-    out: &mut Vec<crate::spatial_hook::SpatialEntry>,
-) -> Result<()> {
-    let p_id = sp_ref.p_id;
-    let root_bytes = fetch_cached_index_bytes(
-        content_store,
-        &sp_ref.root_cid,
-        format!("spatial root load for g{g_id}:p{p_id}"),
-    )
-    .await?;
-    let spatial_root: fluree_db_spatial::SpatialIndexRoot = serde_json::from_slice(&root_bytes)
-        .map_err(|e| {
-            IndexerError::StorageRead(format!("spatial root decode for g{g_id}:p{p_id}: {e}"))
-        })?;
-
-    // Pre-fetch all blobs for the sync load_from_cas closure.
-    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
-    for cid in [&sp_ref.manifest, &sp_ref.arena]
-        .into_iter()
-        .chain(&sp_ref.leaflets)
-    {
-        let bytes = fetch_cached_index_bytes(content_store, cid, "spatial blob fetch").await?;
-        blob_cache.insert(cid.address_digest(), bytes);
-    }
-    let blob_cache = Arc::new(blob_cache);
-    let snapshot =
-        fluree_db_spatial::SpatialIndexSnapshot::load_from_cas(spatial_root, move |hash| {
-            blob_cache.get(hash).cloned().ok_or_else(|| {
-                fluree_db_spatial::error::SpatialError::ChunkNotFound(hash.to_string())
-            })
-        })
-        .map_err(|e| {
-            IndexerError::IncrementalAbort(format!(
-                "spatial snapshot load failed for g_id={g_id}, p_id={p_id}: {e}; \
-                 falling back to full rebuild for correctness"
-            ))
-        })?;
-
-    let cell_entries = snapshot.cell_index().scan_range(0, u64::MAX).map_err(|e| {
-        IndexerError::IncrementalAbort(format!(
-            "spatial cell scan failed for g_id={g_id}, p_id={p_id}: {e}; \
-                 falling back to full rebuild for correctness"
-        ))
-    })?;
-    let mut seen = std::collections::HashSet::new();
-    for ce in cell_entries {
-        if !seen.insert((ce.subject_id, ce.geo_handle, ce.t, ce.op)) {
-            continue;
-        }
-        let Some(arena_entry) = snapshot.arena().get(ce.geo_handle) else {
-            continue;
-        };
-        let Ok(wkt) = std::str::from_utf8(&arena_entry.wkt) else {
-            continue;
-        };
-        out.push(crate::spatial_hook::SpatialEntry {
-            g_id,
-            subject_id: ce.subject_id,
-            p_id,
-            wkt: wkt.to_string(),
-            t: ce.t,
-            is_assert: ce.is_assert(),
-        });
-    }
-    Ok(())
-}
-
 async fn upload_dict_blob_cached(
     content_store: &dyn ContentStore,
     dict: fluree_db_core::DictKind,
@@ -1158,20 +1084,15 @@ pub async fn erase_index_events(
         by_graph.entry(event.record.g_id).or_default().push(event);
     }
     let mut shapes = ShapeCells::new(&base_root.o_type_registry());
-    if base_root.map_cells {
-        let missing = uncovered(&shapes, events.iter().map(|e| &e.record));
-        cover_base_shapes(&content_store, &base_root, &mut shapes, missing).await?;
-    }
+    let missing = uncovered(&shapes, events.iter().map(|e| &e.record));
+    cover_base_shapes(&content_store, &base_root, &mut shapes, missing).await?;
     let mut tasks = Vec::new();
     for (&g_id, events) in &by_graph {
         let facts = GraphWindow {
             erased: events.iter().map(|e| (e.record, e.assert)).collect(),
             ..Default::default()
         };
-        let on_map = match base_root.map_cells {
-            true => facts.on_map(&shapes)?,
-            false => GraphWindow::default(),
-        };
+        let on_map = facts.on_map(&shapes)?;
         for &order in RunSortOrder::all_build_orders() {
             let window = if order.is_map() { &on_map } else { &facts };
             let Some(drop) = with_erased_events(None, window.erased.iter().copied()) else {
@@ -1500,8 +1421,6 @@ pub(crate) async fn index_novelty(
         &novelty.base_root.named_graphs,
     )?;
     let all_orders = RunSortOrder::all_build_orders();
-    // An index without the map order for all it holds gets none (`map_cells`).
-    let map_cells = novelty.base_root.map_cells;
 
     // Group records + ops by g_id.
     let mut by_graph: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<usize>> =
@@ -1588,19 +1507,17 @@ pub(crate) async fn index_novelty(
     // A pooled graph moving out, or an erasure, names facts of the base index:
     // their shapes' texts are in its dictionary, not the window.
     let mut shapes = std::mem::take(&mut novelty.shapes);
-    if map_cells {
-        let logs = promoted.values().chain(purged_logs.values());
-        let missing = uncovered(
-            &shapes,
-            logs.flat_map(|log| {
-                log.rows
-                    .iter()
-                    .chain(log.history.iter().map(|(rec, _)| rec))
-            })
-            .chain(erased_events.values().flatten().map(|(rec, _)| rec)),
-        );
-        cover_base_shapes(&content_store, &novelty.base_root, &mut shapes, missing).await?;
-    }
+    let logs = promoted.values().chain(purged_logs.values());
+    let missing = uncovered(
+        &shapes,
+        logs.flat_map(|log| {
+            log.rows
+                .iter()
+                .chain(log.history.iter().map(|(rec, _)| rec))
+        })
+        .chain(erased_events.values().flatten().map(|(rec, _)| rec)),
+    );
+    cover_base_shapes(&content_store, &novelty.base_root, &mut shapes, missing).await?;
     // Every graph whose pooled rows and history this build drops.
     let mut leaving: Vec<fluree_db_core::GraphId> =
         promote.iter().chain(&pool_purge).copied().collect();
@@ -1663,10 +1580,7 @@ pub(crate) async fn index_novelty(
             root_builder.remove_from_pool(g_id);
             facts.promoted = Some(Arc::new(folded));
         }
-        let on_map = match map_cells {
-            true => facts.on_map(&shapes)?,
-            false => GraphWindow::default(),
-        };
+        let on_map = facts.on_map(&shapes)?;
         let suppressed = novelty
             .shared
             .history_drop_for(&config.history_suppression, g_id);
@@ -1772,13 +1686,8 @@ pub(crate) async fn index_novelty(
         }
         let purge = Arc::new(leaving.clone());
         // The same events on the map, for its order.
-        let (map_records, map_superseded) = match map_cells {
-            true => (
-                shapes.events(&records).map_err(map_error)?,
-                shapes.events(&superseded).map_err(map_error)?,
-            ),
-            false => (Events::new(), Events::new()),
-        };
+        let map_records = shapes.events(&records).map_err(map_error)?;
+        let map_superseded = shapes.events(&superseded).map_err(map_error)?;
         let window_of = |order: RunSortOrder| match order.is_map() {
             true => (&map_records, &map_superseded),
             false => (&records, &superseded),
@@ -2205,11 +2114,11 @@ pub(crate) async fn index_novelty(
         novelty.updated_string_watermark,
     );
 
-    // ---- Phase 3a: Arena updates (numbig + vectors + spatial + fulltext) ----
+    // ---- Phase 3a: Arena updates (numbig + vectors + fulltext) ----
     //
     // Build updated graph_arenas by starting from the base root's arenas
     // and patching any (g_id, p_id) that have new/extended data.
-    // The resolver already populated shared.numbigs/vectors/spatial_hook/fulltext_hook.
+    // The resolver already populated shared.numbigs/vectors/fulltext_hook.
     {
         use fluree_db_binary_index::{FulltextArenaRef, GraphArenaRefs, VectorDictRef};
         use std::collections::BTreeMap;
@@ -2221,25 +2130,19 @@ pub(crate) async fn index_novelty(
 
         let has_new_numbigs = !novelty.shared.numbigs.is_empty();
         let has_new_vectors = !novelty.shared.vectors.is_empty();
-        let has_new_spatial = novelty
-            .shared
-            .spatial_hook
-            .as_ref()
-            .is_some_and(|h| !h.is_empty());
         let has_new_fulltext = novelty
             .shared
             .fulltext_hook
             .as_ref()
             .is_some_and(|h| !h.is_empty());
 
-        if has_new_numbigs || has_new_vectors || has_new_spatial || has_new_fulltext {
+        if has_new_numbigs || has_new_vectors || has_new_fulltext {
             // ---- NumBig arena upload ----
             for (&g_id, per_pred) in &novelty.shared.numbigs {
                 let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
                     g_id,
                     numbig: Vec::new(),
                     vectors: Vec::new(),
-                    spatial: Vec::new(),
                     fulltext: vec![],
                 });
 
@@ -2310,7 +2213,6 @@ pub(crate) async fn index_novelty(
                     g_id,
                     numbig: Vec::new(),
                     vectors: Vec::new(),
-                    spatial: Vec::new(),
                     fulltext: vec![],
                 });
 
@@ -2719,7 +2621,6 @@ pub(crate) async fn index_novelty(
                         g_id,
                         numbig: Vec::new(),
                         vectors: Vec::new(),
-                        spatial: Vec::new(),
                         fulltext: vec![],
                     });
 
@@ -2748,80 +2649,10 @@ pub(crate) async fn index_novelty(
                 }
             }
 
-            // ---- Spatial arena rebuild (per affected predicate) ----
-            //
-            // Each (g_id, p_id) with novelty spatial entries is rebuilt from its
-            // prior entries plus novelty, by the builder the full rebuild uses.
-            // Unchanged spatial arenas carry forward by CID.
-            if has_new_spatial {
-                let novelty_entries = novelty
-                    .shared
-                    .spatial_hook
-                    .as_ref()
-                    .map(super::super::spatial_hook::SpatialHook::entries)
-                    .unwrap_or(&[]);
-                let touched: std::collections::BTreeSet<(fluree_db_core::GraphId, u32)> =
-                    novelty_entries.iter().map(|e| (e.g_id, e.p_id)).collect();
-
-                let mut entries = Vec::new();
-                for &(g_id, p_id) in &touched {
-                    let prior = arenas_by_gid
-                        .get(&g_id)
-                        .and_then(|ga| ga.spatial.iter().find(|s| s.p_id == p_id));
-                    if let Some(sp_ref) = prior {
-                        load_prior_spatial_entries(
-                            content_store.as_ref(),
-                            g_id,
-                            sp_ref,
-                            &mut entries,
-                        )
-                        .await?;
-                    }
-                }
-                entries.extend(novelty_entries.iter().cloned());
-
-                let built = super::spatial::build_and_upload_spatial_indexes(
-                    &entries,
-                    &novelty.shared.predicates,
-                    ledger_id,
-                    content_store.as_ref(),
-                    |cid, bytes| {
-                        cache_artifact_bytes(content_store.as_ref(), cid, bytes, "spatial");
-                    },
-                )
-                .await?;
-
-                for (g_id, refs) in built {
-                    let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
-                        g_id,
-                        numbig: Vec::new(),
-                        vectors: Vec::new(),
-                        spatial: Vec::new(),
-                        fulltext: vec![],
-                    });
-                    for new_ref in refs {
-                        if let Some(pos) = ga.spatial.iter().position(|s| s.p_id == new_ref.p_id) {
-                            let old = std::mem::replace(&mut ga.spatial[pos], new_ref);
-                            root_builder.add_replaced_cids(vec![
-                                old.root_cid,
-                                old.manifest,
-                                old.arena,
-                            ]);
-                            root_builder.add_replaced_cids(old.leaflets);
-                        } else {
-                            ga.spatial.push(new_ref);
-                            ga.spatial.sort_by_key(|s| s.p_id);
-                        }
-                    }
-                }
-            }
-
             let updated_arenas: Vec<GraphArenaRefs> = arenas_by_gid.into_values().collect();
             root_builder.set_graph_arenas(updated_arenas);
 
-            tracing::debug!(
-                "Phase 3a complete: arena updates (numbig + vectors + fulltext + spatial)"
-            );
+            tracing::debug!("Phase 3a complete: arena updates (numbig + vectors + fulltext)");
         }
     }
 

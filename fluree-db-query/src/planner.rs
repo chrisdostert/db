@@ -84,8 +84,7 @@ const FULL_SCAN: f64 = 1e12;
 const BOUND_SUBJECT_FALLBACK_CAP: f64 = 10.0;
 const BOUND_OBJECT_FALLBACK_CAP: f64 = 1000.0;
 
-/// Default row estimate for search patterns (IndexSearch, VectorSearch,
-/// GeoSearch, S2Search) when no explicit limit is provided.
+/// Default row estimate for search patterns (IndexSearch, VectorSearch) when no explicit limit is provided.
 const DEFAULT_SEARCH_LIMIT: f64 = 100.0;
 
 /// Default row estimate for Service patterns — high to place them late
@@ -1160,7 +1159,7 @@ fn term_component_constraint(filter: &Expression, object_var: VarId) -> Option<O
 #[derive(Debug, Clone, PartialEq)]
 pub enum PatternEstimate {
     /// Produces rows — estimated row count (Triple, VALUES, UNION, Subquery,
-    /// IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
+    /// IndexSearch, VectorSearch, MapSearch, Graph, PropertyPath,
     /// R2rml, Service)
     Source { row_count: f64 },
     /// Grows the stream via left-join — expansion factor (>= 1.0) (OPTIONAL)
@@ -1327,12 +1326,15 @@ pub fn estimate_pattern(
             row_count: vsp.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
         },
 
-        Pattern::GeoSearch(gsp) => PatternEstimate::Source {
-            row_count: gsp.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
-        },
-
-        Pattern::S2Search(s2p) => PatternEstimate::Source {
-            row_count: s2p.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
+        // Placed once what it compares with is bound, as a filter is.
+        Pattern::MapSearch(search) if !search.required_input_vars().is_empty() => {
+            PatternEstimate::Deferred
+        }
+        Pattern::MapSearch(search) => PatternEstimate::Source {
+            row_count: match bound_vars.contains(&search.subject_var) {
+                true => HIGHLY_SELECTIVE,
+                false => search.rows,
+            },
         },
 
         Pattern::Graph { name, patterns } => PatternEstimate::Source {
@@ -2131,8 +2133,7 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => pattern.produced_vars().into_iter().collect(),
+        | Pattern::MapSearch(_) => pattern.produced_vars().into_iter().collect(),
     }
 }
 
@@ -2195,8 +2196,7 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => {}
+        | Pattern::MapSearch(_) => {}
     }
 }
 
@@ -2361,7 +2361,7 @@ fn unpark(list: &mut Vec<RankedPattern>, parked: Vec<RankedPattern>) {
 ///
 /// Handles all pattern types including triples, compound patterns (UNION,
 /// OPTIONAL, MINUS, EXISTS, etc.), VALUES, FILTER, BIND, and source patterns
-/// (IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
+/// (IndexSearch, VectorSearch, MapSearch, Graph, PropertyPath,
 /// R2rml, Service). Uses a priority-based greedy algorithm:
 ///
 /// 1. **Sources** first (lowest estimate) — same greedy logic as triple reorder
@@ -3371,10 +3371,7 @@ fn rank_seed_candidates(
     deferred: &[DeferredPattern],
 ) -> std::cmp::Ordering {
     let search_priority = |pattern: &Pattern| match pattern {
-        Pattern::IndexSearch(_)
-        | Pattern::VectorSearch(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => 0_u8,
+        Pattern::IndexSearch(_) | Pattern::VectorSearch(_) => 0_u8,
         _ => 1_u8,
     };
     let ci = remaining[i].estimate(bound_vars, stats);
@@ -3870,6 +3867,7 @@ fn subquery_pipeline_output_vars(
 /// - FILTER: all referenced variables
 /// - BIND / UNWIND: the expression's variables, not the target variable
 /// - ShortestPath: its start anchors
+/// - MapSearch: the geometry it compares with
 /// - EXISTS / NOT EXISTS: every variable they mention
 fn deferred_required_vars(pattern: &Pattern) -> Vec<VarId> {
     match pattern {
@@ -3879,6 +3877,7 @@ fn deferred_required_vars(pattern: &Pattern) -> Vec<VarId> {
         // Only the start anchors an Enumerate path search; requiring the end
         // would deadlock when no other pattern produces it.
         Pattern::ShortestPath(sp) => sp.required_input_vars(),
+        Pattern::MapSearch(search) => search.required_input_vars(),
         // EXISTS / NOT EXISTS correlate on everything they mention. Other
         // patterns should not be classified as Deferred, but handle
         // gracefully by returning all referenced variables.
@@ -3926,6 +3925,35 @@ mod tests {
             optional_at, 2,
             "both triples join ahead of the OPTIONAL: {reordered:?}"
         );
+    }
+
+    /// A map search goes by the rows its area holds: before a scan when few,
+    /// after what names the subject when many.
+    #[test]
+    fn a_map_search_is_placed_by_the_rows_where_it_looks() {
+        let (s, shape) = (VarId(0), VarId(1));
+        let first = |rows| {
+            let named = Pattern::Triple(TriplePattern::new(
+                Ref::Var(s),
+                Ref::Sid(Sid::new(100, "number")),
+                Term::Value(FlakeValue::String("7".into())),
+            ));
+            let search = Pattern::MapSearch(crate::ir::MapSearchPattern {
+                predicate: Sid::new(100, "boundary"),
+                subject_var: s,
+                shape_var: shape,
+                place: Expression::Const(FlakeValue::String("POINT(1 1)".into())),
+                test: crate::ir::MapTest::Near {
+                    meters: 1.0,
+                    closed: true,
+                    distance_var: None,
+                },
+                rows,
+            });
+            reorder_patterns(&[named, search], None, &HashSet::new()).remove(0)
+        };
+        assert!(matches!(first(1.0), Pattern::MapSearch(_)));
+        assert!(matches!(first(1e6), Pattern::Triple(_)));
     }
 
     /// #1924: the triple after the OPTIONAL shares `?org`, which nothing before

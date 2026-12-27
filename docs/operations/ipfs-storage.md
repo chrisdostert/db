@@ -150,7 +150,6 @@ Fluree uses CIDv1 with SHA-256 multihash and private-use multicodec values:
 | Ledger Config | `fluree-ledger-config` | `0x300008` | `bafybeig...` |
 | Stats Sketch | `fluree-stats-sketch` | `0x300009` | `bafybeig...` |
 | Graph Source Snapshot | `fluree-graph-source-snapshot` | `0x30000A` | `bafybeig...` |
-| Spatial Index | `fluree-spatial-index` | `0x30000B` | `bafybeig...` |
 
 These are in the multicodec private-use range (`0x300000`+). Kubo accepts them via the `cid-codec` parameter and resolves blocks by multihash regardless of codec. This means Fluree's native CIDs work directly with IPFS without any translation layer.
 

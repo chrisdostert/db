@@ -20,6 +20,7 @@
 //! - Manager lock is released during I/O (no blocking other ledgers)
 
 use fluree_db_core::clock::Instant;
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -2377,9 +2378,10 @@ impl LedgerManager {
             }
         }
         // Boxed so the ledger lifecycle (catch-up, cold load, index install)
-        // stays out of every caller's future: inlined, it nests past rustc's
-        // layout depth limit in downstream crates.
-        Box::pin(self.acquire(ledger_id, target)).await
+        // stays out of every caller's future, its type too: named there, it
+        // nests past rustc's depth limits in downstream crates.
+        let acquired: BoxFuture<'_, _> = Box::pin(self.acquire(ledger_id, target));
+        acquired.await
     }
 
     /// The cached handle a request may be served from, or the error of a

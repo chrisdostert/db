@@ -1,19 +1,6 @@
 # Geospatial Data
 
-Fluree provides native support for geographic point data using the OGC GeoSPARQL standard. POINT geometries from `geo:wktLiteral` values are stored in an optimized binary format enabling efficient storage and index-accelerated proximity queries.
-
-## Status
-
-Geospatial support is implemented with:
-
-- **Inline GeoPoint encoding**: POINT geometries stored as packed 60-bit lat/lng values
-- **Automatic detection**: `geo:wktLiteral` POINT values automatically converted to native format
-- **Full round-trip**: GeoPoints preserved through commit, index, and query paths
-- **~0.3mm precision**: 30-bit encoding per coordinate provides sub-millimeter accuracy
-- **Index-accelerated proximity queries**: POST latitude-band scans with haversine post-filtering
-- **Time travel support**: Point-in-time geo queries via `from: "<ledger>@t:<t>"` (see examples below)
-
-Non-POINT geometries (polygons, linestrings, multipolygons, etc.) are stored as `geo:wktLiteral` values and read back like any other value. Incremental index builds also write a separate S2 cell-based spatial index for them, but no query surface reads that index yet: containment and intersection queries over complex geometries are not available. See [S2 Spatial Index](#s2-spatial-index-complex-geometries).
+Fluree stores points, lines and areas as `geo:wktLiteral` values, and answers "near", "contains", "within" and "intersects" over them with the standard GeoSPARQL functions. Geometries are indexed by place as part of the main index, so there's nothing to configure and no separate query syntax.
 
 ## Storing Geographic Data
 
@@ -50,7 +37,7 @@ Geographic data uses the Well-Known Text (WKT) format with the `geo:wktLiteral` 
 | WKT | longitude, latitude | `POINT(2.2945 48.8584)` |
 | Common conventions | latitude, longitude | `48.8584, 2.2945` |
 
-Fluree handles the conversion internally, storing coordinates in latitude-primary order for efficient latitude-band index scans.
+Fluree handles the conversion internally.
 
 ### Valid POINT Syntax
 
@@ -170,18 +157,10 @@ This provides:
 
 - **8 bytes total storage** per point (vs ~25+ bytes for WKT string)
 - **~0.3mm precision** at the equator
-- **Ordered encoding** enabling efficient range scans by latitude band
 
 ### Index Structure
 
-GeoPoints use `ObjKind::GEO_POINT` (0x14) in the binary index:
-
-| Component | Encoding |
-|-----------|----------|
-| Object kind | 1 byte (0x14) |
-| Object key | 8 bytes (packed lat/lng) |
-
-The latitude-primary encoding enables POST index scans that efficiently retrieve all points within a latitude band.
+Every geometry also has rows in the **map order** of the index, one for each square of the map it lies in. See [Spatial Index Design](../design/spatial-index.md).
 
 ## Distance Queries
 
@@ -228,8 +207,9 @@ ORDER BY ?distance
 **Function aliases:** `geof:distance`, `geo_distance`, `geodistance`
 
 **Arguments:**
-- Two GeoPoint values (stored as `geo:wktLiteral` POINT)
-- Or two WKT POINT strings
+- Two points: stored `geo:wktLiteral` values, or WKT written in the query
+
+A value that is no point (a polygon, plain text) has no distance: the row is left out of a filter, and the query goes on.
 
 **Returns:** Distance in meters (Double)
 
@@ -239,9 +219,9 @@ ORDER BY ?distance
 
 Fluree supports index-accelerated proximity queries that find points within a given distance of a center point.
 
-### Index-Accelerated Point Proximity
+### Finding What Is Near
 
-Use a `geof:distance` bind + filter pattern to run an accelerated proximity search over inline GeoPoints. This pattern works identically in both JSON-LD and SPARQL queries — the query optimizer detects the Triple + Bind(geof:distance) + Filter combination and rewrites it into an index-accelerated scan.
+Filter by `geof:distance`, directly or through a bind. It works the same in JSON-LD and SPARQL, and reads only the part of the map within the radius.
 
 **JSON-LD Query (find restaurants within 5km, include distance, limit to 10):**
 ```json
@@ -279,18 +259,6 @@ WHERE {
 ORDER BY ?distance
 LIMIT 10
 ```
-
-### How Index Acceleration Works
-
-1. **Latitude-band scan**: The query planner converts the radius to latitude bounds and scans only points in `[lat - δ, lat + δ]`
-2. **Haversine post-filter**: Results are filtered by exact haversine distance to eliminate false positives
-3. **Distance sorting**: Results can be sorted by distance for k-nearest-neighbor queries
-
-**Performance characteristics:**
-- Uses POST index with latitude-primary encoding
-- Scans only relevant latitude band (not full table scan)
-- False positive rate: 22-70% depending on latitude and radius (eliminated by post-filter)
-- Handles antimeridian crossing with multiple range scans
 
 ### Time Travel Support
 
@@ -354,332 +322,53 @@ Point proximity queries respect graph context. When used inside a GRAPH pattern,
 
 This returns only cities from the France graph within 50km of Paris, not cities from other named graphs.
 
-## S2 Spatial Index (Complex Geometries)
+## Containment and Intersection
 
-> **Not yet available.** The `idx:spatial` query syntax in this section isn't supported by any query surface yet. JSON-LD, SPARQL and Cypher don't recognize it, so a query written this way is read as ordinary triple patterns and returns no results. What exists today is the index side:
->
-> - Incremental index builds write an S2 cell index for non-POINT `geo:wktLiteral` values, per graph and predicate.
-> - A full reindex doesn't rebuild it yet.
-> - Values written since the last index build aren't in it.
->
-> The rest of this section describes the planned query interface, whose final syntax may differ. For point proximity, use [`geof:distance`](#distance-queries), which is supported.
+| Function | True when |
+|----------|-----------|
+| `geof:sfContains(?a, ?b)` | `?b` lies in `?a`, and not only along its edge |
+| `geof:sfWithin(?a, ?b)` | `?a` lies in `?b`: the same, the other way round |
+| `geof:sfIntersects(?a, ?b)` | they have any point in common |
 
-The S2 cell-based spatial index for complex geometries (polygons, linestrings, multipolygons) is designed to answer spatial predicate queries like "find all places within this region" or "find all regions that contain this point."
+These are the OGC Simple Features relations, on coordinates in degrees. Either argument can be a stored value or WKT written in the query.
 
-### Planned Operations
+**Which district is this address in?**
+```sparql
+PREFIX ex: <http://example.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 
-| Operation | Description | Use Case |
-|-----------|-------------|----------|
-| `within` | Find geometries that are completely inside a query geometry | "Find all buildings within this city boundary" |
-| `contains` | Find geometries that completely contain a query geometry | "Find the district that contains this point" |
-| `intersects` | Find geometries that overlap with a query geometry | "Find all parcels that touch this proposed road" |
-| `nearby` | Find geometries within a radius (with distances) | "Find polygons within 10km of this point" |
-
-### Planned Query Syntax
-
-Not yet accepted by the query parser (see the note above).
-
-**JSON-LD Query (find places within a polygon):**
-```json
-{
-  "@context": {
-    "ex": "http://example.org/",
-    "geo": "http://www.opengis.net/ont/geosparql#",
-    "idx": "https://ns.flur.ee/index#"
-  },
-  "from": "places:main",
-  "where": [
-    {
-      "idx:spatial": "within",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POLYGON((2.0 48.0, 3.0 48.0, 3.0 49.0, 2.0 49.0, 2.0 48.0))",
-      "idx:result": "?place"
-    }
-  ],
-  "select": ["?place"]
+SELECT ?district
+WHERE {
+  ?district ex:boundary ?boundary .
+  FILTER(geof:sfContains(?boundary, "POINT(2.3376 48.8606)"^^geo:wktLiteral))
 }
 ```
 
-**Find regions containing a point:**
+**JSON-LD:**
 ```json
 {
+  "@context": { "ex": "http://example.org/" },
+  "from": "places:main",
   "where": [
-    {
-      "idx:spatial": "contains",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POINT(2.35 48.85)",
-      "idx:result": "?district"
-    }
+    { "@id": "?district", "ex:boundary": "?boundary" },
+    ["filter", "(geof:sfContains ?boundary \"POINT(2.3376 48.8606)\")"]
   ],
   "select": ["?district"]
 }
 ```
 
-**Find intersecting parcels:**
-```json
-{
-  "where": [
-    {
-      "idx:spatial": "intersects",
-      "idx:property": "ex:parcel",
-      "idx:geometry": "LINESTRING(2.0 48.0, 3.0 49.0)",
-      "idx:result": "?parcel"
-    }
-  ],
-  "select": ["?parcel"]
+**Every landmark with its district:**
+```sparql
+SELECT ?landmark ?district
+WHERE {
+  ?landmark a ex:Landmark ; ex:location ?location .
+  ?district a ex:District ; ex:boundary ?boundary .
+  FILTER(geof:sfContains(?boundary, ?location))
 }
 ```
 
-**Find polygons near a point (with distances):**
-```json
-{
-  "@context": {
-    "ex": "http://example.org/",
-    "idx": "https://ns.flur.ee/index#"
-  },
-  "from": "places:main",
-  "where": [
-    {
-      "idx:spatial": "nearby",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POINT(2.35 48.85)",
-      "idx:radius": 10000,
-      "idx:result": {
-        "idx:id": "?region",
-        "idx:distance": "?dist"
-      }
-    }
-  ],
-  "select": ["?region", "?dist"],
-  "orderBy": ["?dist"]
-}
-```
-
-### How It Works
-
-The S2 spatial index uses Google's S2 geometry library to map geometries to hierarchical cells on a sphere:
-
-1. **Ingestion**: During an incremental index build, the indexer generates an S2 cell covering for each `geo:wktLiteral` polygon/linestring the build covers and stores cell entries in the spatial index. (A full reindex doesn't rebuild the spatial index yet.)
-
-2. **Query** (planned): When you query with a spatial predicate, the system:
-   - Generates an S2 covering for your query geometry
-   - Scans the index for matching cell ranges
-   - Applies bounding-box prefiltering
-   - Performs exact geometry tests on candidates
-
-3. **Time-Travel**: The index supports full time-travel semantics, so you can query spatial data at any historical point in time.
-
-### Index Configuration
-
-Incremental index builds create the S2 index for predicates with `geo:wktLiteral` values. Configuration options:
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `min_level` | 4 | Minimum S2 cell level (coarser = faster build) |
-| `max_level` | 16 | Maximum S2 cell level (finer = tighter coverage) |
-| `max_cells` | 8 | Maximum cells per geometry covering |
-
-Higher `max_cells` values produce tighter coverings (fewer false positives) but increase index size and build time.
-
-### Performance Characteristics
-Performance depends on data distribution, covering configuration, and result selectivity. See [Spatial Index Design](../design/spatial-index.md) for design rationale; a benchmark suite is recommended for deployment-specific measurements.
-
-### Supported Geometry Types
-
-| Geometry Type | S2 Index | Notes |
-|---------------|----------|-------|
-| POLYGON | ✅ Yes | Most common for region queries |
-| MULTIPOLYGON | ✅ Yes | Multiple disjoint regions |
-| LINESTRING | ✅ Yes | Routes, boundaries |
-| MULTILINESTRING | ✅ Yes | Multiple line segments |
-| POINT | ⚠️ Optional | Use inline GeoPoint for proximity; S2 available with `index_points=true` |
-| GEOMETRYCOLLECTION | ✅ Yes | Mixed geometry types |
-
-### Graph Scoping
-
-Spatial indexes are scoped by named graph. Each graph has its own spatial index, and queries automatically use the correct index based on the graph context.
-
-**Default graph query:**
-```json
-{
-  "from": "mydb:main",
-  "where": [
-    {
-      "idx:spatial": "within",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POLYGON(...)",
-      "idx:result": "?region"
-    }
-  ]
-}
-```
-
-**Named graph query (using GRAPH pattern):**
-```json
-{
-  "from": "mydb:main",
-  "where": [
-    ["graph", "http://example.org/regions",
-     {
-       "idx:spatial": "within",
-       "idx:property": "ex:boundary",
-       "idx:geometry": "POLYGON(...)",
-       "idx:result": "?region"
-     }
-    ]
-  ]
-}
-```
-
-When you enter a GRAPH pattern, the spatial query automatically switches to that graph's index. This ensures results are correctly scoped—a spatial query inside `GRAPH <http://example.org/france>` only searches geometries in the France graph, not geometries from other named graphs.
-
-**Multiple named graphs:**
-
-If you have data across multiple named graphs (e.g., countries), you can query each independently:
-
-```json
-{
-  "from": "world:main",
-  "where": [
-    ["graph", "http://example.org/germany",
-     {
-       "idx:spatial": "within",
-       "idx:property": "ex:boundary",
-       "idx:geometry": "POLYGON(...)",
-       "idx:result": "?germanCity"
-     }
-    ]
-  ]
-}
-```
-
-The same `idx:property` (e.g., `ex:boundary`) in different named graphs will query separate spatial indexes.
-
-### Time-Travel Support
-
-Spatial queries support time travel via the `from` ledger selector:
-
-```json
-{
-  "from": "places:main@t:100",
-  "where": [
-    {
-      "idx:spatial": "within",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POLYGON(...)",
-      "idx:result": "?place"
-    }
-  ],
-  "select": ["?place"]
-}
-```
-
-This returns places as they existed at transaction time 100, correctly handling:
-- Geometries added after t=100 (excluded)
-- Geometries retracted before t=100 (excluded)
-- Geometries modified between t=100 and now
-
-**Note**: Time travel requires `t >= index.base_t`. Queries for times before the index was built will return an error.
-
-**Note (v1)**: The historical-view API (`query_historical`) does not execute spatial index patterns. Use a time-pinned `from` selector (as above) against the current ledger state for spatial time travel.
-
-## Choosing Between Point Proximity and S2 Spatial Queries
-
-Fluree provides two spatial query paths. Use this guide to pick the right one:
-
-| Use Case | Approach | Reason |
-|----------|----------|--------|
-| "Find restaurants near me" | `geof:distance` bind+filter | POINT proximity with distance ranking |
-| "Find cities within 100km" | `geof:distance` bind+filter | POINT data with radius filter |
-| "Find buildings in this district" | `idx:spatial` (within), not yet available | POLYGONs inside a boundary |
-| "Which zone contains this address?" | `idx:spatial` (contains), not yet available | POLYGON containment test |
-| "Find parcels crossing this road" | `idx:spatial` (intersects), not yet available | LINESTRING intersection |
-| "Find regions near this location" | `idx:spatial` (nearby), not yet available | POLYGONs with distance from point |
-
-**Quick rule**: Use `geof:distance` bind+filter for POINT locations with radius queries. Polygon/linestring containment, intersection and region queries (`idx:spatial`) aren't available yet; see the note under [S2 Spatial Index](#s2-spatial-index-complex-geometries).
-
-### End-to-End Example: Points and Polygons
-
-This example shows storing both POINT locations and POLYGON boundaries, then querying each appropriately.
-
-**1. Insert data with both geometry types:**
-```json
-{
-  "@context": {
-    "ex": "http://example.org/",
-    "geo": "http://www.opengis.net/ont/geosparql#"
-  },
-  "@graph": [
-    {
-      "@id": "ex:central-paris",
-      "@type": "ex:District",
-      "ex:name": "Central Paris",
-      "ex:boundary": {
-        "@value": "POLYGON((2.3 48.8, 2.4 48.8, 2.4 48.9, 2.3 48.9, 2.3 48.8))",
-        "@type": "geo:wktLiteral"
-      }
-    },
-    {
-      "@id": "ex:eiffel-tower",
-      "@type": "ex:Landmark",
-      "ex:name": "Eiffel Tower",
-      "ex:location": {
-        "@value": "POINT(2.2945 48.8584)",
-        "@type": "geo:wktLiteral"
-      }
-    },
-    {
-      "@id": "ex:louvre",
-      "@type": "ex:Landmark",
-      "ex:name": "Louvre Museum",
-      "ex:location": {
-        "@value": "POINT(2.3376 48.8606)",
-        "@type": "geo:wktLiteral"
-      }
-    }
-  ]
-}
-```
-
-**2. Find landmarks near Eiffel Tower (POINT proximity):**
-```json
-{
-  "@context": {
-    "ex": "http://example.org/",
-    "geo": "http://www.opengis.net/ont/geosparql#"
-  },
-  "from": "places:main",
-  "where": [
-    { "@id": "?place", "ex:location": "?loc" },
-    ["bind", "?dist", "(geof:distance ?loc \"POINT(2.2945 48.8584)\")"],
-    ["filter", "(<= ?dist 5000)"],
-    { "@id": "?place", "ex:name": "?name" }
-  ],
-  "select": ["?name", "?dist"],
-  "orderBy": ["?dist"]
-}
-```
-
-**3. Find which district contains the Louvre (POLYGON containment; planned, not yet available):**
-```json
-{
-  "@context": {
-    "ex": "http://example.org/",
-    "idx": "https://ns.flur.ee/index#"
-  },
-  "from": "places:main",
-  "where": [
-    {
-      "idx:spatial": "contains",
-      "idx:property": "ex:boundary",
-      "idx:geometry": "POINT(2.3376 48.8606)",
-      "idx:result": "?district"
-    },
-    { "@id": "?district", "ex:name": "?name" }
-  ],
-  "select": ["?name"]
-}
-```
+These filters use the index inside `GRAPH`, `OPTIONAL` and `UNION`, with time travel, and over data committed since the last index build. [Spatial Index Design](../design/spatial-index.md#when-a-filter-is-evaluated-as-written) lists the cases that read every geometry of the property instead. The answer is the same.
 
 ### MULTIPOLYGON Example
 
@@ -701,18 +390,11 @@ Store regions with multiple disjoint areas (e.g., archipelagos, non-contiguous t
 }
 ```
 
-Query: "Find states that contain this coordinate" (planned `idx:spatial` syntax, not yet available)
-```json
-{
-  "where": [
-    {
-      "idx:spatial": "contains",
-      "idx:property": "ex:territory",
-      "idx:geometry": "POINT(-155.5 19.5)",
-      "idx:result": "?state"
-    }
-  ],
-  "select": ["?state"]
+**Find states that contain a coordinate:**
+```sparql
+SELECT ?state WHERE {
+  ?state ex:territory ?territory .
+  FILTER(geof:sfContains(?territory, "POINT(-155.5 19.5)"^^geo:wktLiteral))
 }
 ```
 
@@ -736,28 +418,13 @@ Store routes, roads, or boundaries:
 }
 ```
 
-Query: "Find highways that cross this region" (planned `idx:spatial` syntax, not yet available)
-```json
-{
-  "where": [
-    {
-      "idx:spatial": "intersects",
-      "idx:property": "ex:path",
-      "idx:geometry": "POLYGON((-100 34, -95 34, -95 37, -100 37, -100 34))",
-      "idx:result": "?highway"
-    }
-  ],
-  "select": ["?highway"]
+**Find highways that cross a region:**
+```sparql
+SELECT ?highway WHERE {
+  ?highway ex:path ?path .
+  FILTER(geof:sfIntersects(?path, "POLYGON((-100 34, -95 34, -95 37, -100 37, -100 34))"^^geo:wktLiteral))
 }
 ```
-
-## Planned Capabilities
-
-### R-tree Index
-
-An ephemeral R-tree is planned for:
-- Spatial joins between datasets
-- Range queries across multiple properties
 
 ## Examples
 
@@ -809,7 +476,7 @@ ex:sensor-2 a ex:WeatherStation ;
 
 ### Mixed Geometry Types
 
-Non-POINT geometries are stored as strings:
+Any geometry can be the value of any property:
 
 ```json
 {
@@ -835,28 +502,16 @@ Non-POINT geometries are stored as strings:
 }
 ```
 
-The `ex:entrance` POINT is stored as a native GeoPoint, while the `ex:boundary` POLYGON is stored as a string.
-
-## GeoSPARQL-related support (v1)
-
-Fluree supports the GeoSPARQL `geo:wktLiteral` datatype and `geof:distance` function. Point proximity queries use a unified `geof:distance` bind+filter pattern in both JSON-LD and SPARQL. Complex geometry queries (`within`/`contains`/`intersects`/`nearby`) aren't available yet: the `idx:spatial` pattern described above isn't supported by any query surface.
+## GeoSPARQL Support
 
 | Feature | Status |
 |---------|--------|
-| `geo:wktLiteral` datatype | ✅ Supported |
-| POINT geometry | ✅ Native encoding (60-bit packed) |
-| LINESTRING geometry | ✅ Stored and read back; S2 index written by incremental builds, not yet queryable |
-| POLYGON geometry | ✅ Stored and read back; S2 index written by incremental builds, not yet queryable |
-| MULTIPOLYGON geometry | ✅ Stored and read back; S2 index written by incremental builds, not yet queryable |
-| `geo:asWKT` property | ✅ Use any property with wktLiteral type |
-| `geof:distance` function | ✅ Supported (haversine, ~0.3% accuracy) |
-| Proximity queries (radius) | ✅ Index-accelerated via geof:distance bind+filter |
-| Time travel | ✅ Support via `from: "<ledger>@t:<t>"` |
-| k-NN queries (nearest K) | ✅ Via ORDER BY distance + LIMIT |
-| `within` spatial predicate | 🔜 Planned (`idx:spatial` not yet supported) |
-| `contains` spatial predicate | 🔜 Planned (`idx:spatial` not yet supported) |
-| `intersects` spatial predicate | 🔜 Planned (`idx:spatial` not yet supported) |
-| Spatial join (two variables) | 🔜 Planned (R-tree) |
+| `geo:wktLiteral`: points, lines, polygons, multi-geometries, collections | Supported, indexed |
+| `geof:distance` between points, in meters | Supported, indexed (haversine, about 0.3% accuracy) |
+| `geof:sfContains`, `geof:sfWithin`, `geof:sfIntersects` | Supported, indexed |
+| Nearest K | `ORDER BY` the distance, with `LIMIT`; give a radius to use the index |
+| Distance to a line or polygon | Not supported |
+| Coordinate systems | CRS84 (longitude, latitude). A geometry named in another one matches nothing |
 
 ## Best Practices
 
@@ -892,7 +547,7 @@ Validate coordinates before insertion:
 - Longitude: -180 to 180
 - No NaN or infinity values
 
-Invalid coordinates are stored as strings and won't benefit from native GeoPoint indexing.
+A geometry with coordinates out of range is stored as written, and matches no geometry filter.
 
 ## Troubleshooting
 
@@ -923,22 +578,13 @@ Invalid coordinates are stored as strings and won't benefit from native GeoPoint
 { "@id": "?place", "ex:geo": "?loc" }         // Wrong - different predicate
 ```
 
-### An `idx:spatial` query returns no results
+### Shapes across the antimeridian
 
-The `idx:spatial` pattern isn't supported yet (see [S2 Spatial Index](#s2-spatial-index-complex-geometries)): it's read as ordinary triple patterns, which match nothing.
-
-### Large polygons produce large coverings
-
-Polygons crossing the antimeridian (±180° longitude) generate many S2 cells when indexed. Consider:
-- Splitting the polygon at the antimeridian
-- Using a simpler bounding region
-
-### SPARQL spatial predicates
-
-SPARQL implements `geof:distance` only. Other GeoSPARQL functions, such as `geof:sfWithin`, aren't implemented, and a query that calls one reports an unknown function. `geof:distance` bind+filter patterns **are** automatically accelerated in both SPARQL and JSON-LD.
+Coordinates are planar: a polygon from 179° to -179° is read as the long way round. Split it at ±180° into a MULTIPOLYGON.
 
 ## Related Documentation
 
+- [Spatial Index Design](../design/spatial-index.md) - How geometries are indexed
 - [Datatypes](../concepts/datatypes.md) - Type system overview
 - [Vector Search](vector-search.md) - Similarity search
 - [BM25](bm25.md) - Full-text search

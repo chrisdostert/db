@@ -279,11 +279,8 @@ fn logical_node(
         Pattern::VectorSearch(_) => {
             node.insert("kind".into(), json!("vector-search"));
         }
-        Pattern::GeoSearch(_) => {
-            node.insert("kind".into(), json!("geo-search"));
-        }
-        Pattern::S2Search(_) => {
-            node.insert("kind".into(), json!("s2-search"));
+        Pattern::MapSearch(_) => {
+            node.insert("kind".into(), json!("map-search"));
         }
         Pattern::R2rml(_) => {
             node.insert("kind".into(), json!("r2rml"));

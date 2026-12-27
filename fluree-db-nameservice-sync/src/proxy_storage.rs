@@ -39,8 +39,8 @@ use fluree_db_core::{
     CODEC_FLUREE_COMMIT, CODEC_FLUREE_DICT_BLOB, CODEC_FLUREE_GARBAGE,
     CODEC_FLUREE_GRAPH_SOURCE_MAPPING, CODEC_FLUREE_GRAPH_SOURCE_SNAPSHOT,
     CODEC_FLUREE_HISTORY_SIDECAR, CODEC_FLUREE_INDEX_BRANCH, CODEC_FLUREE_INDEX_LEAF,
-    CODEC_FLUREE_INDEX_ROOT, CODEC_FLUREE_LEDGER_CONFIG, CODEC_FLUREE_SPATIAL_INDEX,
-    CODEC_FLUREE_STATS_SKETCH, CODEC_FLUREE_TXN,
+    CODEC_FLUREE_INDEX_ROOT, CODEC_FLUREE_LEDGER_CONFIG, CODEC_FLUREE_STATS_SKETCH,
+    CODEC_FLUREE_TXN,
 };
 use http::StatusCode;
 use serde::Serialize;
@@ -146,9 +146,6 @@ pub fn cid_and_ledger_from_address(address: &str) -> Option<(ContentId, String)>
     } else if n >= 3 && parts[n - 3] == "index" && parts[n - 2] == "stats" {
         // StatsSketch: {name}/{branch}/index/stats/{hash}.hll
         (CODEC_FLUREE_STATS_SKETCH, 0, n - 3, true)
-    } else if n >= 3 && parts[n - 3] == "index" && parts[n - 2] == "spatial" {
-        // SpatialIndex: {name}/{branch}/index/spatial/{hash}.bin
-        (CODEC_FLUREE_SPATIAL_INDEX, 0, n - 3, true)
     } else if n >= 4 && parts[n - 4] == "index" && parts[n - 3] == "objects" {
         match parts[n - 2] {
             "branches" => (CODEC_FLUREE_INDEX_BRANCH, 0, n - 4, true),
@@ -1044,11 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_spatial_index_address() {
-        assert_roundtrip(ContentKind::SpatialIndex, "mydb:main", b"spatial index");
-    }
-
-    #[test]
     fn test_parse_history_sidecar_address() {
         assert_roundtrip(ContentKind::HistorySidecar, "mydb:main", b"history sidecar");
     }
@@ -1107,7 +1099,6 @@ mod tests {
             ContentKind::IndexLeaf,
             ContentKind::LedgerConfig,
             ContentKind::StatsSketch,
-            ContentKind::SpatialIndex,
             ContentKind::HistorySidecar,
             ContentKind::GraphSourceSnapshot,
             ContentKind::GraphSourceMapping,
@@ -1172,7 +1163,6 @@ mod tests {
             ContentKind::IndexLeaf,
             ContentKind::LedgerConfig,
             ContentKind::StatsSketch,
-            ContentKind::SpatialIndex,
             ContentKind::HistorySidecar,
         ] {
             let id = ContentId::new(kind, b"x");

@@ -57,7 +57,7 @@ Geographic point data with native binary encoding:
 - `geo:wktLiteral` datatype support (OGC GeoSPARQL)
 - Automatic POINT geometry detection and optimization
 - Packed 60-bit lat/lng encoding (~0.3mm precision)
-- Foundation for proximity queries (latitude-band index scans)
+- Foundation for proximity queries (map order of the index)
 
 ## Indexing Architecture
 

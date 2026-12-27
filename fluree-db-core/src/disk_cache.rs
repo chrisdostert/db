@@ -1079,7 +1079,6 @@ fn is_cached_kind(kind: &ContentKind) -> bool {
         | ContentKind::HistorySidecar
         | ContentKind::GarbageRecord
         | ContentKind::StatsSketch
-        | ContentKind::SpatialIndex
         | ContentKind::AnnotationForwardBranch
         | ContentKind::AnnotationForwardLeaf
         | ContentKind::AnnotationReverseBranch

@@ -60,8 +60,8 @@
 /// Bind the single-graph [`ContextConfig`](fluree_db_query::execute::ContextConfig)
 /// for a `GraphDb` view.
 ///
-/// The borrowed provider maps (`spatial`/`fulltext`) must outlive the config,
-/// which holds references into them, so they are bound as locals in the
+/// The borrowed fulltext provider map must outlive the config,
+/// which holds references into it, so it is bound as a local in the
 /// caller's scope; the macro then binds `$cfg` to the assembled config. Shared
 /// by the buffered, tracked, and streaming single-ledger execution paths so
 /// their context wiring stays identical (previously three hand-synced copies).
@@ -71,7 +71,6 @@
 macro_rules! view_context_config {
     ($cfg:ident, $self:expr, $db:expr, $executable:expr, $tracker:expr, $options:expr, $r2rml:expr $(,)?) => {
         let __db = $db;
-        let __spatial_map = __db.binary_store.as_ref().map(|s| s.spatial_provider_map());
         // Perf guardrail: skip fulltext arena map + `"en"` lang_id resolution
         // for queries that don't actually call `fulltext(...)`. The setup cost
         // (HashMap clone over every (graph, predicate, language) arena plus one
@@ -125,7 +124,6 @@ macro_rules! view_context_config {
             binary_store: __db.binary_store.clone(),
             binary_g_id: __db.graph_id,
             dict_novelty: __db.dict_novelty.clone(),
-            spatial_providers: __spatial_map.as_ref(),
             fulltext_providers: __fulltext_map.as_ref(),
             fulltext_configured: __fulltext_configured,
             english_lang_id: __english_lang_id,

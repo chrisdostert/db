@@ -2959,11 +2959,6 @@ async fn test_object_endpoint_serves_ledger_scoped_advanced_kinds() {
             "stats-sketch",
         ),
         (
-            ContentKind::SpatialIndex,
-            b"spatial index bytes".as_slice(),
-            "spatial-index",
-        ),
-        (
             ContentKind::HistorySidecar,
             b"history sidecar bytes".as_slice(),
             "history-sidecar",

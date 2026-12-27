@@ -299,7 +299,7 @@ where
             // blobs are in flight while the resolver works on the current
             // one, hiding S3 round-trip latency behind local decode cost.
             // `buffered` preserves input order, so chunk boundaries and the
-            // spatial/fulltext entry-range bookkeeping stay byte-identical
+            // fulltext entry-range bookkeeping stay byte-identical
             // to serial execution.
             //
             // Concurrency is env-tunable (FLUREE_REBUILD_FETCH_CONCURRENCY),
@@ -372,9 +372,6 @@ where
             // in the uploaded language dict too.
             let _ = shared.languages.get_or_insert(Some("en"));
 
-            // Enable spatial geometry collection during resolution.
-            shared.spatial_hook = Some(crate::spatial_hook::SpatialHook::new());
-
             // Enable fulltext collection during resolution.
             shared.fulltext_hook = Some(crate::fulltext_hook::FulltextHook::new());
 
@@ -410,11 +407,6 @@ where
             let mut chunk = RebuildChunk::new();
             let mut chunks: Vec<RebuildChunk> = Vec::new();
 
-            // Track spatial entry ranges per chunk for subject ID remapping.
-            // Each entry is (start_idx, end_idx) into spatial_hook.entries().
-            let mut spatial_chunk_ranges: Vec<(usize, usize)> = Vec::new();
-            let mut spatial_cursor: usize = 0;
-
             // Track fulltext entry ranges per chunk for string ID remapping.
             let mut fulltext_chunk_ranges: Vec<(usize, usize)> = Vec::new();
             let mut fulltext_cursor: usize = 0;
@@ -446,12 +438,6 @@ where
                 // If chunk is non-empty and near budget, flush before processing
                 // the next commit to avoid memory bloat on large commits.
                 if !chunk.is_empty() && chunk.flake_count() >= chunk_max_flakes {
-                    let spatial_end = shared
-                        .spatial_hook
-                        .as_ref()
-                        .map_or(0, super::super::spatial_hook::SpatialHook::entry_count);
-                    spatial_chunk_ranges.push((spatial_cursor, spatial_end));
-                    spatial_cursor = spatial_end;
                     let fulltext_end = shared
                         .fulltext_hook
                         .as_ref()
@@ -499,12 +485,6 @@ where
 
                 // Post-commit flush check.
                 if chunk.flake_count() >= chunk_max_flakes {
-                    let spatial_end = shared
-                        .spatial_hook
-                        .as_ref()
-                        .map_or(0, super::super::spatial_hook::SpatialHook::entry_count);
-                    spatial_chunk_ranges.push((spatial_cursor, spatial_end));
-                    spatial_cursor = spatial_end;
                     let fulltext_end = shared
                         .fulltext_hook
                         .as_ref()
@@ -531,11 +511,6 @@ where
 
             // Push final chunk if non-empty.
             if !chunk.is_empty() {
-                let spatial_end = shared
-                    .spatial_hook
-                    .as_ref()
-                    .map_or(0, super::super::spatial_hook::SpatialHook::entry_count);
-                spatial_chunk_ranges.push((spatial_cursor, spatial_end));
                 let fulltext_end = shared
                     .fulltext_hook
                     .as_ref()
@@ -599,48 +574,6 @@ where
                 run_index::dict_merge::merge_subject_dicts(&subject_dicts);
             let (string_merge, string_remaps) =
                 run_index::dict_merge::merge_string_dicts(&string_dicts);
-
-            // Remap spatial entries' chunk-local subject IDs → global sid64.
-            // The spatial hook accumulated entries with chunk-local s_id values;
-            // spatial_chunk_ranges[ci] = (start, end) into entries for chunk ci.
-            let spatial_entries: Vec<crate::spatial_hook::SpatialEntry> = {
-                let mut all_entries = shared
-                    .spatial_hook
-                    .take()
-                    .map(super::super::spatial_hook::SpatialHook::into_entries)
-                    .unwrap_or_default();
-
-                let mut keep = vec![true; all_entries.len()];
-                for (ci, &(start, end)) in spatial_chunk_ranges.iter().enumerate() {
-                    let s_remap = &subject_remaps[ci];
-                    for (entry, keep) in all_entries[start..end]
-                        .iter_mut()
-                        .zip(&mut keep[start..end])
-                    {
-                        let local_s = entry.subject_id as usize;
-                        if let Some(&global_s) = s_remap.get(local_s) {
-                            entry.subject_id = global_s;
-                        } else {
-                            tracing::warn!(
-                                chunk = ci,
-                                local_s,
-                                "spatial entry subject_id remap miss; skipping"
-                            );
-                            *keep = false;
-                        }
-                    }
-                }
-                let mut keep = keep.into_iter();
-                all_entries.retain(|_| keep.next().unwrap_or(true));
-
-                if !all_entries.is_empty() {
-                    tracing::info!(
-                        spatial_entries = all_entries.len(),
-                        "spatial entries collected and remapped to global IDs"
-                    );
-                }
-                all_entries
-            };
 
             // Remap fulltext entries' chunk-local string IDs → global string IDs.
             // The fulltext hook accumulated entries with chunk-local string_id values;
@@ -1478,20 +1411,6 @@ where
                 per_graph.into_iter().collect()
             };
 
-            let spatial_by_graph: std::collections::BTreeMap<
-                fluree_db_core::GraphId,
-                Vec<fluree_db_binary_index::SpatialArenaRef>,
-            > = super::spatial::build_and_upload_spatial_indexes(
-                &spatial_entries,
-                &shared.predicates,
-                &ledger_id,
-                &content_store,
-                |_, _| {},
-            )
-            .await?
-            .into_iter()
-            .collect();
-
             // Datatype and language tag lists for the root. Re-snapshot
             // `language_tags` AFTER the fulltext build so any lang_id
             // allocated by the builder (notably `"en"`) is persisted.
@@ -1509,7 +1428,7 @@ where
                 tags.into_iter().map(|(_, tag)| tag).collect()
             };
 
-            // Graph arenas (numbig, vectors, spatial, fulltext).
+            // Graph arenas (numbig, vectors, fulltext).
             let graph_arenas: Vec<GraphArenaRefs> = {
                 let mut graph_ids = std::collections::BTreeSet::new();
                 for g_id_str in uploaded_dicts.numbig.keys() {
@@ -1522,7 +1441,7 @@ where
                         graph_ids.insert(g_id);
                     }
                 }
-                for g_id in fulltext_by_graph.keys().chain(spatial_by_graph.keys()) {
+                for g_id in fulltext_by_graph.keys() {
                     graph_ids.insert(*g_id);
                 }
                 graph_ids
@@ -1544,7 +1463,6 @@ where
                             g_id,
                             numbig,
                             vectors,
-                            spatial: spatial_by_graph.get(&g_id).cloned().unwrap_or_default(),
                             fulltext,
                         }
                     })

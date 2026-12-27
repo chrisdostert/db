@@ -5,9 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::adapters::{
-    GeoSearchPattern, IndexSearchPattern, R2rmlPattern, S2SearchPattern, VectorSearchPattern,
-};
+use super::adapters::{IndexSearchPattern, MapSearchPattern, R2rmlPattern, VectorSearchPattern};
 use super::expression::{Expression, Function};
 use super::grouping::Grouping;
 use super::path::{PropertyPathPattern, ShortestPathPattern};
@@ -440,11 +438,9 @@ pub enum Pattern {
     /// Scans Iceberg tables through R2RML term maps and produces RDF bindings.
     R2rml(R2rmlPattern),
 
-    /// GeoSearch pattern - proximity search using binary index GeoPoint encoding
-    GeoSearch(GeoSearchPattern),
-
-    /// S2 spatial search pattern - complex geometry queries using S2 sidecar index
-    S2Search(S2SearchPattern),
+    /// The facts whose geometry is near, in or around another, read from the
+    /// map order of the index
+    MapSearch(MapSearchPattern),
 
     /// Named graph pattern - scopes inner patterns to a specific graph
     ///
@@ -620,8 +616,7 @@ impl Pattern {
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_)
+            | Pattern::MapSearch(_)
             | Pattern::Graph { .. }
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
@@ -650,8 +645,7 @@ impl Pattern {
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_)
+            | Pattern::MapSearch(_)
             | Pattern::Graph { .. }
             | Pattern::Service(_)
             | Pattern::DefaultGraphSource { .. }
@@ -724,8 +718,7 @@ impl Pattern {
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_)) => leaf,
+            | Pattern::MapSearch(_)) => leaf,
         }
     }
 
@@ -814,10 +807,7 @@ impl Pattern {
             Pattern::R2rml(p) => {
                 debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
             }
-            Pattern::GeoSearch(p) => {
-                debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
-            }
-            Pattern::S2Search(p) => {
+            Pattern::MapSearch(p) => {
                 debug_assert!(!p.referenced_vars().contains(&old), "{UNHANDLED}");
             }
             Pattern::EdgeAnnotation {
@@ -893,8 +883,7 @@ impl Pattern {
             Pattern::IndexSearch(isp) => isp.referenced_vars(),
             Pattern::VectorSearch(vsp) => vsp.referenced_vars(),
             Pattern::R2rml(r2rml) => r2rml.referenced_vars(),
-            Pattern::GeoSearch(gsp) => gsp.referenced_vars(),
-            Pattern::S2Search(s2p) => s2p.referenced_vars(),
+            Pattern::MapSearch(search) => search.referenced_vars(),
             Pattern::Graph { name, patterns } => {
                 let mut vars: Vec<VarId> =
                     patterns.iter().flat_map(Pattern::referenced_vars).collect();
@@ -952,8 +941,7 @@ impl Pattern {
             Pattern::IndexSearch(isp) => isp.produced_vars(),
             Pattern::VectorSearch(vsp) => vsp.produced_vars(),
             Pattern::R2rml(r2rml) => r2rml.produced_vars(),
-            Pattern::GeoSearch(gsp) => gsp.produced_vars(),
-            Pattern::S2Search(s2p) => s2p.produced_vars(),
+            Pattern::MapSearch(search) => search.produced_vars(),
             Pattern::Graph { name, patterns } => {
                 let mut vars: Vec<VarId> =
                     patterns.iter().flat_map(Pattern::produced_vars).collect();
@@ -1023,8 +1011,7 @@ impl Pattern {
             | Pattern::TermComponents(_)
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_) => false,
+            | Pattern::MapSearch(_) => false,
         }
     }
 }

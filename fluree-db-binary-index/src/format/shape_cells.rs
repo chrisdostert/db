@@ -8,7 +8,7 @@
 //!
 //! A row is the fact's own, with `o_key` the cell. A point's keeps its list
 //! place in `o_i`, and its cell is the point. A shape's has the type
-//! [`OType::SPATIAL_COMPLEX`], whatever type its text has in this ledger, and
+//! [`OType::MAP_CELL`], whatever type its text has in this ledger, and
 //! its `o_i` is a [`ShapeRef`]: the text, and whether the cell is inside it.
 //!
 //! [`RunSortOrder::Cell`]: super::run_record::RunSortOrder::Cell
@@ -72,8 +72,13 @@ pub struct ShapeCells {
 
 impl ShapeCells {
     pub fn new(registry: &OTypeRegistry) -> Self {
+        Self::of_type(registry.wkt_literal())
+    }
+
+    /// For facts whose shapes' text has the type `wkt_literal`.
+    pub fn of_type(wkt_literal: Option<OType>) -> Self {
         Self {
-            wkt_literal: registry.wkt_literal(),
+            wkt_literal,
             shapes: FxHashMap::default(),
         }
     }
@@ -126,7 +131,7 @@ impl ShapeCells {
                 inside: packed & 1 == 1,
             };
             sink(RunRecordV2 {
-                o_type: OType::SPATIAL_COMPLEX.as_u16(),
+                o_type: OType::MAP_CELL.as_u16(),
                 o_key: packed >> 1,
                 o_i: shape.pack(fact.o_i),
                 ..*fact
@@ -232,7 +237,7 @@ mod tests {
                 (row.s_id, row.p_id, row.t, row.g_id),
                 (shape.s_id, 11, 5, 3)
             );
-            assert_eq!(row.o_type, OType::SPATIAL_COMPLEX.as_u16());
+            assert_eq!(row.o_type, OType::MAP_CELL.as_u16());
             assert_eq!(row.o_key, packed >> 1);
             let found = ShapeRef::unpack(row.o_i);
             assert_eq!((found.string_id, found.inside), (42, packed & 1 == 1));
