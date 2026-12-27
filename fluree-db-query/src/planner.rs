@@ -3391,12 +3391,55 @@ fn demote_disconnected_class_anchors(
     }
 }
 
+/// The rows the cheapest pattern joining `remaining[i]` answers for each of its
+/// rows, once they are bound: 1 when nothing joins it. Two `VALUES` tables are
+/// told apart by where each leads, not by their lengths: over `?s ?p ?o`, a
+/// hundred subjects are a hundred lookups, and ten predicates are scanned
+/// whole, however long the table of subjects waiting to discard their rows.
+fn next_step_rows(
+    i: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> f64 {
+    let own: HashSet<VarId> = remaining[i].pattern.produced_vars().into_iter().collect();
+    let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
+    remaining
+        .iter()
+        .enumerate()
+        .filter(|(j, rp)| {
+            *j != i
+                && !matches!(rp.pattern, Pattern::Values { .. })
+                && pattern_shares_variables(&rp.pattern, &own)
+        })
+        .map(|(_, rp)| joined_rows(std::slice::from_ref(&rp.pattern), &bound, stats))
+        .min_by(f64::total_cmp)
+        .map_or(HIGHLY_SELECTIVE, |rows| rows.max(HIGHLY_SELECTIVE))
+}
+
+/// [`estimate_branch_cardinality_from`], seeing `bound` through the `UNION`s and
+/// `GRAPH`s that wrap the patterns it reaches.
+fn joined_rows(patterns: &[Pattern], bound: &HashSet<VarId>, stats: Option<&StatsView>) -> f64 {
+    match patterns {
+        [Pattern::Union(branches)] => branches
+            .iter()
+            .map(|branch| joined_rows(branch, bound, stats))
+            .sum(),
+        [Pattern::Graph { name, patterns }] => {
+            joined_rows(patterns, bound, graph_scope_stats(name, stats).or(stats))
+        }
+        _ => estimate_branch_cardinality_from(patterns, bound, stats),
+    }
+}
+
 /// Rank two seed candidates `i`/`j` (lower = better). The whole tie-break chain
 /// lives here, one level per `then_with`, in strict priority order:
 ///   1. **search-source priority** — only at seed time (no bound vars), so a
 ///      search source emits its result IDs/IriMatch bindings before plain
 ///      triples consume them;
-///   2. **estimated cardinality** — the primary signal;
+///   2. **estimated cardinality** — the primary signal; between two `VALUES`
+///      tables nothing bound joins, with the step each leads to
+///      ([`next_step_rows`]);
 ///   3. **unlocked deferred FILTER** — among EQUAL-cardinality starts only,
 ///      prefer the one whose new variables let a still-pending FILTER run (see
 ///      [`unlocks_deferred_filter`]): a filter can only drop rows, so it shrinks
@@ -3424,7 +3467,16 @@ fn rank_seed_candidates(
     };
     let ci = remaining[i].estimate(bound_vars, stats);
     let cj = remaining[j].estimate(bound_vars, stats);
-    let (ri, rj) = if has_bound {
+    let fresh_values = |rp: &RankedPattern| {
+        matches!(rp.pattern, Pattern::Values { .. })
+            && !pattern_shares_variables(&rp.pattern, bound_vars)
+    };
+    let (ri, rj) = if fresh_values(&remaining[i]) && fresh_values(&remaining[j]) {
+        (
+            ci.row_count() * next_step_rows(i, remaining, bound_vars, stats),
+            cj.row_count() * next_step_rows(j, remaining, bound_vars, stats),
+        )
+    } else if has_bound {
         (ci.row_count(), cj.row_count())
     } else {
         (
@@ -8315,6 +8367,45 @@ mod tests {
             values_at > optional_at,
             "VALUES over an OPTIONAL-introduced var must stay below it: {ordered:?}"
         );
+    }
+
+    #[test]
+    fn of_two_values_the_one_that_leads_to_lookups_seeds() {
+        // `VALUES ?s {..} VALUES ?p {..} ?s ?p ?o`: a table of subjects looks
+        // each up, one of predicates scans each whole, whichever is shorter
+        // and however the triple is wrapped.
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        let table = |v: VarId, rows: usize| Pattern::Values {
+            vars: vec![v],
+            rows: (0..rows)
+                .map(|i| vec![crate::binding::Binding::sid(Sid::new(100, format!("{i}")))])
+                .collect(),
+        };
+        let triple = || Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
+        let graph = || Pattern::Graph {
+            name: crate::ir::GraphName::Iri("http://example.org/g".into()),
+            patterns: vec![triple()],
+        };
+        let shapes = [
+            triple(),
+            graph(),
+            Pattern::Union(vec![vec![triple()], vec![graph()]]),
+        ];
+        for read in shapes {
+            for (subjects, predicates) in [(5, 80), (80, 5), (1000, 2)] {
+                for swapped in [false, true] {
+                    let mut group = vec![table(s, subjects), table(p, predicates), read.clone()];
+                    if swapped {
+                        group.swap(0, 1);
+                    }
+                    let ordered = reorder_patterns(&group, None, &HashSet::new());
+                    assert!(
+                        matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &[s]),
+                        "{subjects} subjects, {predicates} predicates: {ordered:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
