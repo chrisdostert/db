@@ -1108,6 +1108,8 @@ pub enum Function {
     Substr,
     Ucase,
     Lcase,
+    /// `fn:normalize-unicode`: a string in a Unicode normalization form.
+    NormalizeUnicode,
     Contains,
     StrStarts,
     StrEnds,
@@ -1403,6 +1405,7 @@ impl Function {
             | Function::Substr
             | Function::Ucase
             | Function::Lcase
+            | Function::NormalizeUnicode
             | Function::Contains
             | Function::StrStarts
             | Function::StrEnds

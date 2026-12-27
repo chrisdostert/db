@@ -1954,6 +1954,9 @@ fn lower_function_name(name: &str) -> Function {
         "substr" | "substring" => Function::Substr,
         "ucase" => Function::Ucase,
         "lcase" => Function::Lcase,
+        "fn:normalize-unicode" | "http://www.w3.org/2005/xpath-functions#normalize-unicode" => {
+            Function::NormalizeUnicode
+        }
         "contains" => Function::Contains,
         "strstarts" => Function::StrStarts,
         "strends" => Function::StrEnds,

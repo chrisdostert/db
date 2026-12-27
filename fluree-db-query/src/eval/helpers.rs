@@ -631,6 +631,7 @@ fn function_may_materialize_encoded_value(func: &Function) -> bool {
             | Function::Str
             | Function::Lang { .. }
             | Function::Lcase
+            | Function::NormalizeUnicode
             | Function::Ucase
             | Function::Strlen
             | Function::Concat

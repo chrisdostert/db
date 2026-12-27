@@ -58,6 +58,7 @@ impl Function {
             Function::Str => string::eval_str(args, row, ctx),
             Function::Lang { strict } => string::eval_lang(args, row, ctx, *strict),
             Function::Lcase => string::eval_lcase(args, row, ctx),
+            Function::NormalizeUnicode => string::eval_normalize_unicode(args, row, ctx),
             Function::Ucase => string::eval_ucase(args, row, ctx),
             Function::Strlen => string::eval_strlen(args, row, ctx),
             Function::Contains => string::eval_contains(args, row, ctx),

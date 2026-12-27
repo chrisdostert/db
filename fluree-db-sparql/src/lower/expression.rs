@@ -397,6 +397,9 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     "http://www.opengis.net/def/function/geosparql/metricArea" => {
                         Function::GeofMetricArea
                     }
+                    "http://www.w3.org/2005/xpath-functions#normalize-unicode" => {
+                        Function::NormalizeUnicode
+                    }
                     FULLTEXT_FUNCTION => Function::Fulltext,
                     // XSD datatype constructor (cast) functions — W3C SPARQL 1.1 §17.5
                     xsd::BOOLEAN => Function::XsdBoolean,

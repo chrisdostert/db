@@ -151,6 +151,7 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::Substr
         | Function::Ucase
         | Function::Lcase
+        | Function::NormalizeUnicode
         | Function::Contains
         | Function::StrStarts
         | Function::StrEnds
