@@ -2453,15 +2453,13 @@ const SEED_LOOKAHEAD_MIN_GAIN: f64 = 2.0;
 const SEED_LOOKAHEAD_MIN_TRIPLES: usize = 3;
 const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 
-/// The greedy order picks its first pattern by the smallest estimate alone,
+/// The greedy order picks its first triple by the smallest estimate alone,
 /// blind to what that start costs the steps after it: a small class whose
-/// members fan out can lose to a larger but selective start, and a VALUES,
-/// whose rows are exact, wins outright however many rows the triple it binds
-/// then reads (two label properties seeding a scan of every label). For a
-/// short, connected group of triples and VALUES, FILTERs at most beside them
+/// members fan out can lose to a larger but selective start. For a short,
+/// connected group of triples, FILTERs at most beside them
 /// ([`seed_look_ahead_group`]), with nothing bound on entry, complete the
 /// greedy order from each of the cheapest anchored starting triples
-/// ([`anchored`]) and from each VALUES, today's among them, and keep the
+/// ([`anchored`]), today's among them, and keep the
 /// order whose steps are estimated to produce the fewest rows in all
 /// ([`chain_rows`]), when that is at most half of today's
 /// ([`SEED_LOOKAHEAD_MIN_GAIN`]). Otherwise today's order stands.
@@ -2470,39 +2468,27 @@ const SEED_LOOKAHEAD_MAX_TRIPLES: usize = 8;
 /// greedy tie-breaks read the written positions, as they do for today's, and
 /// the FILTERs land where the greedy places them.
 fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView) -> Vec<Pattern> {
-    let Some(group) = look_ahead_group(patterns) else {
+    let Some(triples) = look_ahead_triples(patterns) else {
         return greedy;
     };
-    let tps: Vec<&TriplePattern> = group.triples.iter().map(|&(_, tp)| tp).collect();
-    let estimated = |tp: &&TriplePattern| has_stats(tp, stats) || structural(tp, &group);
-    if !connected(&group.join_vars(patterns)) || !tps.iter().all(estimated) {
+    let tps: Vec<&TriplePattern> = triples.iter().map(|&(_, tp)| tp).collect();
+    if !connected(&tps) || !tps.iter().all(|tp| has_stats(tp, stats)) {
         return greedy;
     }
     let today = chain_rows(&greedy, stats);
-    let today_start = greedy
-        .iter()
-        .find(|p| matches!(p, Pattern::Triple(_) | Pattern::Values { .. }));
-    let is_today = |p: &Pattern| today_start.is_some_and(|t| same_join(t, p));
+    let today_start = greedy.iter().find_map(|p| match p {
+        Pattern::Triple(tp) => Some(tp),
+        _ => None,
+    });
     let none = HashSet::new();
-    let mut starts: Vec<(f64, usize)> = group
-        .triples
+    let mut starts: Vec<(f64, usize)> = triples
         .iter()
-        .filter(|&&(i, tp)| !is_today(&patterns[i]) && anchored(tp))
+        .filter(|&&(_, tp)| Some(tp) != today_start && anchored(tp))
         .map(|&(i, tp)| (estimate_triple_row_count(tp, &none, Some(stats)), i))
         .collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    starts.truncate(SEED_LOOKAHEAD_CANDIDATES - 1);
-    // Every VALUES is a candidate: its rows are exact, and which of them
-    // seeds is what the greedy race decides blind.
-    starts.extend(
-        group
-            .values
-            .iter()
-            .filter(|&&i| !is_today(&patterns[i]))
-            .map(|&i| (0.0, i)),
-    );
     let mut best: Option<(f64, Vec<Pattern>)> = None;
-    for &(_, start) in &starts {
+    for &(_, start) in starts.iter().take(SEED_LOOKAHEAD_CANDIDATES - 1) {
         let rest: Vec<Pattern> = patterns
             .iter()
             .enumerate()
@@ -2524,31 +2510,15 @@ fn look_ahead_seed(patterns: &[Pattern], greedy: Vec<Pattern>, stats: &StatsView
 }
 
 /// Whether the seed look-ahead may reorder a group of `patterns`: 3 to 8
-/// triples, or 2 to 8 triples and VALUES with a VALUES among them, with only
-/// FILTERs beside them. Execution and EXPLAIN both ask this, so EXPLAIN looks
-/// ahead exactly where execution does. Whether the look-ahead then changes
-/// the start rests on the statistics.
+/// triples with only FILTERs beside them. Execution and EXPLAIN both ask
+/// this, so EXPLAIN looks ahead exactly where execution does. Whether the
+/// look-ahead then changes the start rests on the statistics.
 pub fn seed_look_ahead_group(patterns: &[Pattern]) -> bool {
-    look_ahead_group(patterns).is_some()
+    look_ahead_triples(patterns).is_some()
 }
 
-/// A [`seed_look_ahead_group`]'s triples, each with its position in
-/// `patterns`, and the positions of its VALUES.
-struct LookAheadGroup<'a> {
-    triples: Vec<(usize, &'a TriplePattern)>,
-    values: Vec<usize>,
-}
-
-impl LookAheadGroup<'_> {
-    /// Each join's variables, triples' and VALUES' alike: what connects them.
-    fn join_vars(&self, patterns: &[Pattern]) -> Vec<Vec<VarId>> {
-        let triples = self.triples.iter().map(|&(_, tp)| tp.referenced_vars());
-        let values = self.values.iter().map(|&i| patterns[i].referenced_vars());
-        triples.chain(values).collect()
-    }
-}
-
-/// The triples and VALUES of a [`seed_look_ahead_group`].
+/// The triples of a [`seed_look_ahead_group`], each with its position in
+/// `patterns`.
 ///
 /// A FILTER the greedy order places once its variables are bound, and the
 /// chain's estimate leaves out, for every candidate alike. Not one that
@@ -2557,23 +2527,17 @@ impl LookAheadGroup<'_> {
 /// than the first triple's, which would undo a start the look-ahead chose.
 /// A BIND binds a variable later triples can join on, so the chain would not
 /// start with nothing bound.
-fn look_ahead_group(patterns: &[Pattern]) -> Option<LookAheadGroup<'_>> {
+fn look_ahead_triples(patterns: &[Pattern]) -> Option<Vec<(usize, &TriplePattern)>> {
     let mut triples = Vec::new();
-    let mut values = Vec::new();
     let mut filters = Vec::new();
     for (i, p) in patterns.iter().enumerate() {
         match p {
             Pattern::Triple(tp) => triples.push((i, tp)),
-            Pattern::Values { .. } => values.push(i),
             Pattern::Filter(expr) => filters.push(expr),
             _ => return None,
         }
     }
-    let sizes = match values.is_empty() {
-        true => SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES,
-        false => 2..=SEED_LOOKAHEAD_MAX_TRIPLES,
-    };
-    if !sizes.contains(&(triples.len() + values.len())) || triples.is_empty() {
+    if !(SEED_LOOKAHEAD_MIN_TRIPLES..=SEED_LOOKAHEAD_MAX_TRIPLES).contains(&triples.len()) {
         return None;
     }
     let bounds_an_object = filters.iter().any(|expr| {
@@ -2582,27 +2546,7 @@ fn look_ahead_group(patterns: &[Pattern]) -> Option<LookAheadGroup<'_>> {
             .filter_map(|(_, tp)| tp.o.as_var())
             .any(|o| extract_object_bounds_for_var(expr, o).is_some())
     });
-    (!bounds_an_object).then_some(LookAheadGroup { triples, values })
-}
-
-/// Whether `tp`'s predicate is a variable, in a group with a VALUES: no
-/// property's statistics estimate it, and the planner's estimate for its
-/// bound positions does (a subject's values, an object's holders), as it
-/// does for the VALUES' rows.
-fn structural(tp: &TriplePattern, group: &LookAheadGroup<'_>) -> bool {
-    matches!(tp.p, Ref::Var(_)) && !group.values.is_empty()
-}
-
-/// Whether two joins of a group are the same one: a triple by its terms, a
-/// VALUES by its variables and rows.
-fn same_join(a: &Pattern, b: &Pattern) -> bool {
-    match (a, b) {
-        (Pattern::Triple(a), Pattern::Triple(b)) => a == b,
-        (Pattern::Values { vars: av, rows: ar }, Pattern::Values { vars: bv, rows: br }) => {
-            av == bv && ar.len() == br.len()
-        }
-        _ => false,
-    }
+    (!bounds_an_object).then_some(triples)
 }
 
 /// Whether `tp` is anchored by a constant subject or object, so its own
@@ -2629,39 +2573,15 @@ fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
     let mut reached = Reached::default();
     let (mut rows, mut total) = (1.0, 0.0);
     for p in order {
-        match p {
-            Pattern::Triple(tp) => {
-                let corrected = corrected_step_rows(tp, &bound, &reached, stats);
-                reached.record(tp, &bound, stats);
-                rows *=
-                    corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
-                total += rows;
-            }
-            Pattern::Values { vars, rows: values } => {
-                rows *= values_step_rows(vars, values.len(), &bound, &reached);
-                total += rows;
-            }
-            _ => {}
+        if let Pattern::Triple(tp) = p {
+            let corrected = corrected_step_rows(tp, &bound, &reached, stats);
+            reached.record(tp, &bound, stats);
+            rows *= corrected.unwrap_or_else(|| estimate_triple_row_count(tp, &bound, Some(stats)));
+            total += rows;
         }
         bound.extend(p.produced_vars());
     }
     total
-}
-
-/// A VALUES' rows per input row: its own when none of its variables is bound
-/// yet (a cross product), else the share of the bound values its rows can
-/// match, each at most once.
-fn values_step_rows(vars: &[VarId], rows: usize, bound: &HashSet<VarId>, reached: &Reached) -> f64 {
-    let n = rows as f64;
-    let joined: Vec<&VarId> = vars.iter().filter(|v| bound.contains(v)).collect();
-    if joined.is_empty() {
-        return n;
-    }
-    let domain: f64 = joined
-        .iter()
-        .map(|v| reached.domain.get(v).copied().unwrap_or(n))
-        .product();
-    (n / domain.max(n)).min(1.0)
 }
 
 /// What [`corrected_step_rows`] knows of each variable bound so far.
@@ -2772,21 +2692,17 @@ fn has_stats(tp: &TriplePattern, stats: &StatsView) -> bool {
         || (tp.p.is_rdf_type() && class_count(stats, &tp.o).is_some())
 }
 
-/// Whether joins, by their variables, form one group joined through shared
-/// variables.
-fn connected(joins: &[Vec<VarId>]) -> bool {
-    let Some(first) = joins.first() else {
-        return true;
-    };
-    let mut reached: HashSet<VarId> = first.iter().copied().collect();
-    let mut joined = vec![false; joins.len()];
+/// Whether the triples form one group joined through shared variables.
+fn connected(triples: &[&TriplePattern]) -> bool {
+    let mut reached: HashSet<VarId> = triples[0].referenced_vars().into_iter().collect();
+    let mut joined = vec![false; triples.len()];
     joined[0] = true;
     loop {
         let mut grew = false;
-        for (i, vars) in joins.iter().enumerate() {
-            if !joined[i] && vars.iter().any(|v| reached.contains(v)) {
+        for (i, tp) in triples.iter().enumerate() {
+            if !joined[i] && tp.referenced_vars().iter().any(|v| reached.contains(v)) {
                 joined[i] = true;
-                reached.extend(vars.iter().copied());
+                reached.extend(tp.referenced_vars());
                 grew = true;
             }
         }
@@ -3391,44 +3307,40 @@ fn demote_disconnected_class_anchors(
     }
 }
 
-/// The rows the cheapest pattern joining `remaining[i]` answers for each of its
-/// rows, once they are bound: 1 when nothing joins it. Two `VALUES` tables are
-/// told apart by where each leads, not by their lengths: over `?s ?p ?o`, a
-/// hundred subjects are a hundred lookups, and ten predicates are scanned
-/// whole, however long the table of subjects waiting to discard their rows.
-fn next_step_rows(
-    i: usize,
-    remaining: &[RankedPattern],
-    bound_vars: &HashSet<VarId>,
-    stats: Option<&StatsView>,
-) -> f64 {
-    let own: HashSet<VarId> = remaining[i].pattern.produced_vars().into_iter().collect();
+/// Whether every pattern the `VALUES` table `remaining[k]` joins still scans once
+/// its rows are bound: they name predicates, and no subject or object. Over
+/// `?s ?p ?o`, a hundred subjects are a hundred lookups; two predicates are
+/// read whole, whatever else narrows the subjects waiting to discard their
+/// rows. A table nothing joins leads nowhere.
+fn leads_to_scans(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
+    let own: HashSet<VarId> = remaining[k].pattern.produced_vars().into_iter().collect();
     let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
-    remaining
+    let mut joins = remaining
         .iter()
-        .enumerate()
-        .filter(|(j, rp)| {
-            *j != i
-                && !matches!(rp.pattern, Pattern::Values { .. })
+        .filter(|rp| {
+            !matches!(rp.pattern, Pattern::Values { .. })
                 && pattern_shares_variables(&rp.pattern, &own)
         })
-        .map(|(_, rp)| joined_rows(std::slice::from_ref(&rp.pattern), &bound, stats))
-        .min_by(f64::total_cmp)
-        .map_or(HIGHLY_SELECTIVE, |rows| rows.max(HIGHLY_SELECTIVE))
+        .peekable();
+    joins.peek().is_some() && joins.all(|rp| scans(&rp.pattern, &bound))
 }
 
-/// [`estimate_branch_cardinality_from`], seeing `bound` through the `UNION`s and
-/// `GRAPH`s that wrap the patterns it reaches.
-fn joined_rows(patterns: &[Pattern], bound: &HashSet<VarId>, stats: Option<&StatsView>) -> f64 {
-    match patterns {
-        [Pattern::Union(branches)] => branches
-            .iter()
-            .map(|branch| joined_rows(branch, bound, stats))
-            .sum(),
-        [Pattern::Graph { name, patterns }] => {
-            joined_rows(patterns, bound, graph_scope_stats(name, stats).or(stats))
+/// Whether `pattern` reads its predicates whole with `bound` bound: a triple
+/// with no subject or object, or a `UNION` or `GRAPH` of no other. Not a
+/// `GRAPH ?g` bound: that names which graph is read.
+fn scans(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
+    let each = |patterns: &[Pattern]| patterns.iter().all(|p| scans(p, bound));
+    match pattern {
+        Pattern::Triple(tp) => {
+            let anchored = |v: Option<VarId>| v.is_none_or(|v| bound.contains(&v));
+            !anchored(tp.s.as_var()) && !anchored(tp.o.as_var())
         }
-        _ => estimate_branch_cardinality_from(patterns, bound, stats),
+        Pattern::Union(branches) => branches.iter().all(|branch| each(branch)),
+        Pattern::Graph { name, patterns } => {
+            !matches!(name, crate::ir::GraphName::Var(g) if bound.contains(g)) && each(patterns)
+        }
+        Pattern::Filter(_) | Pattern::Bind { .. } => true,
+        _ => false,
     }
 }
 
@@ -3437,9 +3349,8 @@ fn joined_rows(patterns: &[Pattern], bound: &HashSet<VarId>, stats: Option<&Stat
 ///   1. **search-source priority** — only at seed time (no bound vars), so a
 ///      search source emits its result IDs/IriMatch bindings before plain
 ///      triples consume them;
-///   2. **estimated cardinality** — the primary signal; between two `VALUES`
-///      tables nothing bound joins, with the step each leads to
-///      ([`next_step_rows`]);
+///   2. **estimated cardinality** — the primary signal; of a `VALUES` table
+///      that only leads to scans ([`leads_to_scans`]), with theirs;
 ///   3. **unlocked deferred FILTER** — among EQUAL-cardinality starts only,
 ///      prefer the one whose new variables let a still-pending FILTER run (see
 ///      [`unlocks_deferred_filter`]): a filter can only drop rows, so it shrinks
@@ -3467,23 +3378,17 @@ fn rank_seed_candidates(
     };
     let ci = remaining[i].estimate(bound_vars, stats);
     let cj = remaining[j].estimate(bound_vars, stats);
-    let fresh_values = |rp: &RankedPattern| {
-        matches!(rp.pattern, Pattern::Values { .. })
-            && !pattern_shares_variables(&rp.pattern, bound_vars)
+    let rank = |k: usize, estimate: f64| match &remaining[k].pattern {
+        table @ Pattern::Values { .. }
+            if !pattern_shares_variables(table, bound_vars)
+                && leads_to_scans(k, remaining, bound_vars) =>
+        {
+            estimate * DEFAULT_PROPERTY_SCAN_SELECTIVITY
+        }
+        _ if has_bound => estimate,
+        pattern => seed_rank_rows(pattern, estimate, stats),
     };
-    let (ri, rj) = if fresh_values(&remaining[i]) && fresh_values(&remaining[j]) {
-        (
-            ci.row_count() * next_step_rows(i, remaining, bound_vars, stats),
-            cj.row_count() * next_step_rows(j, remaining, bound_vars, stats),
-        )
-    } else if has_bound {
-        (ci.row_count(), cj.row_count())
-    } else {
-        (
-            seed_rank_rows(&remaining[i].pattern, ci.row_count(), stats),
-            seed_rank_rows(&remaining[j].pattern, cj.row_count(), stats),
-        )
-    };
+    let (ri, rj) = (rank(i, ci.row_count()), rank(j, cj.row_count()));
 
     // 1. Search sources seed first — but only before anything is bound.
     let by_search = if has_bound {
@@ -4549,7 +4454,12 @@ mod tests {
         });
         let query = vec![things, linked.clone(), iri, labels, named.clone()];
         let ordered = reorder_patterns(&query, Some(&labelled_world()), &HashSet::new());
-        let at = |want: &Pattern| position_of(&ordered, |q| same_join(q, want));
+        let at = |want: &Pattern| {
+            position_of(
+                &ordered,
+                |q| matches!((q, want), (Pattern::Triple(a), Pattern::Triple(b)) if a == b),
+            )
+        };
         assert!(
             matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![x]),
             "the Things seed: {ordered:?}"
@@ -8369,32 +8279,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn of_two_values_the_one_that_leads_to_lookups_seeds() {
-        // `VALUES ?s {..} VALUES ?p {..} ?s ?p ?o`: a table of subjects looks
-        // each up, one of predicates scans each whole, whichever is shorter
-        // and however the triple is wrapped.
-        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
-        let table = |v: VarId, rows: usize| Pattern::Values {
-            vars: vec![v],
-            rows: (0..rows)
-                .map(|i| vec![crate::binding::Binding::sid(Sid::new(100, format!("{i}")))])
-                .collect(),
-        };
+    /// `?s ?p ?o` as a query reads it: bare, in another graph, and in either.
+    fn anywhere(s: VarId, p: VarId, o: VarId) -> [Pattern; 3] {
         let triple = || Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
         let graph = || Pattern::Graph {
             name: crate::ir::GraphName::Iri("http://example.org/g".into()),
             patterns: vec![triple()],
         };
-        let shapes = [
+        [
             triple(),
             graph(),
             Pattern::Union(vec![vec![triple()], vec![graph()]]),
-        ];
-        for read in shapes {
+        ]
+    }
+
+    /// A table of subjects looks each up, one of predicates reads each whole:
+    /// the subjects seed, whichever is longer, written first, or wrapped.
+    #[test]
+    fn of_two_values_the_one_that_leads_to_lookups_seeds() {
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        for read in anywhere(s, p, o) {
             for (subjects, predicates) in [(5, 80), (80, 5), (1000, 2)] {
                 for swapped in [false, true] {
-                    let mut group = vec![table(s, subjects), table(p, predicates), read.clone()];
+                    let mut group = vec![
+                        values_of(s, "thing", subjects),
+                        values_of(p, "property", predicates),
+                        read.clone(),
+                    ];
                     if swapped {
                         group.swap(0, 1);
                     }
@@ -8405,6 +8316,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Two properties of the Things one country has: the country seeds, not
+    /// the shorter table, which reads both properties whole.
+    #[test]
+    fn a_selective_triple_seeds_before_values_of_predicates() {
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        let country = Pattern::Triple(TriplePattern::new(
+            Ref::Var(s),
+            Ref::Sid(Sid::new(100, "countries")),
+            Term::Sid(Sid::new(100, "AU")),
+        ));
+        for read in anywhere(s, p, o) {
+            let group = [values_of(p, "property", 2), read, country.clone()];
+            let ordered = reorder_patterns(&group, Some(&labelled_world()), &HashSet::new());
+            assert!(
+                matches!(&ordered[0], Pattern::Triple(tp) if tp.o_bound()),
+                "{ordered:?}"
+            );
         }
     }
 
