@@ -188,7 +188,7 @@ impl<'a> AnnotationProbe<'a> {
                 let FlakeValue::TripleTerm(term) = flake.o else {
                     continue;
                 };
-                let TripleTermValue { s, p, o, dt, lang } = *term;
+                let TripleTermValue { s, p, o, dt, lang } = Arc::unwrap_or_clone(term);
                 let edge = EdgeKey {
                     g: None,
                     s,
@@ -334,7 +334,7 @@ impl<'a> AnnotationProbe<'a> {
                     IndexType::Post,
                     RangeMatch::predicate_object(
                         fluree_db_core::rdf_reifies_sid().clone(),
-                        FlakeValue::TripleTerm(Box::new(term)),
+                        FlakeValue::TripleTerm(std::sync::Arc::new(term)),
                     ),
                 )
                 .await?;

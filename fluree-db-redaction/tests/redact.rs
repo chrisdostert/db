@@ -336,7 +336,7 @@ fn every_kind_of_value() -> Vec<(FlakeValue, &'static str)> {
             "wktLiteral",
         ),
         (
-            FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+            FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
                 s: Sid::new(13, "person-0"),
                 p: Sid::new(14, "email"),
                 o: FlakeValue::String("p0@example.org".into()),

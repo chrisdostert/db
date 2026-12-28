@@ -206,7 +206,7 @@ pub enum FlakeValue {
     GeoPoint(GeoPointBits),
     /// RDF 1.2 triple term (`<<( s p o )>>`). Boxed: the term embeds a
     /// full object value, and the enum must stay narrow on the scan path.
-    TripleTerm(Box<TripleTermValue>),
+    TripleTerm(Arc<TripleTermValue>),
     /// Null/None value
     Null,
 }

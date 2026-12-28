@@ -524,7 +524,7 @@ fn lower_values_cell<E: IriEncoder>(cell: &UnresolvedValue, encoder: &E) -> Resu
                 }
             };
             Ok(Binding::lit(
-                FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                     s: encode(subject)?,
                     p: encode(predicate)?,
                     o,

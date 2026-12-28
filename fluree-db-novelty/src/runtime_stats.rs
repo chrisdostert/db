@@ -2408,7 +2408,7 @@ mod tests {
     fn reconciling_snapshot(
         base: Vec<Flake>,
     ) -> (LedgerSnapshot, IndexStats, std::sync::Arc<StubBase>) {
-        let provider = std::sync::Arc::new(StubBase {
+        let provider = Arc::new(StubBase {
             facts: base,
             scans: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -3203,7 +3203,7 @@ mod tests {
             Flake::new(
                 sid(10, reifier),
                 fluree_db_core::rdf_reifies_sid().clone(),
-                FlakeValue::TripleTerm(Box::new(term)),
+                FlakeValue::TripleTerm(Arc::new(term)),
                 fluree_db_core::triple_term_datatype_sid().clone(),
                 t,
                 op,
@@ -3697,7 +3697,7 @@ mod tests {
             Flake::new(
                 sid(10, reifier),
                 fluree_db_core::rdf_reifies_sid().clone(),
-                FlakeValue::TripleTerm(Box::new(term)),
+                FlakeValue::TripleTerm(Arc::new(term)),
                 fluree_db_core::triple_term_datatype_sid().clone(),
                 t,
                 op,

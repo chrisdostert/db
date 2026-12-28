@@ -750,12 +750,12 @@ fn read_link_flakes(ctx: &ExecutionContext<'_>, reifier: &Sid) -> Result<Vec<Fla
 /// The triple a reifier names: its live link's term, the least when it
 /// names several.
 fn live_term(flakes: Vec<Flake>) -> Option<fluree_db_core::TripleTermValue> {
-    let mut latest: HashMap<fluree_db_core::TripleTermValue, (i64, bool)> = HashMap::new();
+    let mut latest: HashMap<Arc<fluree_db_core::TripleTermValue>, (i64, bool)> = HashMap::new();
     for flake in flakes {
         let FlakeValue::TripleTerm(term) = flake.o else {
             continue;
         };
-        let entry = latest.entry(*term).or_insert((flake.t, flake.op));
+        let entry = latest.entry(term).or_insert((flake.t, flake.op));
         if flake.t > entry.0 {
             *entry = (flake.t, flake.op);
         }
@@ -764,6 +764,7 @@ fn live_term(flakes: Vec<Flake>) -> Option<fluree_db_core::TripleTermValue> {
         .into_iter()
         .filter_map(|(term, (_, op))| op.then_some(term))
         .min()
+        .map(Arc::unwrap_or_clone)
 }
 
 /// The triple `reifier` names, without view policy (fail-closed under one).

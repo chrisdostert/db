@@ -41,7 +41,7 @@ use std::sync::Arc;
 /// term a row carried.
 enum Candidate {
     Encoded { handle: u64, key: TermKey },
-    Materialized(Box<TripleTermValue>),
+    Materialized(Arc<TripleTermValue>),
 }
 
 /// The pattern's constant components in the store's encoding. `None` when a
@@ -56,7 +56,7 @@ struct EncodedConstants {
 /// A term only novelty's links name: encoded under its provisional handle
 /// when dictionary novelty gives it one, else materialized.
 struct NoveltyTerm {
-    term: Box<TripleTermValue>,
+    term: Arc<TripleTermValue>,
     encoded: Option<(u64, TermKey)>,
 }
 
@@ -232,7 +232,7 @@ impl TermComponentsOperator {
                         .zip(ctx.dict_novelty())
                         .and_then(|(index, dn)| dn.terms.resolve(index))
                     {
-                        Some(term) => Candidate::Materialized(Box::new(term.clone())),
+                        Some(term) => Candidate::Materialized(std::sync::Arc::new(term.clone())),
                         None => {
                             return Err(QueryError::Internal(format!(
                                 "triple-term handle {o_key:#x} has no dictionary entry"
@@ -434,7 +434,7 @@ impl TermComponentsOperator {
                 None => None,
             };
             out.push(NoveltyTerm {
-                term: Box::new(term),
+                term: std::sync::Arc::new(term),
                 encoded,
             });
         }

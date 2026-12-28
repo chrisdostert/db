@@ -180,7 +180,7 @@ pub fn replay_links(
 
 /// The link flake for `term`, in the graph and on the reifier of `slot`.
 fn link_flake(slot: &Flake, term: TripleTermValue, t: i64, op: bool) -> Flake {
-    let o = FlakeValue::TripleTerm(Box::new(term));
+    let o = FlakeValue::TripleTerm(std::sync::Arc::new(term));
     let dt = triple_term_datatype_sid().clone();
     let p = rdf_reifies_sid().clone();
     match &slot.g {

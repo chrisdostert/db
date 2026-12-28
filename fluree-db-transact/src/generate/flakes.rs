@@ -267,6 +267,7 @@ impl<'a> FlakeGenerator<'a> {
         match o {
             FlakeValue::Ref(sid) => self.canonicalize(sid),
             FlakeValue::TripleTerm(term) => {
+                let term = Arc::make_mut(term);
                 self.canonicalize(&mut term.s);
                 self.canonicalize(&mut term.p);
                 self.canonicalize_object(&mut term.o);
@@ -833,7 +834,7 @@ impl<'a> FlakeGenerator<'a> {
             TemplateTerm::TripleTerm(term) => {
                 Ok(match self.resolve_triple_term(term, bindings, row)? {
                     Some(t) => (
-                        Some(FlakeValue::TripleTerm(Box::new(t))),
+                        Some(FlakeValue::TripleTerm(Arc::new(t))),
                         Some(fluree_db_core::triple_term_datatype_sid().clone()),
                     ),
                     None => (None, None),
@@ -960,7 +961,7 @@ pub(crate) fn reified_triple_link(
         lang: dtc.lang_tag().map(str::to_string),
     };
     let reifies = fluree_db_core::rdf_reifies_sid().clone();
-    let value = FlakeValue::TripleTerm(Box::new(term));
+    let value = FlakeValue::TripleTerm(std::sync::Arc::new(term));
     let dt = fluree_db_core::triple_term_datatype_sid().clone();
     Ok(match g {
         Some(g) => Flake::new_in_graph(g, ann.clone(), reifies, value, dt, t, true, None),

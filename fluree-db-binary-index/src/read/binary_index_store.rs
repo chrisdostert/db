@@ -3409,7 +3409,7 @@ impl BinaryIndexStore {
                 )
             })?;
         let lang = self.resolve_lang_tag(o_type).map(str::to_string);
-        Ok(FlakeValue::TripleTerm(Box::new(
+        Ok(FlakeValue::TripleTerm(Arc::new(
             fluree_db_core::TripleTermValue {
                 s: Sid::new(ns, suffix),
                 p,
@@ -4796,7 +4796,7 @@ impl TermView {
         Some(
             dn.terms
                 .resolve(index)
-                .map(|term| FlakeValue::TripleTerm(Box::new(term.clone())))
+                .map(|term| FlakeValue::TripleTerm(Arc::new(term.clone())))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
@@ -8818,7 +8818,7 @@ pub(crate) mod tests {
                 .build()
                 .unwrap();
             let done = rt.block_on(async {
-                let cache = std::sync::Arc::new(LeafletCache::with_max_mb(64));
+                let cache = Arc::new(LeafletCache::with_max_mb(64));
                 let handle = tokio::runtime::Handle::current();
                 let mut tasks = Vec::new();
                 for _ in 0..8 {

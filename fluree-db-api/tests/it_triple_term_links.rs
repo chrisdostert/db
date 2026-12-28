@@ -2754,7 +2754,7 @@ async fn links_written_into_commits_read_back() {
                 Flake::new(
                     reifier.clone(),
                     fluree_db_core::rdf_reifies_sid().clone(),
-                    FlakeValue::TripleTerm(Box::new(term)),
+                    FlakeValue::TripleTerm(std::sync::Arc::new(term)),
                     fluree_db_core::triple_term_datatype_sid().clone(),
                     t,
                     true,

@@ -4834,7 +4834,7 @@ fn decode_overlay_object(
                     .ok_or_else(|| {
                         decode_err("novelty term", &format!("no term for handle {o_key:#x}"))
                     })?;
-                FlakeValue::TripleTerm(Box::new(term.clone()))
+                FlakeValue::TripleTerm(Arc::new(term.clone()))
             }
             _ => store
                 .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)

@@ -3908,7 +3908,7 @@ async fn turtle_star_named_reifier_matches_jsonld_named_annotation() {
         let mut body = bundle_body(bundle);
         for row in &mut body {
             if let FlakeValue::TripleTerm(term) = &mut row.1 {
-                term.s = fluree_db_core::Sid::new(0, "<base-subject>");
+                std::sync::Arc::make_mut(term).s = fluree_db_core::Sid::new(0, "<base-subject>");
             }
         }
         body.sort_by_key(|row| format!("{row:?}"));

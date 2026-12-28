@@ -502,7 +502,7 @@ mod tests {
             let flake = Flake::new(
                 ex("claim1"),
                 crate::rdf_reifies_sid().clone(),
-                FlakeValue::TripleTerm(Box::new(term.clone())),
+                FlakeValue::TripleTerm(std::sync::Arc::new(term.clone())),
                 crate::triple_term_datatype_sid().clone(),
                 7,
                 true,
@@ -514,7 +514,7 @@ mod tests {
             let mut pos = 0;
             let decoded = decode_op(&buf, &mut pos, &round_trip_dicts(&dicts), 7).unwrap();
             assert_eq!(pos, buf.len());
-            assert_eq!(decoded.o, FlakeValue::TripleTerm(Box::new(term)));
+            assert_eq!(decoded.o, FlakeValue::TripleTerm(std::sync::Arc::new(term)));
             assert_eq!(decoded.s, flake.s);
             assert_eq!(decoded.dt, flake.dt);
         }

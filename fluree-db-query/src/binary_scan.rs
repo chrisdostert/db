@@ -2244,7 +2244,7 @@ impl BinaryScanOperator {
             }
             FlakeValue::TripleTerm(term) => {
                 let bound = |o: FlakeValue, dt: Sid| {
-                    FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                    FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                         s: term.s.clone(),
                         p: term.p.clone(),
                         o,
@@ -6079,7 +6079,7 @@ mod bounded_overlay_walk_tests {
         let mut novelty = Novelty::new(0);
         let graphs = HashMap::new();
         let term = |s: &str, p: &str, o: i64| {
-            FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+            FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                 s: sid(100, s),
                 p: sid(100, p),
                 o: FlakeValue::Long(o),

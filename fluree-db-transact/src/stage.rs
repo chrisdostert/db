@@ -152,7 +152,7 @@ async fn cascade_attachment_retracts(
                 continue;
             }
             let g_id = resolve_flake_graph_id(flake, reverse_graph)?;
-            let term = FlakeValue::TripleTerm(Box::new(TripleTermValue {
+            let term = FlakeValue::TripleTerm(std::sync::Arc::new(TripleTermValue {
                 s: flake.s.clone(),
                 p: flake.p.clone(),
                 o: flake.o.clone(),

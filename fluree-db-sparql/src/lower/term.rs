@@ -575,7 +575,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     }
                 };
                 Ok(Binding::lit(
-                    FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                    FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
                         s,
                         p,
                         o,

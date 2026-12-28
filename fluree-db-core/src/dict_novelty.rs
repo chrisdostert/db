@@ -295,7 +295,7 @@ impl DictNovelty {
 
     /// Register a term's subject, object and the term itself; a nested term
     /// first, since the outer term's key names its handle.
-    fn register_term(&mut self, term: &TripleTermValue, t: i64) {
+    fn register_term(&mut self, term: &Arc<TripleTermValue>, t: i64) {
         self.subjects
             .assign_or_lookup_at(term.s.namespace_code, &term.s.name, t);
         match &term.o {
@@ -567,7 +567,7 @@ pub struct TermDictNovelty {
 
 impl TermDictNovelty {
     /// Look up or assign the index of `term`, here or in a parent.
-    pub fn assign_or_lookup_at(&mut self, term: &TripleTermValue, t: i64) -> u32 {
+    pub fn assign_or_lookup_at(&mut self, term: &Arc<TripleTermValue>, t: i64) -> u32 {
         if let Some(&local) = self.by_term.get(term) {
             let entry = &mut self.entries[(local - self.base) as usize];
             entry.1 = entry.1.min(t);
@@ -577,9 +577,9 @@ impl TermDictNovelty {
             return index;
         }
         let index = self.next_index();
-        let term = Arc::new(term.clone());
-        self.by_term.insert(Arc::clone(&term), index);
-        self.entries.push((term, t));
+        // The flake's own: a term is held once, however many hold it.
+        self.by_term.insert(Arc::clone(term), index);
+        self.entries.push((Arc::clone(term), t));
         index
     }
 
@@ -1110,7 +1110,7 @@ mod tests {
             Flake::new(
                 crate::Sid::new(9, "r"),
                 crate::namespaces::rdf_reifies_sid().clone(),
-                FlakeValue::TripleTerm(Box::new(term)),
+                FlakeValue::TripleTerm(Arc::new(term)),
                 crate::namespaces::triple_term_datatype_sid().clone(),
                 t,
                 true,
@@ -1124,8 +1124,14 @@ mod tests {
 
         let parent = Arc::new(d.clone());
         let mut layer = DictNovelty::layered_over(Arc::clone(&parent));
-        assert_eq!(layer.terms.assign_or_lookup_at(&term("a", 1), 3), 0);
-        assert_eq!(layer.terms.assign_or_lookup_at(&term("c", 3), 3), 2);
+        assert_eq!(
+            layer.terms.assign_or_lookup_at(&Arc::new(term("a", 1)), 3),
+            0
+        );
+        assert_eq!(
+            layer.terms.assign_or_lookup_at(&Arc::new(term("c", 3)), 3),
+            2
+        );
         assert_eq!(layer.terms.resolve(1), Some(&term("b", 2)));
         assert_eq!(layer.terms.resolve(2), Some(&term("c", 3)));
         assert_eq!(parent.terms.find(&term("c", 3)), None);
@@ -1145,14 +1151,14 @@ mod tests {
         let outer = TripleTermValue {
             s: crate::Sid::new(9, "outer"),
             p: crate::Sid::new(9, "p"),
-            o: FlakeValue::TripleTerm(Box::new(inner.clone())),
+            o: FlakeValue::TripleTerm(Arc::new(inner.clone())),
             dt: crate::namespaces::triple_term_datatype_sid().clone(),
             lang: None,
         };
         d.populate_from_flakes(&[Flake::new(
             crate::Sid::new(9, "doc"),
             crate::Sid::new(9, "mentions"),
-            FlakeValue::TripleTerm(Box::new(outer.clone())),
+            FlakeValue::TripleTerm(Arc::new(outer.clone())),
             crate::namespaces::triple_term_datatype_sid().clone(),
             1,
             true,

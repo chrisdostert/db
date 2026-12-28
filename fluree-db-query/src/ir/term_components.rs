@@ -165,7 +165,7 @@ fn term_patterns(
 ) -> Term {
     // Fully constant edge: compose the term itself.
     if let Some(term) = constant_term(&edge) {
-        return Term::Value(FlakeValue::TripleTerm(Box::new(term)));
+        return Term::Value(FlakeValue::TripleTerm(std::sync::Arc::new(term)));
     }
 
     let t = term_var();
