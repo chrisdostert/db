@@ -1991,8 +1991,10 @@ mod tests {
             std::iter::once(keys.first.into_owned())
                 .chain(then)
                 .find_map(|key| {
-                    let bytes = self.leaf(self.branch.find_leaves(&key).next()?).unwrap();
-                    ReverseLeaf::from_bytes(&bytes).unwrap().lookup(&key)
+                    self.branch.find_leaves(&key).find_map(|i| {
+                        let bytes = self.leaf(i).unwrap();
+                        ReverseLeaf::from_bytes(&bytes).unwrap().lookup(&key)
+                    })
                 })
         }
 

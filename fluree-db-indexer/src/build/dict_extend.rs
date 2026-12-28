@@ -912,7 +912,7 @@ mod tests {
             assert_eq!(leaf_entries.first().unwrap().0, leaf_entry.first_key);
             assert_eq!(leaf_entries.last().unwrap().0, leaf_entry.last_key);
             for (key, id) in &leaf_entries {
-                assert_eq!(branch.find_leaves(key).next(), Some(i));
+                assert!(branch.find_leaves(key).any(|leaf| leaf == i));
                 assert_eq!(leaf.lookup(key), Some(*id));
             }
             sizes.push(bytes.len());

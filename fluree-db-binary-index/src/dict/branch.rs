@@ -63,6 +63,13 @@ pub const SCHEMED_BRANCH_MAGIC: [u8; 4] = *b"DTB2";
 /// Magic bytes for a branch of more than one layer.
 pub const LAYERED_BRANCH_MAGIC: [u8; 4] = *b"DTB3";
 
+/// Whether `bytes` are a branch, of any of its formats.
+pub fn is_branch(bytes: &[u8]) -> bool {
+    [BRANCH_MAGIC, SCHEMED_BRANCH_MAGIC, LAYERED_BRANCH_MAGIC]
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+}
+
 /// Header size: magic (4) + leaf_count (4).
 const HEADER_SIZE: usize = 8;
 
@@ -504,6 +511,7 @@ mod tests {
         two.layer_starts = vec![3];
         let blob = two.encode();
         assert_eq!(blob[..4], LAYERED_BRANCH_MAGIC);
+        assert!(is_branch(&blob) && is_branch(&one.encode()) && !is_branch(b"DTB"));
         assert_eq!(one.encode()[..4], BRANCH_MAGIC);
         let two = DictBranch::decode(&blob).unwrap();
         let key = id_to_branch_key;

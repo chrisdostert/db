@@ -1,7 +1,7 @@
 //! What a build hands a query server in the same process, so installing the
 //! index it built reads none of it back.
 
-use fluree_db_binary_index::dict::branch::{BRANCH_MAGIC, SCHEMED_BRANCH_MAGIC};
+use fluree_db_binary_index::dict::branch::is_branch;
 pub use fluree_db_binary_index::read::written::IndexHandoff;
 use fluree_db_core::ContentKind;
 
@@ -19,9 +19,7 @@ pub(crate) fn install_reads(kind: ContentKind, bytes: &[u8]) -> bool {
         ContentKind::StatsSketch => {
             !class_store::is_class_object(bytes) || class_store::holds_union(bytes)
         }
-        ContentKind::DictBlob { .. } => bytes.get(..4).is_some_and(|magic| {
-            magic == BRANCH_MAGIC.as_slice() || magic == SCHEMED_BRANCH_MAGIC.as_slice()
-        }),
+        ContentKind::DictBlob { .. } => is_branch(bytes),
         _ => false,
     }
 }
