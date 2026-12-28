@@ -2724,17 +2724,18 @@ fn connected(triples: &[&TriplePattern]) -> bool {
 /// against each place.
 ///
 /// A search is left out unless what binds where it looks can be placed without
-/// them and waits for nothing itself, so that no pattern waits for its own.
+/// them and waits for nothing itself, so that no pattern waits for its own. A
+/// subquery binds it as a triple does when it reads nothing its siblings bind:
+/// one of `subquery_outputs`' producers.
 fn told_of_what_is_found(
     patterns: &[Pattern],
     barriers: &[Vec<usize>],
     subquery_outputs: &HashSet<VarId>,
 ) -> Vec<(usize, Vec<usize>)> {
-    let binds = |i: usize| {
-        matches!(
-            patterns[i],
-            Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::Values { .. }
-        )
+    let binds = |i: usize| match &patterns[i] {
+        Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::Values { .. } => true,
+        Pattern::Subquery(sq) => sq.select.iter().any(|v| subquery_outputs.contains(v)),
+        _ => false,
     };
     // The patterns `from` reaches through the variables they share.
     let reached = |from: Vec<VarId>, not: &HashSet<VarId>| {
@@ -2758,7 +2759,6 @@ fn told_of_what_is_found(
         let (looks, first) = reached(place.clone(), &HashSet::new());
         let ready = barriers[at].is_empty()
             && first.iter().all(|&i| barriers[i].is_empty())
-            && looks.is_disjoint(subquery_outputs)
             && place.iter().all(|v| {
                 first
                     .iter()
@@ -4092,9 +4092,35 @@ mod tests {
                     Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
                     Term::Var(kind),
                 )),
-                search,
+                search.clone(),
                 class(airport, "Airport"),
+                located.clone(),
+            ],
+            None,
+            &HashSet::new(),
+        );
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
+
+        // And when a subquery says which places to look from: `{ SELECT
+        // DISTINCT ?a WHERE { VALUES ?k { ... } ?a a ?k } }`.
+        let looked_from = Pattern::Subquery(SubqueryPattern::new(
+            vec![airport],
+            vec![class(airport, "Airport")],
+        ));
+        let ordered = reorder_patterns(
+            &[
+                looked_from,
                 located,
+                Pattern::Values {
+                    vars: vec![kind],
+                    rows: vec![vec![crate::binding::Binding::Unbound]; 2],
+                },
+                Pattern::Triple(TriplePattern::new(
+                    Ref::Var(county),
+                    Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                    Term::Var(kind),
+                )),
+                search,
             ],
             None,
             &HashSet::new(),
