@@ -356,9 +356,15 @@ pub(crate) fn estimate_triple_row_count(
                         // Use a more conservative fallback: scale by sqrt(ndv_values)
                         // (between mean and total) to avoid treating unknown classes
                         // as extremely selective.
+                        //
+                        // No more are of it than the classes counted leave: none
+                        // when each is, however large the ledger. Read as many
+                        // instead, a class still empty has the whole of what it
+                        // joins read first.
                         let ndv = prop.ndv_values as f64;
-                        let est = prop.count as f64 / ndv.sqrt().max(1.0);
-                        return est.ceil().max(HIGHLY_SELECTIVE);
+                        let est = (prop.count as f64 / ndv.sqrt().max(1.0)).ceil();
+                        let left = prop.count.saturating_sub(s.classes.values().sum());
+                        return est.min(left as f64).max(HIGHLY_SELECTIVE);
                     }
                 }
                 if property_known_absent(s, &pattern.p) {
@@ -4892,6 +4898,27 @@ mod tests {
             None,
             "an edge without statistics"
         );
+    }
+
+    /// A class the stats do not count has no more members than those they do
+    /// leave of the types: with none counted, a share of them all.
+    #[test]
+    fn a_class_not_counted_has_what_the_counted_leave() {
+        let sid = |n: &str| Sid::new(100, n);
+        let town = TriplePattern::new(
+            Ref::Var(VarId(0)),
+            Ref::Sid(rdf_type()),
+            Term::Sid(sid("Town")),
+        );
+        let mut stats = StatsView::default();
+        stats.properties.insert(rdf_type(), stat(10_000, 4, 10_000));
+        let towns =
+            |stats: &StatsView| estimate_triple_row_count(&town, &HashSet::new(), Some(stats));
+        assert_eq!(towns(&stats), 5_000.0);
+        stats.classes.insert(sid("County"), 9_970);
+        assert_eq!(towns(&stats), 30.0);
+        stats.classes.insert(sid("State"), 30);
+        assert_eq!(towns(&stats), HIGHLY_SELECTIVE);
     }
 
     /// A bound subject's types follow the edge it was last reached as a
