@@ -19,6 +19,7 @@ rayon = "1.10"
 tracing = { workspace = true }
 rustc-hash = "2"
 imbl = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [features]
 default = []
