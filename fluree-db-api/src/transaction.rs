@@ -421,8 +421,7 @@ impl Transaction {
     pub async fn touched(&mut self, of: impl Fn(&str) -> bool) -> Result<Vec<TouchedTriple>> {
         self.read.store(true, Ordering::Relaxed);
         self.settle().await?;
-        let namespaces = self.stager.state().snapshot.shared_namespaces();
-        touched_triples(self.stager.folded(), namespaces, of)
+        touched_triples(self.stager.folded(), self.stager.namespaces(), of)
     }
 
     /// Commit every staged operation as one commit. Commits nothing — and

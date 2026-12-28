@@ -248,6 +248,16 @@ impl SequentialStager {
         Ok(())
     }
 
+    /// The namespaces of the ledger as the operations staged so far leave it.
+    /// A deferred virtual state has them already: they come with the terms.
+    pub(crate) fn namespaces(&self) -> Arc<fluree_db_core::NamespaceTable> {
+        let deferred = self.deferred.as_ref().map(|next| &next.state);
+        deferred
+            .unwrap_or_else(|| self.state())
+            .snapshot
+            .shared_namespaces()
+    }
+
     /// The current virtual state (base + every staged operation so far).
     /// Probe queries against it observe earlier operations' writes.
     pub(crate) fn state(&self) -> &LedgerState {
