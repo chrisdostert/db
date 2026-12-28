@@ -55,7 +55,7 @@ use crate::fast_path_common::{
 };
 use crate::ir::{Expression, Function, Pattern, Query, Ref, Term};
 use crate::novel_words::{
-    facts_of, novel_words, novelty_of, string_text, writes, Languages, NovelWords, Posting,
+    facts_of, novel_words, string_text, writes, Languages, NovelWords, Posting,
 };
 use crate::operator::BoxedOperator;
 use crate::sort::SortDirection;
@@ -323,30 +323,22 @@ fn search(
     }
     let need = spec.offset.saturating_add(spec.limit);
     let g_id: GraphId = ctx.binary_g_id;
-    let mut languages = Languages::new(store);
     let mut found = Vec::new();
     let mut arenas = Vec::new();
     for pred in &spec.preds {
         let pred_sid = normalize_pred_sid(store.as_ref(), pred)?;
-        let Some(ops) = novelty_of(ctx, &mut languages, g_id, &pred_sid)? else {
+        let Some(words) = novel_words(ctx, store, g_id, &pred_sid)? else {
             return Ok(None);
         };
-        let words = novel_words(ctx, &languages, g_id, &pred_sid, &ops)?;
+        let ops = words.ops();
+        let mut languages = words.languages(store);
         // None for a predicate only novelty holds.
         let p_id = store.sid_to_p_id(&pred_sid);
-        for bucket in buckets(ctx, &mut languages, spec, p_id, &ops) {
-            let prepared = bucket.prepare(ctx, &languages, spec, p_id)?;
-            bucket.score_novelty(
-                ctx,
-                store,
-                spec,
-                &ops,
-                &words,
-                prepared.as_ref(),
-                &mut found,
-            )?;
+        for bucket in buckets(ctx, &mut languages, spec, p_id, ops) {
+            let prepared = bucket.prepare(ctx, &languages, spec, p_id, &words)?;
+            bucket.score_novelty(ctx, store, spec, &words, prepared.as_ref(), &mut found)?;
             if let (Some(p_id), Some((Some(arena), prepared))) = (p_id, prepared) {
-                let ops = Arc::clone(&ops);
+                let ops = Arc::clone(ops);
                 arenas.push(Searched::open(arena, prepared, p_id, bucket, ops, need));
             }
         }
@@ -551,41 +543,50 @@ impl Bucket {
         languages: &Languages<'_>,
         spec: &FulltextTopKSpec,
         p_id: Option<u32>,
+        words: &NovelWords,
     ) -> Result<Option<Scorer<'a>>> {
         let Some(p_id) = p_id else {
             return Ok(None);
         };
         let (g_id, query) = (ctx.binary_g_id, &spec.query);
         if let Some(arena) = ctx.fulltext_arena(g_id, p_id, self.lang_id) {
-            let prepared = get_or_prepare(ctx, arena, g_id, p_id, self.lang_id, query)?;
+            let prepared =
+                get_or_prepare(ctx, arena, g_id, p_id, self.lang_id, query, Some(words))?;
             return Ok(Some((Some(arena), prepared)));
         }
         if !ctx.fulltext_configured(p_id) {
             return Ok(None);
         }
         let prepared = match languages.novel_tag(self.lang_id) {
-            Some(tag) => get_or_prepare_novel(ctx, g_id, p_id, tag, query)?,
-            None => get_or_prepare(ctx, empty_arena(), g_id, p_id, self.lang_id, query)?,
+            Some(tag) => get_or_prepare_novel(ctx, g_id, p_id, tag, query, Some(words))?,
+            None => get_or_prepare(
+                ctx,
+                empty_arena(),
+                g_id,
+                p_id,
+                self.lang_id,
+                query,
+                Some(words),
+            )?,
         };
         Ok(Some((None, prepared)))
     }
 
-    /// The rows `ops` assert of this bucket that pass the query's threshold,
-    /// each scored as a row of it would be: of the texts that hold a word of
-    /// the query (`words`), as no other scores.
+    /// The rows novelty asserts of this bucket that pass the query's
+    /// threshold, each scored as a row of it would be: of the texts that hold
+    /// a word of the query (`words`), as no other scores.
     #[allow(clippy::too_many_arguments)]
     fn score_novelty(
         &self,
         ctx: &ExecutionContext<'_>,
         store: &Arc<BinaryIndexStore>,
         spec: &FulltextTopKSpec,
-        ops: &[OverlayOp],
         words: &NovelWords,
         scorer: Option<&Scorer<'_>>,
         found: &mut Vec<Found>,
     ) -> Result<()> {
         for (o_type, lang) in &self.kinds {
-            let of_type = ops_on(ops, *o_type);
+            let of_type = ops_on(words.ops(), *o_type);
             let mut keep = |rows: &[OverlayOp], score: f64| {
                 if spec.passes(score) {
                     found.extend(rows.iter().filter(|op| op.op).map(|op| Found {

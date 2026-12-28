@@ -446,6 +446,38 @@ async fn the_fast_path_answers_what_the_pipeline_answers() {
     for (pattern, query) in patterns.iter().flat_map(|p| queries.map(|q| (*p, q))) {
         served(&fluree, &ledger, pattern, query).await;
     }
+    // What novelty holds of a predicate is read once a commit, not again for
+    // each language it is in nor by each search.
+    let ledger = fluree
+        .insert(
+            ledger,
+            &json!({
+                "@context": { "ex": "http://example.org/" },
+                "@graph": [{ "@id": "ex:n6", "ex:alias": [text("reis", "nl"), text("resa", "sv"), text("rejse", "da")] }]
+            }),
+        )
+        .await
+        .expect("more languages")
+        .ledger;
+    let reads = |query: &'static str| {
+        let (fluree, ledger) = (&fluree, &ledger);
+        async move {
+            let sparql = format!(
+                "PREFIX ex: <http://example.org/> SELECT ?s ?score WHERE {{ ?s ?p ?n . VALUES ?p {{ ex:name ex:alias }} \
+                 BIND(fulltext(?n, \"{query}\") AS ?score) FILTER(?score > 0) }} ORDER BY DESC(?score) LIMIT 10"
+            );
+            let (events, guard) = support::span_capture::init_test_tracing();
+            assert!(!rows(fluree, ledger, &sparql).await.is_empty(), "{query}");
+            drop(guard);
+            assert!(events.has_event(SERVED), "{query}: served");
+            events
+                .find_events("novelty: languages no index holds read")
+                .len()
+        }
+    };
+    assert_eq!(reads("resa").await, 1, "once, of the predicate written");
+    assert_eq!(reads("rejse").await, 0, "and not by the next search");
+
     let french = |rows: &[String]| rows.iter().filter(|r| r.contains("\"fr\"")).count();
     let found = served(&fluree, &ledger, patterns[0], "australie").await;
     assert_eq!(french(&found), 3, "the French names: {found:?}");

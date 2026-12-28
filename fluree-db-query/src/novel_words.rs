@@ -25,6 +25,7 @@ use fluree_db_binary_index::{BinaryFilter, BinaryIndexStore, ColumnProjection, C
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{Flake, FlakeValue, GraphId, Sid};
+use indexmap::IndexSet;
 use once_cell::sync::Lazy;
 use rustc_hash::FxHashMap;
 
@@ -39,7 +40,7 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::eval::fulltext::analyzed;
 use crate::fast_path_common::{
-    build_range_cursor, cached_overlay_ops, translate_predicate_overlay, SharedOverlayOps,
+    build_range_cursor, translate_predicate_overlay, SharedOverlayOps, TranslatedOverlay,
 };
 
 /// A kind of text: one that names its language (by its tag), a
@@ -264,18 +265,30 @@ impl Novel<'_> {
     }
 }
 
-/// The words of a predicate's texts novelty writes.
-#[derive(Clone, Default)]
+/// What novelty holds of a predicate: its ops, and the words of its texts.
+#[derive(Default)]
 pub(crate) struct NovelWords {
     of: FxHashMap<Of, Words>,
-    /// What they were read from: the ops, as of when, through a dictionary
-    /// this far on.
-    ops: Option<SharedOverlayOps>,
+    novelty: Novelty,
     to_t: i64,
+    /// How far on the dictionary was they were read through.
     dictionary: [usize; 3],
 }
 
 impl NovelWords {
+    /// The predicate's ops, sorted by type, then string.
+    pub(crate) fn ops(&self) -> &SharedOverlayOps {
+        &self.novelty.ops
+    }
+
+    /// The languages those are in, by the ids they give them.
+    pub(crate) fn languages<'a>(&self, store: &'a Arc<BinaryIndexStore>) -> Languages<'a> {
+        Languages {
+            store,
+            novel: self.novelty.languages.clone(),
+        }
+    }
+
     /// What novelty changes of the arena of `tag`'s texts: a string without
     /// a tag, and an `@fulltext` value, is in English's.
     pub(crate) fn of_arena(&self, tag: &str) -> Novel<'_> {
@@ -312,18 +325,23 @@ fn kind(o_type: u16, tag: impl FnOnce() -> Option<Arc<str>>) -> Option<Of> {
 /// A predicate's words, by the store its string ids are of.
 type Key = (u64, GraphId, Sid);
 
+/// Words read, and the novelty they were last asked of: its content's
+/// version, up to a commit.
+#[derive(Clone)]
+struct Kept {
+    at: Option<(u64, i64)>,
+    words: Arc<NovelWords>,
+}
+
 /// The most [`WORDS`] keeps, in bytes. What it drops is read again from
 /// every text by the next search, so it holds more than novelty is let grow.
 const WORDS_BYTES: u64 = 256 << 20;
 
-static WORDS: Lazy<SyncCache<Key, Arc<NovelWords>>> = Lazy::new(|| {
+static WORDS: Lazy<SyncCache<Key, Kept>> = Lazy::new(|| {
     SyncCache::builder()
         .max_capacity(WORDS_BYTES)
-        .weigher(|_, words: &Arc<NovelWords>| {
-            let ops = words
-                .ops
-                .as_ref()
-                .map_or(0, |ops| std::mem::size_of_val(&**ops));
+        .weigher(|_, Kept { words, .. }: &Kept| {
+            let ops = std::mem::size_of_val(&**words.ops());
             let bytes = ops + words.of.values().map(Words::bytes).sum::<usize>();
             u32::try_from(bytes + 256).unwrap_or(u32::MAX)
         })
@@ -340,61 +358,79 @@ pub(crate) fn clear_novel_words() {
     WORDS.run_pending_tasks();
 }
 
-/// The words of `ops`, what novelty holds of `pred_sid` ([`novelty_of`]).
+/// What novelty holds of `pred_sid`, and the words of it. None when the
+/// pipeline must answer.
+///
+/// Read once for what novelty holds: a search asks for each predicate, and a
+/// row by row one for each language of each.
 pub(crate) fn novel_words(
     ctx: &ExecutionContext<'_>,
-    languages: &Languages<'_>,
+    store: &Arc<BinaryIndexStore>,
     g_id: GraphId,
     pred_sid: &Sid,
-    ops: &SharedOverlayOps,
-) -> Result<Arc<NovelWords>> {
+) -> Result<Option<Arc<NovelWords>>> {
     let dicts = ctx.dict_novelty();
     // A layered dictionary's own ids are its view's.
-    if ops.is_empty() || dicts.is_some_and(|d| d.parent().is_some()) {
-        return read(ctx, languages, g_id, pred_sid, &NovelWords::default(), ops).map(Arc::new);
+    if dicts.is_some_and(|d| d.parent().is_some()) {
+        let novelty = novelty_of(ctx, store, g_id, pred_sid, None)?;
+        let words = novelty.map(|n| read(ctx, store, pred_sid, g_id, &NovelWords::default(), n));
+        return Ok(words.transpose()?.map(Arc::new));
     }
-    let frontier = dicts.map_or([0; 3], |d| d.frontier());
-    let same = |kept: &Arc<NovelWords>| kept.ops.as_ref().is_some_and(|o| Arc::ptr_eq(o, ops));
-    let key = (languages.store.store_id(), g_id, pred_sid.clone());
-    if let Some(kept) = WORDS.get(&key).filter(same) {
-        return Ok(kept);
+    let version = ctx.overlay().content_version();
+    let at = version.map(|version| (version, ctx.to_t));
+    let key = (store.store_id(), g_id, pred_sid.clone());
+    let asked = |kept: &Kept| at.is_some() && kept.at == at;
+    if let Some(kept) = WORDS.get(&key).filter(asked) {
+        return Ok(Some(kept.words));
     }
     let slot = rustc_hash::FxBuildHasher.hash_one(&key) as usize % READING.len();
     let _reading = READING[slot]
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let kept = WORDS.get(&key);
-    if let Some(kept) = kept.as_ref().filter(|k| same(k)) {
-        return Ok(Arc::clone(kept));
+    if let Some(kept) = kept.as_ref().filter(|k| asked(k)) {
+        return Ok(Some(Arc::clone(&kept.words)));
     }
-    let base = kept.filter(|k| k.dictionary.iter().zip(frontier).all(|(&k, d)| k <= d));
-    let mut words = read(
-        ctx,
-        languages,
-        g_id,
-        pred_sid,
-        base.as_deref().unwrap_or(&NovelWords::default()),
-        ops,
-    )?;
-    words.dictionary = frontier;
-    let newest = base.is_none_or(|base| base.to_t <= words.to_t);
-    let words = Arc::new(words);
+    let frontier = dicts.map_or([0; 3], |d| d.frontier());
+    let base = kept
+        .map(|k| k.words)
+        .filter(|k| k.dictionary.iter().zip(frontier).all(|(&k, d)| k <= d));
+    let had = base.as_ref().map(|base| &base.novelty);
+    let Some(novelty) = novelty_of(ctx, store, g_id, pred_sid, had)? else {
+        return Ok(None);
+    };
+    let newest = base.as_ref().is_none_or(|base| base.to_t <= ctx.to_t);
+    let words = match &base {
+        Some(base) if Arc::ptr_eq(&base.novelty.ops, &novelty.ops) => Arc::clone(base),
+        _ => {
+            let none = NovelWords::default();
+            let base = base.as_deref().unwrap_or(&none);
+            let mut words = read(ctx, store, pred_sid, g_id, base, novelty)?;
+            words.dictionary = frontier;
+            Arc::new(words)
+        }
+    };
     if newest {
-        WORDS.insert(key, Arc::clone(&words));
+        let words = Arc::clone(&words);
+        WORDS.insert(key, Kept { at, words });
     }
-    Ok(words)
+    Ok(Some(words))
 }
 
-/// `base` once novelty holds `ops`.
+/// `base` once `novelty` is what novelty holds of `pred_sid`.
 fn read(
     ctx: &ExecutionContext<'_>,
-    languages: &Languages<'_>,
-    g_id: GraphId,
+    store: &Arc<BinaryIndexStore>,
     pred_sid: &Sid,
+    g_id: GraphId,
     base: &NovelWords,
-    ops: &SharedOverlayOps,
+    novelty: Novelty,
 ) -> Result<NovelWords> {
-    let store = languages.store;
+    let languages = Languages {
+        store,
+        novel: novelty.languages.clone(),
+    };
+    let ops = Arc::clone(&novelty.ops);
     let p_id = store.sid_to_p_id(pred_sid);
     // Sorted by type, then string.
     let mut written: FxHashMap<Of, Vec<(Written, &[OverlayOp])>> =
@@ -446,7 +482,7 @@ fn read(
         .collect::<Result<_>>()?;
     Ok(NovelWords {
         of,
-        ops: Some(Arc::clone(ops)),
+        novelty,
         to_t: ctx.to_t,
         dictionary: [0; 3],
     })
@@ -471,24 +507,17 @@ pub(crate) fn string_text(
     }
 }
 
-/// The languages of the strings searched, by id: the index's, and past them
-/// those only novelty holds, each given an id for this search alone.
+/// The languages of a predicate's strings, by id: the index's, and past them
+/// those only novelty holds, each given an id for its words alone.
 pub(crate) struct Languages<'a> {
     store: &'a Arc<BinaryIndexStore>,
-    novel: Vec<Arc<str>>,
+    novel: IndexSet<Arc<str>>,
 }
 
-impl<'a> Languages<'a> {
-    pub(crate) fn new(store: &'a Arc<BinaryIndexStore>) -> Self {
-        Self {
-            store,
-            novel: Vec::new(),
-        }
-    }
-
+impl Languages<'_> {
     pub(crate) fn id(&self, tag: &str) -> Option<u16> {
         self.store.resolve_lang_id(tag).or_else(|| {
-            let at = self.novel.iter().position(|t| **t == *tag)?;
+            let at = self.novel.get_index_of(tag)?;
             self.novel_id(at)
         })
     }
@@ -503,14 +532,14 @@ impl<'a> Languages<'a> {
     pub(crate) fn id_or_new(&mut self, tag: &str) -> Option<u16> {
         self.id(tag).or_else(|| {
             let id = self.novel_id(self.novel.len())?;
-            self.novel.push(Arc::from(tag));
+            self.novel.insert(Arc::from(tag));
             Some(id)
         })
     }
 
     pub(crate) fn novel_tag(&self, lang_id: u16) -> Option<&Arc<str>> {
         let at = usize::from(lang_id).checked_sub(1 + usize::from(self.store.language_tag_count()));
-        self.novel.get(at?)
+        self.novel.get_index(at?)
     }
 
     pub(crate) fn tag(&self, lang_id: u16) -> Option<Arc<str>> {
@@ -521,25 +550,52 @@ impl<'a> Languages<'a> {
     }
 }
 
-/// What novelty holds of a predicate, sorted by type, then string: its ops,
+/// What novelty holds of a predicate: its ops, sorted by type, then string,
 /// those of a string in a language only novelty holds under the id
-/// `languages` gives it. None when the pipeline must answer.
-pub(crate) fn novelty_of(
+/// `languages`, past the index's, give it.
+#[derive(Clone, Default)]
+struct Novelty {
+    ops: SharedOverlayOps,
+    languages: IndexSet<Arc<str>>,
+    /// What they were made of.
+    of: Option<TranslatedOverlay>,
+}
+
+/// What novelty holds of `pred_sid`: `had`, if it still is. None when the
+/// pipeline must answer.
+fn novelty_of(
     ctx: &ExecutionContext<'_>,
-    languages: &mut Languages<'_>,
+    store: &Arc<BinaryIndexStore>,
     g_id: GraphId,
     pred_sid: &Sid,
-) -> Result<Option<SharedOverlayOps>> {
+    had: Option<&Novelty>,
+) -> Result<Option<Novelty>> {
     const ORDER: RunSortOrder = RunSortOrder::Post;
-    let store = languages.store;
-    if let Some(ops) = cached_overlay_ops(ctx, store, g_id, ORDER, pred_sid)? {
-        return Ok(Some(ops));
-    }
-    let Some(novelty) = translate_predicate_overlay(ctx, store, g_id, ORDER, pred_sid)? else {
+    let Some(of) = translate_predicate_overlay(ctx, store, g_id, ORDER, pred_sid)? else {
         return Ok(None);
     };
-    let mut ops = novelty.ops.to_vec();
-    for flake in novelty.untranslated.iter() {
+    let same = |had: &&Novelty| {
+        had.of.as_ref().is_some_and(|had| {
+            Arc::ptr_eq(&had.ops, &of.ops) && Arc::ptr_eq(&had.untranslated, &of.untranslated)
+        })
+    };
+    if let Some(had) = had.filter(same) {
+        return Ok(Some(had.clone()));
+    }
+    if of.untranslated.is_empty() {
+        return Ok(Some(Novelty {
+            ops: Arc::clone(&of.ops),
+            languages: IndexSet::new(),
+            of: Some(of),
+        }));
+    }
+    let mut languages = Languages {
+        store,
+        novel: IndexSet::new(),
+    };
+    let dicts = ctx.dict_novelty();
+    let mut ops = of.ops.to_vec();
+    for flake in of.untranslated.iter() {
         // Only a string is searched.
         let FlakeValue::String(text) = &flake.o else {
             continue;
@@ -548,7 +604,6 @@ pub(crate) fn novelty_of(
         let Some(lang_id) = lang_id else {
             return Ok(None);
         };
-        let dicts = ctx.dict_novelty();
         ops.push(OverlayOp {
             s_id: resolve_subject_v3(&flake.s, store, dicts)
                 .map_err(|e| QueryError::from_io("resolve_subject_v3", e))?,
@@ -566,12 +621,21 @@ pub(crate) fn novelty_of(
             g_id,
         });
     }
+    tracing::debug!(
+        languages = languages.novel.len(),
+        texts = of.untranslated.len(),
+        "novelty: languages no index holds read"
+    );
     // One predicate's ops: its id orders nothing, and each has to be the same.
     let p_id = ops.first().map_or(0, |op| op.p_id);
     ops.iter_mut().for_each(|op| op.p_id = p_id);
     sort_overlay_ops(&mut ops, ORDER);
     resolve_overlay_ops(&mut ops);
-    Ok(Some(ops.into()))
+    Ok(Some(Novelty {
+        ops: ops.into(),
+        languages: languages.novel,
+        of: Some(of),
+    }))
 }
 
 fn lang_of(flake: &Flake) -> Option<&str> {

@@ -33,7 +33,7 @@ use crate::binding::RowAccess;
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::ir::Expression;
-use crate::novel_words::{novel_words, novelty_of, Languages, Novel, NovelWords, Posting};
+use crate::novel_words::{novel_words, Novel, NovelWords, Posting};
 
 use super::helpers::check_arity;
 use super::value::ComparableValue;
@@ -141,11 +141,7 @@ fn words_of(
         return Ok(None);
     };
     let pred_sid = store.encode_iri(iri);
-    let mut languages = Languages::new(store);
-    let Some(ops) = novelty_of(ctx, &mut languages, g_id, &pred_sid)? else {
-        return Ok(None);
-    };
-    novel_words(ctx, &languages, g_id, &pred_sid, &ops).map(Some)
+    novel_words(ctx, store, g_id, &pred_sid)
 }
 
 // =============================================================================
@@ -437,7 +433,7 @@ thread_local! {
 }
 
 /// Get (or compute and cache) the prepared scoring state for one arena
-/// bucket and query string.
+/// bucket and query string, by the property's `words` where they are at hand.
 pub(crate) fn get_or_prepare(
     ctx: &ExecutionContext<'_>,
     arena: &FulltextArena,
@@ -445,6 +441,7 @@ pub(crate) fn get_or_prepare(
     p_id: u32,
     lang_id: u16,
     query_str: &Arc<str>,
+    words: Option<&NovelWords>,
 ) -> Result<Arc<PreparedFulltextQuery>> {
     let prepare = || {
         // Bucket's BCP-47 tag → analyzer; same choice that built the arena.
@@ -456,7 +453,7 @@ pub(crate) fn get_or_prepare(
             .filter(|_| lang_id != 0)
             .and_then(|s| s.resolve_language_tag(lang_id))
             .unwrap_or_else(|| "en".to_string());
-        prepare_bucket(ctx, arena, g_id, p_id, &bucket_tag, query_str)
+        prepare_bucket(ctx, arena, g_id, p_id, &bucket_tag, query_str, words)
     };
     let overlay = ctx.overlay();
     let Some(content_version) = overlay.content_version() else {
@@ -511,10 +508,14 @@ fn prepare_bucket(
     p_id: u32,
     bucket_tag: &str,
     query_str: &Arc<str>,
+    words: Option<&NovelWords>,
 ) -> Result<Arc<PreparedFulltextQuery>> {
     let language = Language::from_bcp47(bucket_tag);
-    let words = words_of(ctx, g_id, p_id)?;
-    let novel = words.as_ref().map(|w| w.of_arena(bucket_tag));
+    let read = match words {
+        Some(_) => None,
+        None => words_of(ctx, g_id, p_id)?,
+    };
+    let novel = words.or(read.as_deref()).map(|w| w.of_arena(bucket_tag));
     let novel = novel.unwrap_or_default();
     let stems = query_stems(Analyzer::shared(language), arena, &novel, query_str);
     Ok(Arc::new(PreparedFulltextQuery::compute(
@@ -538,9 +539,10 @@ pub(crate) fn get_or_prepare_novel(
     p_id: u32,
     tag: &str,
     query_str: &Arc<str>,
+    words: Option<&NovelWords>,
 ) -> Result<Arc<PreparedFulltextQuery>> {
     let lang = LangKey::Tag(Arc::from(tag.to_ascii_lowercase()));
-    let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, tag, query_str);
+    let prepare = || prepare_bucket(ctx, empty_arena(), g_id, p_id, tag, query_str, words);
     let Some(overlay) = ctx.overlay else {
         return prepare();
     };
@@ -641,8 +643,15 @@ pub fn eval_fulltext<R: RowAccess>(
                         .map(AsRef::as_ref)
                         .or_else(|| ctx.fulltext_configured(*p_id).then(empty_arena));
                     if let Some(arena) = arena {
-                        let prepared =
-                            get_or_prepare(ctx, arena, g_id, *p_id, lookup_lang_id, &query_str)?;
+                        let prepared = get_or_prepare(
+                            ctx,
+                            arena,
+                            g_id,
+                            *p_id,
+                            lookup_lang_id,
+                            &query_str,
+                            None,
+                        )?;
                         if prepared.terms.is_empty() {
                             return Ok(Some(ComparableValue::Double(0.0)));
                         }
@@ -745,20 +754,27 @@ pub fn eval_fulltext<R: RowAccess>(
                 let bucket = match indexed {
                     Some((arena, l)) => Some((
                         arena,
-                        get_or_prepare(ctx, arena, g_id, *p_id, l, &query_str)?,
+                        get_or_prepare(ctx, arena, g_id, *p_id, l, &query_str, None)?,
                     )),
                     None if ctx.fulltext_configured(*p_id) => Some((
                         empty_arena(),
                         match lang_id {
-                            Some(l) => {
-                                get_or_prepare(ctx, empty_arena(), g_id, *p_id, l, &query_str)?
-                            }
+                            Some(l) => get_or_prepare(
+                                ctx,
+                                empty_arena(),
+                                g_id,
+                                *p_id,
+                                l,
+                                &query_str,
+                                None,
+                            )?,
                             None => get_or_prepare_novel(
                                 ctx,
                                 g_id,
                                 *p_id,
                                 tag.unwrap_or("en"),
                                 &query_str,
+                                None,
                             )?,
                         },
                     )),

@@ -8,6 +8,8 @@
 //! and HashMap-backed reverse lookups.
 
 use fluree_db_core::vec_bi_dict::VecBiDict;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 // ============================================================================
@@ -120,13 +122,14 @@ impl Default for PredicateDict {
 #[derive(Clone)]
 pub struct LanguageTagDict {
     inner: VecBiDict<u16>,
+    /// The tags a dictionary persisted before they were normalized holds as
+    /// written, by their normal form.
+    as_written: HashMap<String, u16>,
 }
 
 impl LanguageTagDict {
     pub fn new() -> Self {
-        Self {
-            inner: VecBiDict::new(1),
-        }
+        Self::from_ordered_tags(Vec::new())
     }
 
     /// Look up or insert a language tag, returning its u16 ID (>= 1).
@@ -171,16 +174,12 @@ impl LanguageTagDict {
     }
 
     /// Case-insensitive reverse lookup: the dictionary stores normalized
-    /// (lowercase) tags, but a dictionary persisted before normalization may
-    /// still hold the tag as written, so an exact miss falls back to a scan.
+    /// (lowercase) tags, but one persisted before normalization may still
+    /// hold the tag as written.
     fn find_normalized(&self, tag: &str) -> Option<u16> {
         let norm = fluree_db_core::normalize_lang_tag(tag);
-        self.inner.find(&norm).or_else(|| {
-            self.inner
-                .iter()
-                .find(|(_, t)| t.eq_ignore_ascii_case(&norm))
-                .map(|(id, _)| id)
-        })
+        let as_written = || self.as_written.get(&*norm).copied();
+        self.inner.find(&norm).or_else(as_written)
     }
 
     /// Iterator over (id, tag) pairs.
@@ -190,16 +189,21 @@ impl LanguageTagDict {
 
     /// Clear and reset the dictionary (for per-run reuse).
     pub fn clear(&mut self) {
-        self.inner = VecBiDict::new(1);
+        *self = Self::new();
     }
 
     /// Reconstruct from an ordered list of tags (e.g., from `IndexRoot`).
     ///
     /// Tag at index `i` gets ID `i + 1` (base_id=1; 0 = "no tag").
     pub fn from_ordered_tags(tags: Vec<Arc<str>>) -> Self {
-        Self {
-            inner: VecBiDict::from_ordered_vec(1, tags),
+        let inner = VecBiDict::from_ordered_vec(1, tags);
+        let mut as_written = HashMap::new();
+        for (id, tag) in inner.iter() {
+            if let Cow::Owned(norm) = fluree_db_core::normalize_lang_tag(tag) {
+                as_written.entry(norm).or_insert(id);
+            }
         }
+        Self { inner, as_written }
     }
 }
 
