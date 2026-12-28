@@ -1316,7 +1316,7 @@ fn binary_lookup_subject_predicate_refs_batched_v3(
             ColumnProjection::all(),
         );
         cursor.set_to_t(effective_to_t);
-        cursor.set_wanted_keys(Arc::from(run));
+        cursor.set_wanted_keys(run);
         let (start, end) = fluree_db_binary_index::read::types::overlay_window_for_range(
             &ops, &min_key, &max_key, order,
         );

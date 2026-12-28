@@ -136,14 +136,19 @@ struct Place {
     point: Option<GeoPointBits>,
 }
 
-/// Rows of one type whose cells are from `first` to `last`.
+/// Rows of one type to read together.
 #[derive(Clone)]
 struct Read {
     o_type: OType,
-    first: u64,
-    last: u64,
-    /// The only cells wanted of them, in order; all when `None`.
-    only: Option<Arc<[u64]>>,
+    /// The first and last cell of each run of cells wanted, in order.
+    cells: Arc<[(u64, u64)]>,
+}
+
+impl Read {
+    fn wants(&self, cell: u64) -> bool {
+        let i = self.cells.partition_point(|&(_, last)| last < cell);
+        self.cells.get(i).is_some_and(|&(first, _)| first <= cell)
+    }
 }
 
 /// What the places want of the map.
@@ -296,23 +301,19 @@ impl MapSearchOperator {
     }
 
     fn reads(&self, source: &Source, wanted: &Wanted) -> VecDeque<Read> {
-        let mut reads = VecDeque::new();
-        let ranges = ranges(wanted.whole.keys().filter_map(|&id| Cell::from_id(id)));
-        for o_type in [OType::GEO_POINT, OType::MAP_CELL] {
-            reads.extend(ranges.iter().map(|&(first, last)| Read {
-                o_type,
-                first,
-                last,
-                only: None,
-            }));
-        }
-        let mut alone: Vec<u64> = wanted.alone.keys().copied().collect();
-        alone.sort_unstable();
-        reads.extend(source.runs(OType::MAP_CELL, &alone));
+        let whole = |&id: &u64| Cell::from_id(id).map(|cell| (cell.first(), cell.last()));
+        let mut shapes: Vec<(u64, u64)> = wanted.whole.keys().filter_map(whole).collect();
         // A point is around nothing but itself.
-        alone.retain(|&cell| Cell::from_id(cell).is_some_and(|cell| cell.height() == 0));
-        reads.extend(source.runs(OType::GEO_POINT, &alone));
-        reads
+        let mut points = shapes.clone();
+        for &cell in wanted.alone.keys() {
+            shapes.push((cell, cell));
+            if Cell::from_id(cell).is_some_and(|cell| cell.height() == 0) {
+                points.push((cell, cell));
+            }
+        }
+        let mut reads = source.runs(OType::GEO_POINT, joined(points));
+        reads.extend(source.runs(OType::MAP_CELL, joined(shapes)));
+        reads.into()
     }
 
     /// The geometry in one row of the map order, for each place it may pass.
@@ -410,8 +411,8 @@ impl MapSearchOperator {
             };
             for i in 0..batch.row_count {
                 let o_key = batch.o_key.get(i);
-                // A leaflet at the end of a range has rows past it.
-                if (read.first..=read.last).contains(&o_key) {
+                // A leaflet also has rows between the cells wanted.
+                if read.wants(o_key) {
                     let row = (
                         batch.s_id.get(i),
                         o_key,
@@ -626,31 +627,30 @@ impl Source {
             .map_err(|e| QueryError::from_io("map search shape", e))
     }
 
-    /// The reads that find the rows of `cells`, in order: cells in one leaf, or
-    /// in leaves side by side, are read together.
-    fn runs(&self, o_type: OType, cells: &[u64]) -> Vec<Read> {
+    /// The reads that find the rows of `cells`, in order: those in one leaf, or
+    /// in leaves side by side, are read together, so that no leaf is read for
+    /// each cell anew.
+    fn runs(&self, o_type: OType, cells: Vec<(u64, u64)>) -> Vec<Read> {
         let Some(p_id) = self.p_id else {
             return Vec::new();
         };
         let cmp = cmp_v2_for_order(self.tree.order);
-        let mut runs: Vec<(usize, Vec<u64>)> = Vec::new();
-        for &cell in cells {
-            let [min, max] = bounds(self.g_id, p_id, o_type, cell, cell);
+        let mut runs: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
+        for (first, last) in cells {
+            let [min, max] = bounds(self.g_id, p_id, o_type, first, last);
             let leaves = self.tree.branch.find_leaves_in_range(&min, &max, cmp);
             match runs.last_mut() {
                 Some((end, run)) if leaves.start <= *end => {
                     *end = leaves.end.max(*end);
-                    run.push(cell);
+                    run.push((first, last));
                 }
-                _ => runs.push((leaves.end, vec![cell])),
+                _ => runs.push((leaves.end, vec![(first, last)])),
             }
         }
         runs.into_iter()
             .map(|(_, run)| Read {
                 o_type,
-                first: run[0],
-                last: run[run.len() - 1],
-                only: Some(run.into()),
+                cells: run.into(),
             })
             .collect()
     }
@@ -658,7 +658,8 @@ impl Source {
     /// A cursor over the rows of `read`; none if there can be none.
     fn cursor(&self, read: &Read, ctx: &ExecutionContext<'_>) -> Option<BinaryCursor> {
         let p_id = self.p_id?;
-        let [min, max] = bounds(self.g_id, p_id, read.o_type, read.first, read.last);
+        let (&(first, _), &(_, last)) = (read.cells.first()?, read.cells.last()?);
+        let [min, max] = bounds(self.g_id, p_id, read.o_type, first, last);
         let mut output = ColumnSet::EMPTY;
         [ColumnId::SId, ColumnId::OKey, ColumnId::OI]
             .into_iter()
@@ -687,9 +688,7 @@ impl Source {
             return None;
         }
         cursor.set_overlay_ops_window(Arc::clone(&self.ops), start, end);
-        if let Some(only) = &read.only {
-            cursor.set_wanted_keys(Arc::clone(only));
-        }
+        cursor.set_wanted_ranges(Arc::clone(&read.cells));
         Some(cursor)
     }
 }
@@ -727,19 +726,18 @@ fn place_cells(test: &MapTest, place: &Shape, only: bool) -> Vec<(Cell, bool)> {
     }
 }
 
-/// The ranges of ids all the cells in `cells` have.
-fn ranges(cells: impl Iterator<Item = Cell>) -> Vec<(u64, u64)> {
-    let mut cells: Vec<Cell> = cells.collect();
-    cells.sort_unstable_by_key(|cell| cell.first());
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for cell in cells {
-        match ranges.last_mut() {
-            // Neighbours make one range: the smallest cells' ids are odd.
-            Some((_, last)) if cell.first() <= *last + 2 => *last = cell.last().max(*last),
-            _ => ranges.push((cell.first(), cell.last())),
+/// `ranges` of cells in order, with those that meet made one.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (first, next) in ranges {
+        match joined.last_mut() {
+            // Neighbours make one: the smallest cells' ids are odd.
+            Some((_, last)) if first <= *last + 2 => *last = next.max(*last),
+            _ => joined.push((first, next)),
         }
     }
-    ranges
+    joined
 }
 
 /// The least and greatest keys of a property's rows of one type whose cells are
@@ -772,7 +770,12 @@ pub fn estimated_rows(pattern: &MapSearchPattern, indexes: &[MapIndex]) -> f64 {
         return 1.0;
     };
     let cells = place_cells(&pattern.test, &place, true);
-    let ranges = ranges(cells.into_iter().map(|(cell, _)| cell));
+    let ranges = joined(
+        cells
+            .iter()
+            .map(|(cell, _)| (cell.first(), cell.last()))
+            .collect(),
+    );
     let mut rows = 0.0;
     for (store, g_id) in indexes {
         let tree = store.graph_tree(*g_id, RunSortOrder::Cell);
@@ -948,6 +951,19 @@ mod tests {
     use super::*;
     use fluree_db_core::ContentId;
     use fluree_db_core::ContentKind;
+
+    #[test]
+    fn runs_of_cells_that_meet_are_read_as_one() {
+        let cells = vec![(21, 29), (1, 9), (11, 11), (5, 7), (15, 17)];
+        let read = Read {
+            o_type: OType::MAP_CELL,
+            cells: joined(cells).into(),
+        };
+        assert_eq!(*read.cells, [(1, 11), (15, 17), (21, 29)]);
+        let wanted: Vec<u64> = (0..32).filter(|&cell| read.wants(cell)).collect();
+        let runs = (1..=11).chain(15..=17).chain(21..=29);
+        assert_eq!(wanted, runs.collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_leaf_counts_by_the_share_of_its_cells_searched() {

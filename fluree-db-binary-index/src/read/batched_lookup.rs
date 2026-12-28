@@ -219,7 +219,7 @@ pub fn batched_lookup_predicate_refs(
             projection,
         );
         cursor.set_to_t(to_t);
-        cursor.set_wanted_keys(Arc::from(*chunk));
+        cursor.set_wanted_keys(chunk);
         let mut cursor = cursor.with_tracker(tracker.clone());
 
         // The cursor's p_id filter pins PSOT's leading key, so s_id is
@@ -598,7 +598,7 @@ impl BatchedWildcardCursor {
                     self.projection,
                 );
                 cursor.set_to_t(self.to_t);
-                cursor.set_wanted_keys(Arc::clone(chunk));
+                cursor.set_wanted_keys(chunk);
                 self.cursor = Some(cursor.with_tracker(self.tracker.clone()));
             }
             if let Some(batch) = self.cursor.as_mut().unwrap().next_batch()? {

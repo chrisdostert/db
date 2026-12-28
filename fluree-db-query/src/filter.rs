@@ -25,7 +25,9 @@ use crate::execute::build_where_operators_seeded;
 use crate::exists::any_solution;
 use crate::ir::triple::{Ref, TriplePattern};
 use crate::ir::{Expression, FlakeValue, Pattern};
-use crate::operator::{BoxedOperator, Operator, OperatorState};
+use crate::operator::{
+    compute_trimmed_vars, effective_schema, trim_batch, BoxedOperator, Operator, OperatorState,
+};
 use crate::seed::{EmptyOperator, SeedOperator};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -804,8 +806,10 @@ pub struct FilterOperator {
     child: BoxedOperator,
     /// The predicate, shared with HAVING
     predicate: RowPredicate,
-    /// Output schema (same as child)
+    /// The child's variables
     schema: Arc<[VarId]>,
+    /// What later operators read of them, when that is less
+    out_schema: Option<Arc<[VarId]>>,
     /// Operator state
     state: OperatorState,
 }
@@ -836,8 +840,17 @@ impl FilterOperator {
             child,
             predicate: RowPredicate::new(expr, planning),
             schema,
+            out_schema: None,
             state: OperatorState::Created,
         }
+    }
+
+    /// Pass on what is read `downstream` alone: a value only the filter reads
+    /// may be long, and an operator above may hold thousands of rows.
+    pub fn with_out_schema(mut self, downstream: Option<&[VarId]>) -> Self {
+        self.out_schema = compute_trimmed_vars(&self.schema, downstream)
+            .filter(|read| read.len() < self.schema.len());
+        self
     }
 
     /// Get the filter expression
@@ -866,7 +879,7 @@ impl Operator for FilterOperator {
         vec![&mut self.child]
     }
     fn schema(&self) -> &[VarId] {
-        &self.schema
+        effective_schema(&self.out_schema, &self.schema)
     }
 
     async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
@@ -895,7 +908,7 @@ impl Operator for FilterOperator {
             }
 
             if let Some(filtered) = self.predicate.filter(batch, ctx).await? {
-                return Ok(Some(filtered));
+                return Ok(trim_batch(&self.out_schema, filtered));
             }
         }
     }
@@ -917,6 +930,26 @@ mod tests {
     use crate::ir::triple::{Ref, Term, TriplePattern};
     use crate::ir::FlakeValue;
     use fluree_db_core::Sid;
+
+    /// `?a` and `?b` with `?a = ?b`, passing on `?a` alone.
+    #[tokio::test]
+    async fn passes_on_only_what_is_read_downstream() {
+        let vars = crate::var_registry::VarRegistry::new();
+        let snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let long = |n| Binding::lit(FlakeValue::Long(n), Sid::new(2, "long"));
+        let (a, b) = (VarId(0), VarId(1));
+        let rows = vec![vec![long(1), long(1)], vec![long(1), long(2)]];
+        let child =
+            crate::values::ValuesOperator::new(Box::new(EmptyOperator::new()), vec![a, b], rows);
+        let same = Expression::eq(Expression::Var(a), Expression::Var(b));
+        let mut filter = FilterOperator::new(Box::new(child), same).with_out_schema(Some(&[a]));
+        assert_eq!(filter.schema(), [a]);
+        filter.open(&ctx).await.unwrap();
+        let batch = filter.next_batch(&ctx).await.unwrap().unwrap();
+        assert_eq!((batch.schema(), batch.len()), (&[a][..], 1));
+        assert!(filter.next_batch(&ctx).await.unwrap().is_none());
+    }
 
     #[test]
     fn contains_exists_false_for_var() {

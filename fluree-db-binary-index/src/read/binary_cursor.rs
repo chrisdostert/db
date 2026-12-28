@@ -79,7 +79,7 @@ pub struct BinaryCursor {
     range_max: Option<RunRecordV2>,
     /// Sorted lead keys a batched probe wants; leaflets whose directory key
     /// range holds none of them are skipped. See [`Self::set_wanted_keys`].
-    wanted_keys: Option<Arc<[u64]>>,
+    wanted_keys: Option<Arc<[(u64, u64)]>>,
     /// A pooled secondary order's delta events, folded into the overlay ops
     /// on the first `next_batch` (once the caller has set novelty and `to_t`).
     pending_delta: Option<Arc<[OverlayOp]>>,
@@ -187,9 +187,16 @@ impl BinaryCursor {
     /// the filter's predicate. A gap between wanted keys then costs a directory-key
     /// compare per leaflet instead of a decode or cache probe, which keeps
     /// gap-tolerant chunking cheap however fine the leaflets are.
-    pub fn set_wanted_keys(&mut self, keys: Arc<[u64]>) {
-        debug_assert!(keys.windows(2).all(|w| w[0] < w[1]));
-        self.wanted_keys = Some(keys);
+    pub fn set_wanted_keys(&mut self, keys: &[u64]) {
+        self.set_wanted_ranges(keys.iter().map(|&key| (key, key)).collect());
+    }
+
+    /// As [`Self::set_wanted_keys`], for ranges of keys, each with its first
+    /// and last.
+    pub fn set_wanted_ranges(&mut self, ranges: Arc<[(u64, u64)]>) {
+        debug_assert!(ranges.iter().all(|&(first, last)| first <= last));
+        debug_assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+        self.wanted_keys = Some(ranges);
     }
 
     /// Attach a fuel tracker. Charges one index touch
@@ -462,7 +469,7 @@ impl BinaryCursor {
                     if !has_ov
                         && !needs_history_replay
                         && self.wanted_keys.as_ref().is_some_and(|keys| {
-                            !entry.may_hold_keys(self.order, self.filter.p_id, keys)
+                            !entry.may_hold_ranges(self.order, self.filter.p_id, keys)
                         })
                     {
                         continue;
@@ -1329,7 +1336,7 @@ mod tests {
                 ColumnProjection::all(),
             );
             if let Some(keys) = wanted {
-                cursor.set_wanted_keys(Arc::from(keys));
+                cursor.set_wanted_keys(keys);
             }
             let mut batches = 0;
             let mut s_ids = Vec::new();

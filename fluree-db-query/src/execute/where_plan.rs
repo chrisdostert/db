@@ -1439,7 +1439,7 @@ fn apply_deferred_patterns(
 /// last dependency the filter was waiting on.  Any filters still remaining
 /// after all BINDs are applied as standalone FilterOperators.
 ///
-/// What only these read ends here: a BIND passes on what `downstream` and the
+/// What only these read ends here: each passes on what `downstream` and the
 /// BINDs and FILTERs after it read, so a join above does not hold the rest.
 fn apply_all_remaining(
     child: BoxedOperator,
@@ -1460,14 +1460,19 @@ fn apply_all_remaining(
         downstream,
         planning,
     );
-    for pending in remaining_filters {
-        if !filter_idxs_consumed.contains(&pending.original_idx) {
-            child = Box::new(FilterOperator::new_with_planning(
-                child,
-                pending.expr,
-                *planning,
-            ));
-        }
+    let mut remaining: VecDeque<_> = remaining_filters
+        .into_iter()
+        .filter(|pending| !filter_idxs_consumed.contains(&pending.original_idx))
+        .collect();
+    while let Some(pending) = remaining.pop_front() {
+        let read = downstream.map(|downstream| {
+            let later = remaining.iter().flat_map(|f| f.expr.referenced_vars());
+            downstream.iter().copied().chain(later).collect::<Vec<_>>()
+        });
+        child = Box::new(
+            FilterOperator::new_with_planning(child, pending.expr, *planning)
+                .with_out_schema(read.as_deref()),
+        );
     }
     child
 }
@@ -3166,11 +3171,10 @@ pub fn build_where_operators_seeded_with_needed(
                 // Wrap current operator with filter; FILTER EXISTS subplans
                 // inherit the captured planning context.
                 let child = require_child(operator, "Filter pattern")?;
-                operator = Some(Box::new(FilterOperator::new_with_planning(
-                    child,
-                    expr.clone(),
-                    *planning,
-                )));
+                operator = Some(Box::new(
+                    FilterOperator::new_with_planning(child, expr.clone(), *planning)
+                        .with_out_schema(augmented_at(i + 1).as_deref()),
+                ));
                 i += 1;
             }
 
