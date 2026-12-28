@@ -419,41 +419,52 @@ impl StatsView {
     /// Approximate byte size for cache weighing.
     pub fn byte_size(&self) -> usize {
         use std::mem::size_of;
+        /// What an `Arc` keeps beside what it holds: its two counts.
+        const ARC_COUNTS: usize = 2 * size_of::<usize>();
 
-        let properties = self
-            .properties
-            .keys()
-            .map(|sid| size_of::<u16>() + sid.name.len() + size_of::<PropertyStatData>())
-            .sum::<usize>();
-        let classes = self
-            .classes
-            .keys()
-            .map(|sid| size_of::<u16>() + sid.name.len() + size_of::<u64>())
-            .sum::<usize>();
-        let properties_by_iri = self
-            .properties_by_iri
-            .keys()
-            .map(|iri| iri.len() + size_of::<PropertyStatData>())
-            .sum::<usize>();
-        let graph_properties = self
+        // A table takes a slot and a control byte for each entry it has room
+        // for, an eighth of them always empty: what it holds is a third of it.
+        fn table<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+            map.capacity() * 8 / 7 * (size_of::<(K, V)>() + 1)
+        }
+        let names = |sids: &mut dyn Iterator<Item = &Sid>| -> usize {
+            sids.map(|sid| ARC_COUNTS + sid.name.len()).sum()
+        };
+        let iris = |iris: &mut dyn Iterator<Item = &Arc<str>>| -> usize {
+            iris.map(|iri| ARC_COUNTS + iri.len()).sum()
+        };
+        // The ref-only table's names are the property table's own.
+        let properties = table(&self.properties)
+            + table(&self.property_ref_only)
+            + names(&mut self.properties.keys());
+        let classes = table(&self.classes) + names(&mut self.classes.keys());
+        let by_iri = table(&self.properties_by_iri)
+            + table(&self.property_ref_only_by_iri)
+            + iris(&mut self.properties_by_iri.keys())
+            + iris(&mut self.property_ref_only_by_iri.keys());
+        let links = self
+            .links
+            .as_ref()
+            .map_or(0, |links| table(links) + names(&mut links.keys()));
+        let graph_properties: usize = self
             .graph_properties
             .values()
             .map(|props| {
-                props
-                    .values()
-                    .map(|data| {
-                        size_of::<RuntimePredicateId>()
-                            + size_of::<GraphPropertyStatData>()
-                            + data.datatypes.len() * size_of::<(ValueTypeTag, u64)>()
-                            + data.observed_datatypes.len() * size_of::<ValueTypeTag>()
-                    })
-                    .sum::<usize>()
+                table(props)
+                    + props
+                        .values()
+                        .map(|data| {
+                            data.datatypes.capacity() * size_of::<(ValueTypeTag, u64)>()
+                                + data.observed_datatypes.capacity() * size_of::<ValueTypeTag>()
+                        })
+                        .sum::<usize>()
             })
-            .sum::<usize>();
+            .sum();
 
         // `source` is not counted: the planner's builder keeps it only when it
         // is the snapshot's own stats, which evicting the view would not free.
-        size_of::<Self>() + properties + classes + properties_by_iri + graph_properties
+        // Nor are the tables shared by every view of one index.
+        size_of::<Self>() + properties + classes + by_iri + links + graph_properties
     }
 
     /// Build from IndexStats.

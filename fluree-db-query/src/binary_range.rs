@@ -251,58 +251,22 @@ fn cached_overlay_translation(
         return Some(Arc::clone(hit));
     }
 
-    // Each novelty segment's translation is kept across commits (the same
-    // cache the binary scan's merge reads): a commit translates its own
-    // segment alone, and the rest are merged as integers. Without that
-    // every commit re-translated the whole novelty here, a dictionary probe
-    // a flake, on the first range read after it: on a ledger written to
-    // steadily, reads cost as much as all it held unindexed. The whole walk
-    // answers when a segment can't be kept (an ad-hoc predicate id, a
-    // failure other than an unsupported value), and for a layered
-    // dictionary (a staged view's), whose ids are its view's alone.
-    let segmented = if dict_novelty.parent().is_some() {
-        None
-    } else {
-        crate::binary_scan::segment_merged_ops(
-            overlay,
-            store,
-            Some(dict_novelty),
-            Some(runtime_small_dicts),
-            g_id,
-            index,
-            effective_to_t,
-        )
-    };
-    let (mut ops, mut raw, ephemeral_p_id_to_sid) = match segmented {
-        Some((ops, mut raw, ephemeral)) => {
-            // Each segment's in comparator order; together, sorted once.
-            raw.sort_by(index.comparator());
-            (
-                ops,
-                raw,
-                ephemeral.into_iter().map(|(sid, id)| (id, sid)).collect(),
-            )
-        }
-        None => {
-            let OverlayTranslateV3Result {
-                ops,
-                raw,
-                ephemeral_p_id_to_sid,
-                failed: _,
-            } = translate_overlay_ops_v3_with_raw(
-                overlay,
-                g_id,
-                index,
-                effective_to_t,
-                store,
-                dict_novelty,
-                runtime_small_dicts,
-                |_| true,
-                warn_ctx,
-            );
-            (ops, raw, ephemeral_p_id_to_sid)
-        }
-    };
+    let OverlayTranslateV3Result {
+        mut ops,
+        mut raw,
+        ephemeral_p_id_to_sid,
+        failed: _,
+    } = translate_overlay_ops_v3_with_raw(
+        overlay,
+        g_id,
+        index,
+        effective_to_t,
+        store,
+        dict_novelty,
+        runtime_small_dicts,
+        |_| true,
+        warn_ctx,
+    );
     let order = index_type_to_sort_order(index);
     fluree_db_binary_index::read::types::sort_overlay_ops(&mut ops, order);
     fluree_db_binary_index::read::types::resolve_overlay_ops(&mut ops);
@@ -624,6 +588,7 @@ fn probe_overlay(
     dict_novelty: &Arc<DictNovelty>,
     runtime_small_dicts: &Arc<RuntimeSmallDicts>,
     match_val: &RangeMatch,
+    spans: &[(RunRecordV2, RunRecordV2)],
     predicate_filter: Option<&[Sid]>,
 ) -> ProbeOverlay {
     if overlay.is_effectively_empty() {
@@ -632,6 +597,40 @@ fn probe_overlay(
             untranslated: Vec::new(),
             ephemeral_p_id_to_sid: Arc::new(HashMap::new()),
         };
+    }
+    // Each novelty segment's translation is kept across commits (the same
+    // cache the binary scan's merge reads), sorted: a probe takes its own
+    // window of each. The whole overlay's translation answers where a segment
+    // can't be kept (an ad-hoc predicate id, a failure other than an
+    // unsupported value, an overlay of no segments), where the probe is of
+    // everything, and for a layered dictionary (a staged view's), whose ids
+    // are its view's alone.
+    if predicate_filter.is_none() && !spans.is_empty() && dict_novelty.parent().is_none() {
+        if let Some((mut ops, mut untranslated, ephemeral)) = crate::binary_scan::segment_merged_ops(
+            overlay,
+            store,
+            Some(dict_novelty),
+            Some(runtime_small_dicts),
+            g_id,
+            index,
+            effective_to_t,
+            Some(crate::binary_scan::SegmentWindow {
+                spans,
+                untranslated: &|raw| raw_window(raw, index, match_val),
+            }),
+        ) {
+            fluree_db_binary_index::read::types::resolve_overlay_ops(&mut ops);
+            untranslated.retain(|f| raw_fact_may_match(f, match_val));
+            // Each segment's in comparator order; together, sorted once.
+            untranslated.sort_by(index.comparator());
+            return ProbeOverlay {
+                ops: ops.into(),
+                untranslated,
+                ephemeral_p_id_to_sid: Arc::new(
+                    ephemeral.into_iter().map(|(sid, id)| (id, sid)).collect(),
+                ),
+            };
+        }
     }
     let cached = if predicate_filter.is_none() {
         cached_overlay_translation(
@@ -976,6 +975,12 @@ fn binary_range_eq_v3(
             })
             .collect();
 
+    // The keys the cursors read between; none when one reads everything.
+    let spans: Vec<(RunRecordV2, RunRecordV2)> = cursors
+        .iter()
+        .map(|(_, keys)| *keys)
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     let ProbeOverlay {
         ops: overlay_ops,
         untranslated,
@@ -989,6 +994,7 @@ fn binary_range_eq_v3(
         dict_novelty,
         runtime_small_dicts,
         match_val,
+        &spans,
         opts.predicate_filter.as_deref(),
     );
     if !untranslated.is_empty() {
@@ -2390,6 +2396,7 @@ mod tests {
                 &dict_novelty,
                 &small_dicts,
                 &probe,
+                &[],
                 None,
             );
             assert!(out.ops.is_empty() && out.untranslated.is_empty());

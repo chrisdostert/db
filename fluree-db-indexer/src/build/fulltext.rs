@@ -150,11 +150,10 @@ pub(crate) async fn build_and_upload_fulltext_arenas<C: ContentStore + ?Sized>(
             }
         }
 
+        arena.finalize_stats();
         if arena.is_empty() {
             continue;
         }
-
-        arena.finalize_stats();
 
         // Encode FTA1 and upload to CAS.
         let blob = arena.encode();
@@ -174,7 +173,7 @@ pub(crate) async fn build_and_upload_fulltext_arenas<C: ContentStore + ?Sized>(
             p_id,
             lang_id,
             docs = arena.doc_count(),
-            terms = arena.terms().len(),
+            terms = arena.term_count(),
             bytes = blob.len(),
             "fulltext arena built for (graph, predicate, language)"
         );
@@ -217,12 +216,8 @@ impl StringLookup for HashMap<u32, Vec<u8>> {
 /// All `entries` passed here must share the same language — the caller is
 /// expected to group by `(g_id, p_id, lang_id)` upstream.
 ///
-/// Steps:
-/// 1. Collect all terms (old + new from novelty) into a merged sorted list
-/// 2. Build term_id remap for old arena's term_ids → merged term_ids
-/// 3. Copy existing DocBoW entries with remapped term_ids
-/// 4. Apply novelty assertions (inc_string) and retractions (dec_string)
-/// 5. Finalize corpus stats
+/// The prior arena takes the new text's terms ([`FulltextArena::with_terms`]),
+/// then each assertion and retraction, and is merged once at the end.
 pub(crate) fn build_incremental_fulltext_arena(
     prior: &FulltextArena,
     entries: &[&FulltextEntry],
@@ -231,57 +226,18 @@ pub(crate) fn build_incremental_fulltext_arena(
 ) -> FulltextArena {
     use std::collections::BTreeSet;
 
-    // Phase 1: Collect all terms — old terms + new terms from novelty assertions.
-    let mut all_terms: BTreeSet<String> = BTreeSet::new();
-    for term in prior.terms() {
-        all_terms.insert(term.clone());
-    }
+    // The terms the new text holds.
+    let mut terms: BTreeSet<String> = BTreeSet::new();
     for entry in entries {
         if !entry.is_assert {
             continue;
         }
         if let Some(text) = string_lookup.lookup_string(entry.string_id) {
-            let term_freqs = analyzer.analyze_to_term_freqs(&text);
-            for term in term_freqs.keys() {
-                all_terms.insert(term.clone());
-            }
+            terms.extend(analyzer.analyze_to_term_freqs(&text).into_keys());
         }
     }
+    let mut arena = prior.with_terms(terms);
 
-    // Phase 2: Build new arena with merged sorted term list + remap.
-    let mut arena = FulltextArena::new();
-    // Insert all terms in sorted order (BTreeSet iterates sorted).
-    for term in &all_terms {
-        arena.get_or_insert_term(term);
-    }
-
-    // Build remap: old_term_id → new_term_id.
-    let term_remap: Vec<u32> = prior
-        .terms()
-        .iter()
-        .map(|t| arena.term_id(t).expect("all old terms were inserted"))
-        .collect();
-
-    // Phase 3: Copy existing DocBoW entries with remapped term_ids.
-    for (&string_id, doc) in prior.docs() {
-        let remapped_terms: Vec<(u32, u16)> = doc
-            .terms
-            .iter()
-            .map(|&(old_tid, tf)| (term_remap[old_tid as usize], tf))
-            .collect();
-        // terms are already sorted by new term_id because the remap preserves
-        // sorted order (both old and new term dicts are sorted lexicographically).
-        arena.insert_doc_raw(
-            string_id,
-            fluree_db_binary_index::arena::fulltext::DocBoW {
-                triple_count: doc.triple_count,
-                doc_len: doc.doc_len,
-                terms: remapped_terms,
-            },
-        );
-    }
-
-    // Phase 4: Apply novelty entries.
     for entry in entries {
         if entry.is_assert {
             if let Some(text) = string_lookup.lookup_string(entry.string_id) {
@@ -291,7 +247,7 @@ pub(crate) fn build_incremental_fulltext_arena(
                     .map(|(term, tf)| {
                         let tid = arena
                             .term_id(&term)
-                            .expect("all terms were pre-inserted in Phase 1");
+                            .expect("the arena was given every term");
                         (tid, tf.min(u16::MAX as u32) as u16)
                     })
                     .collect();
@@ -308,7 +264,6 @@ pub(crate) fn build_incremental_fulltext_arena(
         }
     }
 
-    // Phase 5: Finalize corpus stats.
     arena.finalize_stats();
     arena
 }
@@ -494,12 +449,7 @@ mod tests {
         assert_eq!(doc10.triple_count, 1);
         // The "cherri" term should still have tf=2 in doc10.
         let cherri_id = arena.term_id("cherri").unwrap();
-        let tf = doc10
-            .terms
-            .iter()
-            .find(|(tid, _)| *tid == cherri_id)
-            .map(|(_, tf)| *tf);
-        assert_eq!(tf, Some(2));
+        assert_eq!(doc10.tf(cherri_id), Some(2));
 
         // New doc should have both "banana" (stemmed: "banana") and "cherri" (stemmed: "cherri").
         let doc20 = arena.doc_bow(20).unwrap();
@@ -525,7 +475,7 @@ mod tests {
         let bytes = arena.encode();
         let decoded = FulltextArena::decode(&bytes).unwrap();
         assert_eq!(decoded.doc_count(), arena.doc_count());
-        assert_eq!(decoded.terms().len(), arena.terms().len());
+        assert_eq!(decoded.term_count(), arena.term_count());
         assert_eq!(decoded.stats().n, arena.stats().n);
     }
 }

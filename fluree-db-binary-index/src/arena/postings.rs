@@ -84,11 +84,11 @@ impl Postings {
     pub fn build(arena: &FulltextArena) -> Self {
         let mut ids = Vec::with_capacity(arena.doc_count());
         let mut lens = Vec::with_capacity(arena.doc_count());
-        let mut counts = vec![0u32; arena.terms().len()];
-        for (&id, doc) in arena.docs() {
+        let mut counts = vec![0u32; arena.term_count()];
+        for (id, doc) in arena.docs() {
             ids.push(id);
             lens.push(doc.doc_len);
-            for &(t, _) in &doc.terms {
+            for &t in doc.term_ids {
                 if let Some(c) = counts.get_mut(t as usize) {
                     *c += 1;
                 }
@@ -104,7 +104,7 @@ impl Postings {
         let (mut docs, mut tfs) = (vec![0u32; at as usize], vec![0u16; at as usize]);
         // Documents in number order, so each term's postings land in order.
         for (n, (_, doc)) in arena.docs().enumerate() {
-            for &(t, tf) in &doc.terms {
+            for (t, tf) in doc.terms() {
                 if let Some(term) = terms.get_mut(t as usize) {
                     docs[term.end as usize] = n as u32;
                     tfs[term.end as usize] = tf;
@@ -359,17 +359,6 @@ impl Ord for Ranked {
     }
 }
 
-impl FulltextArena {
-    /// The ids of the terms that begin with `prefix`: a range, as the term
-    /// dictionary is sorted.
-    pub fn terms_with_prefix(&self, prefix: &str) -> std::ops::Range<u32> {
-        let terms = self.terms();
-        let start = terms.partition_point(|t| t.as_str() < prefix);
-        let end = start + terms[start..].partition_point(|t| t.starts_with(prefix));
-        start as u32..end as u32
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,8 +465,7 @@ mod tests {
     #[test]
     fn a_prefix_names_the_terms_that_begin_with_it() {
         let a = arena(&[(1, "australia austria austin"), (2, "aus aut zed")]);
-        let names =
-            |r: std::ops::Range<u32>| r.map(|i| a.terms()[i as usize].clone()).collect::<Vec<_>>();
+        let names = |r: std::ops::Range<u32>| r.map(|i| a.term(i)).collect::<Vec<_>>();
         assert_eq!(
             names(a.terms_with_prefix("aus")),
             ["aus", "austin", "australia", "austria"]
@@ -487,7 +475,7 @@ mod tests {
             ["australia", "austria"]
         );
         assert!(a.terms_with_prefix("b").is_empty());
-        assert_eq!(names(a.terms_with_prefix("")).len(), a.terms().len());
+        assert_eq!(names(a.terms_with_prefix("")).len(), a.term_count());
     }
 
     #[test]

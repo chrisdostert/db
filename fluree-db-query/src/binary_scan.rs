@@ -4396,13 +4396,25 @@ fn collect_segment_merged_ops(
         g_id,
         index,
         to_t,
+        None,
     )
+}
+
+/// The part of each segment one probe can match: the key spans it reads, and
+/// the slice of a segment's untranslated flakes (in the index's order) that
+/// can belong to them.
+pub(crate) struct SegmentWindow<'a> {
+    pub(crate) spans: &'a [(RunRecordV2, RunRecordV2)],
+    pub(crate) untranslated: &'a dyn for<'f> Fn(&'f [Flake]) -> &'f [Flake],
 }
 
 /// [`collect_segment_merged_ops`] given its overlay and dictionaries rather
 /// than a query's context: what the range provider assembles its overlay
 /// translation from (`binary_range`), so a commit re-translates only its own
-/// segment there too.
+/// segment there too. With a `window`, only what falls in it is copied: each
+/// segment is sorted, so a probe costs a binary search a segment and what it
+/// matches, not the whole overlay.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn segment_merged_ops(
     overlay: &dyn OverlayProvider,
     store: &Arc<BinaryIndexStore>,
@@ -4411,6 +4423,7 @@ pub(crate) fn segment_merged_ops(
     g_id: GraphId,
     index: IndexType,
     to_t: i64,
+    window: Option<SegmentWindow<'_>>,
 ) -> Option<(Vec<OverlayOp>, Vec<Flake>, EphemeralPredicateMap)> {
     let segs = overlay.overlay_segments(g_id);
     // Non-segment-native overlays report one synthetic segment; route them to
@@ -4447,21 +4460,48 @@ pub(crate) fn segment_merged_ops(
         contributing.push((seg, cached));
     }
 
-    let total_ops: usize = contributing.iter().map(|(_, c)| c.ops.len()).sum();
+    let parts = |c: &CachedOverlaySegment| -> Vec<(usize, usize)> {
+        match &window {
+            None => vec![(0, c.ops.len())],
+            Some(w) => w
+                .spans
+                .iter()
+                .map(|(min, max)| {
+                    fluree_db_binary_index::overlay_window_for_range(&c.ops, min, max, order)
+                })
+                .collect(),
+        }
+    };
+    let contributing: Vec<_> = contributing
+        .into_iter()
+        .map(|(seg, c)| (seg, parts(&c), c))
+        .collect();
+    let total_ops: usize = contributing
+        .iter()
+        .flat_map(|(_, parts, _)| parts)
+        .map(|(start, end)| end - start)
+        .sum();
     let mut merged_ops: Vec<OverlayOp> = Vec::with_capacity(total_ops);
     let mut merged_untranslated: Vec<Flake> = Vec::new();
     let mut merged_eph: EphemeralPredicateMap = HashMap::new();
 
-    for (seg, cached) in &contributing {
+    for (seg, parts, cached) in &contributing {
         // Whole segments below `to_t` need no per-op filter; only a straddling
         // (compacted) segment does — but filtering every op is always correct.
         let needs_t_filter = seg.max_t > to_t;
-        for op in cached.ops.iter() {
+        for op in parts
+            .iter()
+            .flat_map(|&(start, end)| &cached.ops[start..end])
+        {
             if !needs_t_filter || op.t <= to_t {
                 merged_ops.push(*op);
             }
         }
-        for f in cached.untranslated.iter() {
+        let untranslated = match &window {
+            None => &cached.untranslated[..],
+            Some(w) => (w.untranslated)(&cached.untranslated),
+        };
+        for f in untranslated {
             if f.t <= to_t {
                 merged_untranslated.push(f.clone());
             }

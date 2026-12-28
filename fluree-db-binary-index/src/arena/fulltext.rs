@@ -52,15 +52,159 @@ const FTA_HEADER_LEN: usize = 28;
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// Bag-of-Words for a single string dictionary entry.
-#[derive(Debug, Clone)]
-pub struct DocBoW {
+/// The bag of words of one string dictionary entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocBoW<'a> {
     /// Number of asserted triples using this string_id at head.
     pub triple_count: u32,
     /// Document length: sum of all TF counts (total tokens after analysis).
     pub doc_len: u32,
-    /// Term frequencies, sorted by term_id.
-    pub terms: Vec<(u32, u16)>,
+    /// The terms it holds, in order, and how often it holds each.
+    pub term_ids: &'a [u32],
+    pub tfs: &'a [u16],
+}
+
+impl<'a> DocBoW<'a> {
+    /// How often it holds `term_id`, if it does.
+    pub fn tf(&self, term_id: u32) -> Option<u16> {
+        self.term_ids
+            .binary_search(&term_id)
+            .ok()
+            .map(|i| self.tfs[i])
+    }
+
+    /// Its terms, each with how often it holds it.
+    pub fn terms(&self) -> impl Iterator<Item = (u32, u16)> + 'a {
+        self.term_ids.iter().copied().zip(self.tfs.iter().copied())
+    }
+}
+
+/// Every document's bag of words, end to end in string-id order: a name is a
+/// few words, so what a map keeps for an entry is several times the entry.
+#[derive(Debug, Clone, Default)]
+struct Docs {
+    ids: Vec<u32>,
+    triple_counts: Vec<u32>,
+    lens: Vec<u32>,
+    /// Where each document's terms end; they begin where the one before ends.
+    ends: Vec<u32>,
+    term_ids: Vec<u32>,
+    tfs: Vec<u16>,
+}
+
+impl Docs {
+    fn with_capacity(docs: usize) -> Self {
+        Self {
+            ids: Vec::with_capacity(docs),
+            triple_counts: Vec::with_capacity(docs),
+            lens: Vec::with_capacity(docs),
+            ends: Vec::with_capacity(docs),
+            ..Self::default()
+        }
+    }
+
+    fn at(&self, n: usize) -> DocBoW<'_> {
+        let from = n.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
+        let terms = from..self.ends[n] as usize;
+        DocBoW {
+            triple_count: self.triple_counts[n],
+            doc_len: self.lens[n],
+            term_ids: &self.term_ids[terms.clone()],
+            tfs: &self.tfs[terms],
+        }
+    }
+
+    fn get(&self, string_id: u32) -> Option<DocBoW<'_>> {
+        self.ids.binary_search(&string_id).ok().map(|n| self.at(n))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, DocBoW<'_>)> {
+        self.ids.iter().enumerate().map(|(n, &id)| (id, self.at(n)))
+    }
+
+    /// Append a document past every one held.
+    fn push(&mut self, string_id: u32, doc: DocBoW<'_>) {
+        self.ids.push(string_id);
+        self.triple_counts.push(doc.triple_count);
+        self.lens.push(doc.doc_len);
+        self.term_ids.extend_from_slice(doc.term_ids);
+        self.tfs.extend_from_slice(doc.tfs);
+        self.ends.push(self.term_ids.len() as u32);
+    }
+
+    /// Give back what growing took and nothing uses.
+    fn settle(&mut self) {
+        self.term_ids.shrink_to_fit();
+        self.tfs.shrink_to_fit();
+    }
+}
+
+/// A sorted term dictionary, end to end: a term's id is its place.
+#[derive(Debug, Clone, Default)]
+struct Terms {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl Terms {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn start(&self, n: usize) -> usize {
+        n.checked_sub(1).map_or(0, |before| self.ends[before]) as usize
+    }
+
+    fn get(&self, n: usize) -> &str {
+        &self.text[self.start(n)..self.ends[n] as usize]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        (0..self.len()).map(|n| self.get(n))
+    }
+
+    /// The first term, of those from `low` on, that `before` does not hold
+    /// for: as a slice's own, `before` holds for a run of them, then for none.
+    fn partition_point(&self, mut low: usize, before: impl Fn(&str) -> bool) -> usize {
+        let mut high = self.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if before(self.get(mid)) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    /// Where `term` is, or where it would go.
+    fn find(&self, term: &str) -> Result<usize, usize> {
+        let n = self.partition_point(0, |t| t < term);
+        if n < self.len() && self.get(n) == term {
+            Ok(n)
+        } else {
+            Err(n)
+        }
+    }
+
+    fn insert(&mut self, n: usize, term: &str) {
+        let start = self.start(n);
+        self.text.insert_str(start, term);
+        for end in &mut self.ends[n..] {
+            *end += term.len() as u32;
+        }
+        self.ends.insert(n, (start + term.len()) as u32);
+    }
+}
+
+/// A document while its arena is built: how many triples hold it, and its
+/// bag of words.
+#[derive(Debug, Clone)]
+struct Edit {
+    triple_count: u32,
+    term_ids: Vec<u32>,
+    tfs: Vec<u16>,
 }
 
 /// Corpus-level statistics for BM25 scoring.
@@ -78,9 +222,12 @@ pub struct CorpusStats {
 #[derive(Debug, Clone)]
 pub struct FulltextArena {
     /// Term dictionary: term_id → term string (sorted lexicographically).
-    terms: Vec<String>,
+    terms: Terms,
     /// Per-string BoW: string_id → DocBoW.
-    docs: BTreeMap<u32, DocBoW>,
+    docs: Docs,
+    /// What has changed since [`Self::finalize_stats`], by string_id: it
+    /// merges them into `docs`. Empty in an arena being read.
+    edits: BTreeMap<u32, Edit>,
     /// Corpus-level BM25 statistics.
     stats: CorpusStats,
     /// Its inverted index, derived once read ([`Self::postings`]).
@@ -91,8 +238,9 @@ impl FulltextArena {
     /// Create a new empty arena.
     pub fn new() -> Self {
         Self {
-            terms: Vec::new(),
-            docs: BTreeMap::new(),
+            terms: Terms::default(),
+            docs: Docs::default(),
+            edits: BTreeMap::new(),
             stats: CorpusStats {
                 n: 0,
                 sum_dl: 0,
@@ -115,13 +263,66 @@ impl FulltextArena {
     /// After building, use `term_id()` for read-only lookups.
     pub fn get_or_insert_term(&mut self, term: &str) -> u32 {
         self.postings = std::sync::OnceLock::new();
-        match self.terms.binary_search_by(|t| t.as_str().cmp(term)) {
-            Ok(idx) => idx as u32,
-            Err(idx) => {
-                self.terms.insert(idx, term.to_string());
-                idx as u32
+        let found = self.terms.find(term);
+        if let Err(n) = found {
+            self.terms.insert(n, term);
+        }
+        let (Ok(n) | Err(n)) = found;
+        n as u32
+    }
+
+    /// This arena with `terms` in its dictionary too, its documents saying
+    /// their terms by the ids those then have.
+    pub fn with_terms(&self, terms: std::collections::BTreeSet<String>) -> Self {
+        let mut all = Terms::default();
+        let mut ids = Vec::with_capacity(self.terms.len());
+        let mut add = |term: &str| {
+            all.text.push_str(term);
+            all.ends.push(all.text.len() as u32);
+            all.ends.len() as u32 - 1
+        };
+        let mut new = terms
+            .iter()
+            .map(String::as_str)
+            .filter(|t| self.terms.find(t).is_err())
+            .peekable();
+        for held in self.terms.iter() {
+            while let Some(term) = new.next_if(|t| *t < held) {
+                add(term);
+            }
+            ids.push(add(held));
+        }
+        new.for_each(|term| {
+            add(term);
+        });
+        // Both dictionaries are sorted, so a document's terms stay in order.
+        let mut docs = self.docs.clone();
+        for id in &mut docs.term_ids {
+            *id = ids[*id as usize];
+        }
+        Self {
+            terms: all,
+            docs,
+            edits: self.edits.clone(),
+            stats: self.stats.clone(),
+            postings: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The document `string_id`, to change it: as it is held, if it is.
+    fn edit(&mut self, string_id: u32) -> std::collections::btree_map::Entry<'_, u32, Edit> {
+        self.postings = std::sync::OnceLock::new();
+        if !self.edits.contains_key(&string_id) {
+            if let Some(doc) = self.docs.get(string_id) {
+                let held = Edit {
+                    triple_count: doc.triple_count,
+                    term_ids: doc.term_ids.to_vec(),
+                    tfs: doc.tfs.to_vec(),
+                };
+                self.edits.insert(string_id, held);
             }
         }
+        self.edits.entry(string_id)
     }
 
     /// Insert or increment a string's BoW on assertion.
@@ -129,48 +330,75 @@ impl FulltextArena {
     /// `bow` is the analyzed term frequencies: `(term_id, tf)` pairs,
     /// sorted by term_id. Call `get_or_insert_term()` first for each term.
     pub fn inc_string(&mut self, string_id: u32, bow: &[(u32, u16)]) {
-        self.postings = std::sync::OnceLock::new();
-        let doc_len: u32 = bow.iter().map(|(_, tf)| *tf as u32).sum();
-        self.docs
-            .entry(string_id)
-            .and_modify(|d| {
-                d.triple_count += 1;
-            })
-            .or_insert_with(|| DocBoW {
-                triple_count: 1,
-                doc_len,
-                terms: bow.to_vec(),
+        self.edit(string_id)
+            .and_modify(|d| d.triple_count += 1)
+            .or_insert_with(|| {
+                let (term_ids, tfs) = bow.iter().copied().unzip();
+                Edit {
+                    triple_count: 1,
+                    term_ids,
+                    tfs,
+                }
             });
     }
 
-    /// Decrement a string's triple count on retraction.
-    ///
-    /// Removes the entry entirely if triple_count reaches 0.
+    /// Decrement a string's triple count on retraction. One no triple holds
+    /// is no document.
     pub fn dec_string(&mut self, string_id: u32) {
-        self.postings = std::sync::OnceLock::new();
-        if let Some(doc) = self.docs.get_mut(&string_id) {
-            doc.triple_count = doc.triple_count.saturating_sub(1);
-            if doc.triple_count == 0 {
-                self.docs.remove(&string_id);
-            }
-        }
+        self.edit(string_id)
+            .and_modify(|d| d.triple_count = d.triple_count.saturating_sub(1));
     }
 
-    /// Recompute corpus-level stats from current docs.
+    /// Merge what has changed into the documents, and recompute corpus-level
+    /// stats from them.
     ///
     /// Must be called after all inc/dec operations are complete
-    /// (i.e., after processing all entries from the commit chain).
+    /// (i.e., after processing all entries from the commit chain): a read
+    /// sees the documents as they were at the last call.
     pub fn finalize_stats(&mut self) {
+        let edits = std::mem::take(&mut self.edits);
+        if !edits.is_empty() {
+            let held = std::mem::take(&mut self.docs);
+            let mut docs = Docs::with_capacity(held.ids.len() + edits.len());
+            let push = |docs: &mut Docs, id: u32, edit: &Edit| {
+                if edit.triple_count > 0 {
+                    docs.push(
+                        id,
+                        DocBoW {
+                            triple_count: edit.triple_count,
+                            doc_len: edit.tfs.iter().map(|&tf| u32::from(tf)).sum(),
+                            term_ids: &edit.term_ids,
+                            tfs: &edit.tfs,
+                        },
+                    );
+                }
+            };
+            let mut edits = edits.iter().peekable();
+            for (n, &id) in held.ids.iter().enumerate() {
+                while let Some((&new, edit)) = edits.next_if(|(&e, _)| e < id) {
+                    push(&mut docs, new, edit);
+                }
+                match edits.next_if(|(&e, _)| e == id) {
+                    Some((_, edit)) => push(&mut docs, id, edit),
+                    None => docs.push(id, held.at(n)),
+                }
+            }
+            for (&new, edit) in edits {
+                push(&mut docs, new, edit);
+            }
+            docs.settle();
+            self.docs = docs;
+        }
+
         let mut n: u32 = 0;
         let mut sum_dl: u64 = 0;
         let mut df = vec![0u32; self.terms.len()];
-
-        for doc in self.docs.values() {
+        for (_, doc) in self.docs.iter() {
             n += doc.triple_count;
-            sum_dl += doc.triple_count as u64 * doc.doc_len as u64;
-            for &(term_id, _) in &doc.terms {
-                if (term_id as usize) < df.len() {
-                    df[term_id as usize] += doc.triple_count;
+            sum_dl += u64::from(doc.triple_count) * u64::from(doc.doc_len);
+            for &term_id in doc.term_ids {
+                if let Some(df) = df.get_mut(term_id as usize) {
+                    *df += doc.triple_count;
                 }
             }
         }
@@ -180,15 +408,12 @@ impl FulltextArena {
 
     /// Look up a term_id by string (binary search).
     pub fn term_id(&self, term: &str) -> Option<u32> {
-        self.terms
-            .binary_search_by(|t| t.as_str().cmp(term))
-            .ok()
-            .map(|i| i as u32)
+        self.terms.find(term).ok().map(|n| n as u32)
     }
 
     /// Get the BoW for a given string_id.
-    pub fn doc_bow(&self, string_id: u32) -> Option<&DocBoW> {
-        self.docs.get(&string_id)
+    pub fn doc_bow(&self, string_id: u32) -> Option<DocBoW<'_>> {
+        self.docs.get(string_id)
     }
 
     /// Corpus stats.
@@ -196,41 +421,44 @@ impl FulltextArena {
         &self.stats
     }
 
-    /// Term dictionary.
-    pub fn terms(&self) -> &[String] {
-        &self.terms
+    /// The term whose id is `id`.
+    pub fn term(&self, id: u32) -> &str {
+        self.terms.get(id as usize)
+    }
+
+    /// The ids of the terms that begin with `prefix`: a range, as the term
+    /// dictionary is sorted.
+    pub fn terms_with_prefix(&self, prefix: &str) -> std::ops::Range<u32> {
+        let start = self.terms.partition_point(0, |t| t < prefix);
+        let end = self.terms.partition_point(start, |t| t.starts_with(prefix));
+        start as u32..end as u32
+    }
+
+    /// How many terms its dictionary holds.
+    pub fn term_count(&self) -> usize {
+        self.terms.len()
     }
 
     /// Number of document entries (unique string_ids with triple_count > 0).
     pub fn doc_count(&self) -> usize {
-        self.docs.len()
+        self.docs.ids.len()
     }
 
     /// Whether the arena has any documents.
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.docs.ids.is_empty()
     }
 
     /// Iterator over all (string_id, DocBoW) entries.
-    pub fn docs(&self) -> impl Iterator<Item = (&u32, &DocBoW)> {
+    pub fn docs(&self) -> impl Iterator<Item = (u32, DocBoW<'_>)> {
         self.docs.iter()
-    }
-
-    /// Insert a raw DocBoW entry directly (for incremental arena rebuilding).
-    ///
-    /// Overwrites any existing entry for the given string_id.
-    /// Caller must ensure term_ids in `doc.terms` are valid for this arena's
-    /// term dictionary.
-    pub fn insert_doc_raw(&mut self, string_id: u32, doc: DocBoW) {
-        self.postings = std::sync::OnceLock::new();
-        self.docs.insert(string_id, doc);
     }
 
     /// Compute BM25 score for a string given query term IDs.
     ///
     /// Returns 0.0 if the string_id is not in the arena or has no matching terms.
     pub fn score_bm25(&self, string_id: u32, query_term_ids: &[u32]) -> f64 {
-        let doc = match self.docs.get(&string_id) {
+        let doc = match self.docs.get(string_id) {
             Some(d) => d,
             None => return 0.0,
         };
@@ -245,9 +473,8 @@ impl FulltextArena {
         let mut score = 0.0;
         for &qt_id in query_term_ids {
             // Look up term frequency in this document
-            let tf = match doc.terms.binary_search_by_key(&qt_id, |(tid, _)| *tid) {
-                Ok(idx) => doc.terms[idx].1 as f64,
-                Err(_) => continue,
+            let Some(tf) = doc.tf(qt_id).map(f64::from) else {
+                continue;
             };
             // Document frequency for this term
             let df = self.stats.df.get(qt_id as usize).copied().unwrap_or(0) as f64;
@@ -273,24 +500,24 @@ impl FulltextArena {
         buf.push(FTA_VERSION);
         buf.extend_from_slice(&[0u8; 3]); // pad
         buf.extend_from_slice(&(self.terms.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.docs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.docs.ids.len() as u32).to_le_bytes());
         buf.extend_from_slice(&self.stats.n.to_le_bytes());
         buf.extend_from_slice(&self.stats.sum_dl.to_le_bytes());
 
         // Term dictionary (sorted)
-        for term in &self.terms {
+        for term in self.terms.iter() {
             let bytes = term.as_bytes();
             buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
             buf.extend_from_slice(bytes);
         }
 
-        // Document BoW (sorted by string_id via BTreeMap iteration)
-        for (&string_id, doc) in &self.docs {
+        // Document BoW (sorted by string_id)
+        for (string_id, doc) in self.docs.iter() {
             buf.extend_from_slice(&string_id.to_le_bytes());
             buf.extend_from_slice(&doc.triple_count.to_le_bytes());
             buf.extend_from_slice(&doc.doc_len.to_le_bytes());
-            buf.extend_from_slice(&(doc.terms.len() as u16).to_le_bytes());
-            for &(term_id, tf) in &doc.terms {
+            buf.extend_from_slice(&(doc.term_ids.len() as u16).to_le_bytes());
+            for (term_id, tf) in doc.terms() {
                 buf.extend_from_slice(&term_id.to_le_bytes());
                 buf.extend_from_slice(&tf.to_le_bytes());
             }
@@ -333,7 +560,7 @@ impl FulltextArena {
         let sum_dl = read_u64(data, &mut pos)?;
 
         // Term dictionary
-        let mut terms = Vec::with_capacity(term_count);
+        let mut terms = Terms::default();
         for _ in 0..term_count {
             let len = read_u16(data, &mut pos)? as usize;
             if pos + len > data.len() {
@@ -344,32 +571,26 @@ impl FulltextArena {
             }
             let s = std::str::from_utf8(&data[pos..pos + len])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            terms.push(s.to_string());
+            terms.text.push_str(s);
+            terms.ends.push(terms.text.len() as u32);
             pos += len;
         }
 
         // Document BoW
-        let mut docs = BTreeMap::new();
+        let mut docs = Docs::with_capacity(doc_count.min(data.len()));
         for _ in 0..doc_count {
-            let string_id = read_u32(data, &mut pos)?;
-            let triple_count = read_u32(data, &mut pos)?;
-            let doc_len = read_u32(data, &mut pos)?;
-            let bow_count = read_u16(data, &mut pos)? as usize;
-            let mut bow_terms = Vec::with_capacity(bow_count);
-            for _ in 0..bow_count {
-                let term_id = read_u32(data, &mut pos)?;
-                let tf = read_u16(data, &mut pos)?;
-                bow_terms.push((term_id, tf));
+            docs.ids.push(read_u32(data, &mut pos)?);
+            docs.triple_counts.push(read_u32(data, &mut pos)?);
+            docs.lens.push(read_u32(data, &mut pos)?);
+            for _ in 0..read_u16(data, &mut pos)? {
+                docs.term_ids.push(read_u32(data, &mut pos)?);
+                docs.tfs.push(read_u16(data, &mut pos)?);
             }
-            docs.insert(
-                string_id,
-                DocBoW {
-                    triple_count,
-                    doc_len,
-                    terms: bow_terms,
-                },
-            );
+            docs.ends.push(docs.term_ids.len() as u32);
         }
+        terms.text.shrink_to_fit();
+        terms.ends.shrink_to_fit();
+        docs.settle();
 
         // DF section
         let mut df = Vec::with_capacity(term_count);
@@ -380,6 +601,7 @@ impl FulltextArena {
         Ok(Self {
             terms,
             docs,
+            edits: BTreeMap::new(),
             stats: CorpusStats { n, sum_dl, df },
             postings: std::sync::OnceLock::new(),
         })
@@ -488,14 +710,67 @@ mod tests {
 
         arena.inc_string(10, &[(hello, 1)]);
         arena.inc_string(10, &[(hello, 1)]);
+        arena.finalize_stats();
         assert_eq!(arena.doc_bow(10).unwrap().triple_count, 2);
 
         arena.dec_string(10);
+        arena.finalize_stats();
         assert_eq!(arena.doc_bow(10).unwrap().triple_count, 1);
 
         arena.dec_string(10);
+        arena.finalize_stats();
         assert!(arena.doc_bow(10).is_none());
         assert!(arena.is_empty());
+    }
+
+    /// What an index pass does: the arena takes new terms among its own, and
+    /// what changed, and is as one built of it all at once.
+    #[test]
+    fn an_arena_added_to_is_the_one_built_at_once() {
+        let build = |terms: &[&str], docs: &[(u32, &[&str])]| {
+            let mut arena = FulltextArena::new();
+            for term in terms {
+                arena.get_or_insert_term(term);
+            }
+            (add(arena, docs)).encode()
+        };
+        fn add(mut arena: FulltextArena, docs: &[(u32, &[&str])]) -> FulltextArena {
+            for (id, words) in docs {
+                let bow: Vec<(u32, u16)> = words
+                    .iter()
+                    .map(|w| (arena.term_id(w).unwrap(), 1))
+                    .collect();
+                arena.inc_string(*id, &bow);
+            }
+            arena.finalize_stats();
+            arena
+        }
+        let prior = FulltextArena::decode(&build(
+            &["mango", "plum"],
+            &[(20, &["mango"]), (30, &["plum"]), (50, &["mango", "plum"])],
+        ))
+        .unwrap();
+        let terms = ["apple", "nut", "plum", "zest"].map(String::from);
+        let mut arena = add(
+            prior.with_terms(terms.into()),
+            &[(10, &["apple", "zest"]), (20, &["mango"]), (40, &["nut"])],
+        );
+        arena.dec_string(30);
+        arena.dec_string(99);
+        arena.finalize_stats();
+        assert_eq!(
+            arena.encode(),
+            build(
+                &["apple", "mango", "nut", "plum", "zest"],
+                &[
+                    (50, &["mango", "plum"]),
+                    (20, &["mango"]),
+                    (40, &["nut"]),
+                    (20, &["mango"]),
+                    (10, &["apple", "zest"]),
+                ],
+            )
+        );
     }
 
     #[test]
@@ -514,7 +789,7 @@ mod tests {
         assert_eq!(&bytes[0..4], b"FTA1");
 
         let decoded = FulltextArena::decode(&bytes).unwrap();
-        assert_eq!(decoded.terms().len(), 3);
+        assert_eq!(decoded.term_count(), 3);
         assert_eq!(decoded.doc_count(), 2);
         assert_eq!(decoded.stats().n, arena.stats().n);
         assert_eq!(decoded.stats().sum_dl, arena.stats().sum_dl);
@@ -524,7 +799,10 @@ mod tests {
         let d5 = decoded.doc_bow(5).unwrap();
         assert_eq!(d5.triple_count, 1);
         assert_eq!(d5.doc_len, 3); // apple(2) + banana(1)
-        assert_eq!(d5.terms, vec![(apple, 2), (banana, 1)]);
+        assert_eq!(
+            d5.terms().collect::<Vec<_>>(),
+            vec![(apple, 2), (banana, 1)]
+        );
 
         let d10 = decoded.doc_bow(10).unwrap();
         assert_eq!(d10.triple_count, 2);
@@ -545,7 +823,8 @@ mod tests {
         arena.get_or_insert_term("alpha");
         arena.get_or_insert_term("mango");
 
-        assert_eq!(arena.terms(), &["alpha", "mango", "zebra"]);
+        let terms: Vec<&str> = (0..3).map(|id| arena.term(id)).collect();
+        assert_eq!(terms, ["alpha", "mango", "zebra"]);
         assert_eq!(arena.term_id("alpha"), Some(0));
         assert_eq!(arena.term_id("mango"), Some(1));
         assert_eq!(arena.term_id("zebra"), Some(2));

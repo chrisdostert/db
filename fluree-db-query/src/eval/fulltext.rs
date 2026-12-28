@@ -237,12 +237,11 @@ fn query_stems(
         );
         let mut terms: Vec<(i64, &str)> = Vec::new();
         for form in &forms {
-            terms.extend(arena.terms_with_prefix(form).map(|id| {
-                (
-                    arena.stats().df[id as usize] as i64,
-                    arena.terms()[id as usize].as_str(),
-                )
-            }));
+            terms.extend(
+                arena
+                    .terms_with_prefix(form)
+                    .map(|id| (arena.stats().df[id as usize] as i64, arena.term(id))),
+            );
             terms.extend(
                 novel
                     .with_prefix(form)
@@ -338,15 +337,14 @@ impl PreparedFulltextQuery {
 
     /// Score an indexed doc from its arena BoW — no text analysis, no
     /// string hashing: one `u32` binary search per query term.
-    pub(crate) fn score_indexed(&self, doc_bow: &DocBoW) -> f64 {
+    pub(crate) fn score_indexed(&self, doc_bow: DocBoW<'_>) -> f64 {
         let dl = doc_bow.doc_len as f64;
         let mut score = 0.0;
         for term in &self.terms {
             let tf = term
                 .arena_term_id
-                .and_then(|tid| doc_bow.terms.binary_search_by_key(&tid, |(id, _)| *id).ok())
-                .map(|idx| doc_bow.terms[idx].1 as f64)
-                .unwrap_or(0.0);
+                .and_then(|tid| doc_bow.tf(tid))
+                .map_or(0.0, f64::from);
             if tf > 0.0 {
                 score += term.idf * self.tf_norm(tf, dl);
             }

@@ -2643,7 +2643,7 @@ pub(crate) async fn index_novelty(
                         lang_id,
                         language = ?language,
                         docs = arena.doc_count(),
-                        terms = arena.terms().len(),
+                        terms = arena.term_count(),
                         "incremental V6: fulltext arena rebuilt"
                     );
                 }
