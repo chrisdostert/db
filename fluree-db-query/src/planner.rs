@@ -2712,6 +2712,58 @@ fn connected(triples: &[&TriplePattern]) -> bool {
     }
 }
 
+/// Each map search that joins two groups, with the patterns that say only of
+/// what it finds: they come after it. Before it (`?k rdfs:subClassOf* :County .
+/// ?c a ?k`, say) they bind what is searched for, and each of that is tested
+/// against each place.
+///
+/// A search is left out unless what binds where it looks can be placed without
+/// them and waits for nothing itself, so that no pattern waits for its own.
+fn told_of_what_is_found(
+    patterns: &[Pattern],
+    barriers: &[Vec<usize>],
+    subquery_outputs: &HashSet<VarId>,
+) -> Vec<(usize, Vec<usize>)> {
+    let binds = |i: usize| {
+        matches!(
+            patterns[i],
+            Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::Values { .. }
+        )
+    };
+    // The patterns `from` reaches through the variables they share.
+    let reached = |from: Vec<VarId>, not: &HashSet<VarId>| {
+        let (mut vars, mut found) = (HashSet::from_iter(from), Vec::new());
+        while let Some(i) = (0..patterns.len()).find(|i| {
+            binds(*i)
+                && !found.contains(i)
+                && pattern_shares_variables(&patterns[*i], &vars)
+                && !pattern_shares_variables(&patterns[*i], not)
+        }) {
+            vars.extend(patterns[i].referenced_vars());
+            found.push(i);
+        }
+        (vars, found)
+    };
+    let two_groups = |(at, p): (usize, &Pattern)| {
+        let Pattern::MapSearch(search) = p else {
+            return None;
+        };
+        let place = search.required_input_vars();
+        let (looks, first) = reached(place.clone(), &HashSet::new());
+        let ready = barriers[at].is_empty()
+            && first.iter().all(|&i| barriers[i].is_empty())
+            && looks.is_disjoint(subquery_outputs)
+            && place.iter().all(|v| {
+                first
+                    .iter()
+                    .any(|&i| patterns[i].produced_vars().contains(v))
+            });
+        (!place.is_empty() && ready && !looks.contains(&search.subject_var))
+            .then(|| (at, reached(vec![search.subject_var], &looks).1))
+    };
+    patterns.iter().enumerate().filter_map(two_groups).collect()
+}
+
 /// [`reorder_patterns_with_seed`]'s greedy order, without the seed
 /// look-ahead.
 fn reorder_greedy(
@@ -2809,7 +2861,10 @@ fn reorder_greedy(
     }
     seed_anchor_vars.extend(around);
 
-    let barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    for (search, after) in told_of_what_is_found(patterns, &barriers, &subquery_output_vars) {
+        after.into_iter().for_each(|i| barriers[i].push(search));
+    }
 
     // Classify each pattern by its cardinality category.
     let mut sources: Vec<RankedPattern> = Vec::new();
@@ -2933,12 +2988,16 @@ fn reorder_greedy(
                 .filter(|v| subquery_output_vars.contains(v))
                 .collect();
             if !needs.is_empty() {
-                // A scalar consumer can also read non-pipeline outputs (for
-                // example an aggregate from a sibling subquery). Waiting only
+                // A scalar consumer, or a map search where it looks, can also
+                // read non-pipeline outputs (for example an aggregate from a
+                // sibling subquery). Waiting only
                 // for the pipeline subset evaluates the expression too early.
                 if matches!(
                     pattern,
-                    Pattern::Filter(_) | Pattern::Bind { .. } | Pattern::Unwind { .. }
+                    Pattern::Filter(_)
+                        | Pattern::Bind { .. }
+                        | Pattern::Unwind { .. }
+                        | Pattern::MapSearch(_)
                 ) {
                     needs.extend(
                         deferred_required_vars(pattern)
@@ -4003,6 +4062,30 @@ mod tests {
         let ordered = reorder_patterns(
             &[
                 class(county, "County"),
+                search.clone(),
+                class(airport, "Airport"),
+                located.clone(),
+            ],
+            None,
+            &HashSet::new(),
+        );
+        let place = |v| ordered.iter().position(|p| p.produced_vars().contains(&v));
+        assert_eq!(place(airport), Some(0), "{ordered:?}");
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
+
+        // As it does when what is found is of one of several classes.
+        let kind = VarId(4);
+        let ordered = reorder_patterns(
+            &[
+                Pattern::Values {
+                    vars: vec![kind],
+                    rows: vec![vec![crate::binding::Binding::Unbound]; 2],
+                },
+                Pattern::Triple(TriplePattern::new(
+                    Ref::Var(county),
+                    Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                    Term::Var(kind),
+                )),
                 search,
                 class(airport, "Airport"),
                 located,
@@ -4010,8 +4093,6 @@ mod tests {
             None,
             &HashSet::new(),
         );
-        let place = |v| ordered.iter().position(|p| p.produced_vars().contains(&v));
-        assert_eq!(place(airport), Some(0), "{ordered:?}");
         assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
     }
 

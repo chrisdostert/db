@@ -98,7 +98,8 @@ impl Numbers {
                     _ => String::new(),
                 };
                 format!(
-                    "ex:s{s} ex:at \"{at}\"^^geo:wktLiteral ; ex:kind ex:k{} . {plain}\
+                    "ex:k1 ex:under ex:k0 . ex:k2 ex:under ex:k1 . \
+                     ex:s{s} ex:at \"{at}\"^^geo:wktLiteral ; ex:kind ex:k{} . {plain}\
                      ex:s{t} ex:area \"{area}\"^^geo:wktLiteral . ",
                     s % 4
                 )
@@ -140,7 +141,7 @@ impl Numbers {
         let less = self.one_of(&["<", "<="]);
         let fact = format!("?s ex:{property} ?x .");
         let kind = self.below(4);
-        match self.below(14) {
+        match self.below(18) {
             0 | 1 => format!("{fact} FILTER(geof:{relation}(?x, {place}){{}})"),
             2 | 3 => format!("{fact} FILTER(geof:{relation}({place}, ?x){{}})"),
             4 => format!("{fact} FILTER(geof:distance(?x, {center}) {less} {radius}{{}})"),
@@ -173,6 +174,23 @@ impl Numbers {
                 "?s ex:kind ex:k{kind} OPTIONAL {{ ?s ex:at ?x }} \
                  OPTIONAL {{ ?q ex:area ?y . ?q ex:kind ?k FILTER(geof:{relation}(?y, ?x){{}}) }}"
             ),
+            // What is found is of one of several kinds, however that is said.
+            13 => format!(
+                "?s ex:{property} ?x . VALUES ?k {{ ex:k{kind} ex:k1 }} ?q ex:kind ?k ; ex:area ?y \
+                 FILTER(geof:{relation}(?y, ?x){{}})"
+            ),
+            14 => format!(
+                "?s ex:{property} ?x . ?q ex:kind/ex:under* ex:k{kind} ; ex:area ?y \
+                 FILTER(geof:{relation}(?y, ?x){{}})"
+            ),
+            15 => format!(
+                "?s ex:{property} ?x . {{ SELECT DISTINCT ?q WHERE {{ ?q ex:kind/ex:under* ex:k{kind} }} }} \
+                 ?q ex:area ?y FILTER(geof:{relation}(?y, ?x){{}})"
+            ),
+            16 => format!(
+                "{{ SELECT ?q WHERE {{ ?q ex:kind ex:k{kind} }} ORDER BY ?q LIMIT 3 }} \
+                 ?s ex:{property} ?x . ?q ex:area ?y FILTER(geof:{relation}(?y, ?x){{}})"
+            ),
             _ => format!(
                 "?s ex:kind ex:k{kind} FILTER NOT EXISTS {{ {fact} \
                  FILTER(geof:{relation}(?x, {place}){{}}) }}"
@@ -195,7 +213,12 @@ async fn rows(fluree: &Fluree, db: &GraphDb, select: &str, patterns: &str) -> Ve
     let query = format!("{PREFIXES}SELECT {select} WHERE {{ {patterns} }}");
     let result = fluree.query(db, query.as_str()).await;
     let result = result.unwrap_or_else(|e| panic!("{e}\n{query}"));
-    normalize_rows(&result.to_jsonld_async(db.as_graph_db_ref()).await.unwrap())
+    let mut result = result.to_jsonld_async(db.as_graph_db_ref()).await.unwrap();
+    // `SELECT *` has its columns in the order they were bound.
+    let rows = result.as_array_mut().into_iter().flatten();
+    rows.filter_map(JsonValue::as_object_mut)
+        .for_each(serde_json::Map::sort_keys);
+    normalize_rows(&result)
 }
 
 /// Ask `questions` both ways in every graph of `db`; the rows found.
