@@ -174,6 +174,12 @@ pub struct LedgerView {
     pub head_temporal: Option<HeadTemporal>,
 }
 
+/// The binary index `state` reads, if it has one.
+pub(crate) fn index_store_of(state: &LedgerState) -> Option<Arc<BinaryIndexStore>> {
+    let store = state.binary_store.as_ref()?;
+    Arc::clone(&store.0).downcast::<BinaryIndexStore>().ok()
+}
+
 impl LedgerView {
     /// The fence this view's writes present; see
     /// [`LedgerState::fence`](fluree_db_ledger::LedgerState::fence).
@@ -218,7 +224,7 @@ impl LedgerView {
             head_commit_id: state.head_commit_id.clone(),
             head_index_id: state.head_index_id.clone(),
             ns_record: state.ns_record.clone(),
-            binary_store: None,
+            binary_store: index_store_of(state),
             head_temporal: state.head_temporal,
         }
     }

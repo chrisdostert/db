@@ -1854,7 +1854,6 @@ impl Fluree {
                     let state = self
                         .load_queryable_state_with_store(reading, current)
                         .await?;
-                    guard.ledger().sync_binary_store_from_state(&state).await;
                     guard.replace(state);
                 }
                 // Without a cache, nothing locks out a transaction: one

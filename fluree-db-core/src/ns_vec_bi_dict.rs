@@ -1,12 +1,13 @@
-//! Namespace-partitioned Vec-backed bidirectional dictionary.
+//! Namespace-partitioned bidirectional dictionary. A clone shares its
+//! entries (see [`crate::vec_bi_dict`]).
 //!
 //! [`NsVecBiDict`] handles the sid64 encoding where IDs are structured as
 //! `(ns_code << 48) | local_id`. Local IDs are dense sequential *within each
 //! namespace*, but the overall ID space is sparse (huge gaps between namespaces).
 //!
-//! - **Forward:** `Vec<Vec<Arc<str>>>` indexed by `[ns_code][local_id - watermark - 1]`.
-//!   Two Vec index ops, zero hashing.
-//! - **Reverse:** `HashMap<Box<[u8]>, u64>` with key = `[ns_code BE 2B][suffix bytes]`.
+//! - **Forward:** a persistent vector per namespace, indexed by `[ns_code][local_id - watermark - 1]`.
+//!   Two index ops, zero hashing.
+//! - **Reverse:** a persistent hash map with key = `[ns_code BE 2B][suffix bytes]`.
 //!   One hash lookup.
 //!
 //! The `NS_OVERFLOW` (`0xFFFF`) fields below were meant to keep overflow
@@ -15,9 +16,10 @@
 
 use std::sync::Arc;
 
-use hashbrown::HashMap;
+use imbl::Vector;
 
 use crate::subject_id::SubjectId;
+use crate::vec_bi_dict::{note_seen, SharedMap};
 
 /// Does not match `namespaces::OVERFLOW` (0xFFFE); see the module doc.
 const NS_OVERFLOW: u16 = 0xFFFF;
@@ -26,16 +28,15 @@ const NS_OVERFLOW: u16 = 0xFFFF;
 // NsVecBiDict
 // ---------------------------------------------------------------------------
 
-/// Namespace-partitioned Vec-backed bidirectional dictionary.
+/// Namespace-partitioned bidirectional dictionary.
 #[derive(Clone, Debug)]
 pub struct NsVecBiDict {
-    /// Forward: `entries[ns_code][local_id - watermark - 1]`.
-    entries: Vec<Vec<Arc<str>>>,
-    /// Parallel to `entries`: the commit `t` that introduced each entry,
-    /// `i64::MAX` when unknown. What [`Self::retire_seen_through`] keys on.
-    first_t: Vec<Vec<i64>>,
+    /// Forward: `entries[ns_code][local_id - watermark - 1]`, each with the
+    /// commit `t` that introduced it, `i64::MAX` when unknown. What
+    /// [`Self::retire_seen_through`] keys on.
+    entries: Vec<Vector<(Arc<str>, i64)>>,
     /// Reverse: `[ns_code BE 2B][suffix bytes]` → sid64.
-    reverse: HashMap<Box<[u8]>, u64>,
+    reverse: SharedMap<Arc<[u8]>, u64>,
     /// Default local-id base for namespaces not present in `watermarks`.
     ///
     /// This exists so callers can build overlay-only dictionaries that allocate
@@ -54,9 +55,8 @@ pub struct NsVecBiDict {
     overflow_watermark: u64,
     /// Next local_id for NS_OVERFLOW subjects.
     overflow_next_local_id: u64,
-    /// Separate Vec for NS_OVERFLOW entries.
-    overflow_entries: Vec<Arc<str>>,
-    overflow_first_t: Vec<i64>,
+    /// The NS_OVERFLOW entries.
+    overflow_entries: Vector<(Arc<str>, i64)>,
 }
 
 impl NsVecBiDict {
@@ -64,15 +64,13 @@ impl NsVecBiDict {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            first_t: Vec::new(),
-            reverse: HashMap::new(),
+            reverse: SharedMap::default(),
             local_base: 1,
             watermarks: Vec::new(),
             next_local_ids: Vec::new(),
             overflow_watermark: 0,
             overflow_next_local_id: 0,
-            overflow_entries: Vec::new(),
-            overflow_first_t: Vec::new(),
+            overflow_entries: Vector::new(),
         }
     }
 
@@ -85,15 +83,13 @@ impl NsVecBiDict {
         let local_base = local_base.max(1);
         Self {
             entries: Vec::new(),
-            first_t: Vec::new(),
-            reverse: HashMap::new(),
+            reverse: SharedMap::default(),
             local_base,
             watermarks: Vec::new(),
             next_local_ids: Vec::new(),
             overflow_watermark: local_base - 1,
             overflow_next_local_id: local_base,
-            overflow_entries: Vec::new(),
-            overflow_first_t: Vec::new(),
+            overflow_entries: Vector::new(),
         }
     }
 
@@ -103,18 +99,16 @@ impl NsVecBiDict {
     /// `overflow_wm` = max persisted local_id for NS_OVERFLOW.
     pub fn with_watermarks(watermarks: Vec<u64>, overflow_wm: u64) -> Self {
         let next_local_ids: Vec<u64> = watermarks.iter().map(|&wm| wm + 1).collect();
-        let entries = vec![Vec::new(); watermarks.len()];
+        let entries = vec![Vector::new(); watermarks.len()];
         Self {
-            first_t: vec![Vec::new(); entries.len()],
             entries,
-            reverse: HashMap::new(),
+            reverse: SharedMap::default(),
             local_base: 1,
             watermarks,
             next_local_ids,
             overflow_watermark: overflow_wm,
             overflow_next_local_id: overflow_wm + 1,
-            overflow_entries: Vec::new(),
-            overflow_first_t: Vec::new(),
+            overflow_entries: Vector::new(),
         }
     }
 
@@ -163,8 +157,7 @@ impl NsVecBiDict {
                 self.watermarks.resize(ns_idx + 1, self.local_base - 1);
             }
             if ns_idx >= self.entries.len() {
-                self.entries.resize_with(ns_idx + 1, Vec::new);
-                self.first_t.resize_with(ns_idx + 1, Vec::new);
+                self.entries.resize_with(ns_idx + 1, Vector::new);
             }
             // For newly-created namespaces (or callers that seeded with 0),
             // ensure allocation begins above the namespace watermark and respects
@@ -187,14 +180,12 @@ impl NsVecBiDict {
         let interned: Arc<str> = Arc::from(suffix);
 
         if ns_code == NS_OVERFLOW {
-            self.overflow_entries.push(Arc::clone(&interned));
-            self.overflow_first_t.push(t);
+            self.overflow_entries.push_back((interned, t));
         } else {
-            self.entries[ns_code as usize].push(Arc::clone(&interned));
-            self.first_t[ns_code as usize].push(t);
+            self.entries[ns_code as usize].push_back((interned, t));
         }
 
-        self.reverse.insert(key.into_boxed_slice(), sid64);
+        self.reverse.insert(key.into(), sid64);
 
         sid64
     }
@@ -205,20 +196,18 @@ impl NsVecBiDict {
     pub fn note_seen_at(&mut self, sid64: u64, t: i64) {
         let sid = SubjectId::from_u64(sid64);
         let (ns_code, local_id) = (sid.ns_code(), sid.local_id());
-        let (first_t, wm) = if ns_code == NS_OVERFLOW {
-            (&mut self.overflow_first_t, self.overflow_watermark)
+        let (entries, wm) = if ns_code == NS_OVERFLOW {
+            (&mut self.overflow_entries, self.overflow_watermark)
         } else {
             let ns = ns_code as usize;
             let wm = self.watermarks.get(ns).copied().unwrap_or(0);
-            let Some(first_t) = self.first_t.get_mut(ns) else {
+            let Some(entries) = self.entries.get_mut(ns) else {
                 return;
             };
-            (first_t, wm)
+            (entries, wm)
         };
         if local_id > wm {
-            if let Some(seen) = first_t.get_mut((local_id - wm - 1) as usize) {
-                *seen = (*seen).min(t);
-            }
+            note_seen(entries, (local_id - wm - 1) as usize, t);
         }
     }
 
@@ -234,36 +223,35 @@ impl NsVecBiDict {
     ) -> usize {
         let mut dropped = 0;
         let ns_count = self.entries.len().max(new_watermarks.len());
-        self.entries.resize_with(ns_count, Vec::new);
-        self.first_t.resize_with(ns_count, Vec::new);
+        self.entries.resize_with(ns_count, Vector::new);
         self.watermarks.resize(ns_count, 0);
         self.next_local_ids.resize(ns_count, self.local_base);
         // Every id moves, so the reverse map is rebuilt from the kept entries.
-        self.reverse.clear();
+        self.reverse = SharedMap::default();
         for ns in 0..ns_count {
             let ns_code = ns as u16;
             let wm = new_watermarks
                 .get(ns)
                 .copied()
                 .unwrap_or(self.watermarks[ns]);
-            dropped += retain_after(&mut self.entries[ns], &mut self.first_t[ns], t);
+            dropped += retain_after(&mut self.entries[ns], t);
             self.watermarks[ns] = wm;
             let mut local_id = wm + 1;
-            for suffix in &self.entries[ns] {
+            for (suffix, _) in &self.entries[ns] {
                 self.reverse.insert(
-                    lookup_key(ns_code, suffix).into_boxed_slice(),
+                    lookup_key(ns_code, suffix).into(),
                     SubjectId::new(ns_code, local_id).as_u64(),
                 );
                 local_id += 1;
             }
             self.next_local_ids[ns] = local_id;
         }
-        dropped += retain_after(&mut self.overflow_entries, &mut self.overflow_first_t, t);
+        dropped += retain_after(&mut self.overflow_entries, t);
         self.overflow_watermark = new_overflow_wm;
         let mut local_id = new_overflow_wm + 1;
-        for suffix in &self.overflow_entries {
+        for (suffix, _) in &self.overflow_entries {
             self.reverse.insert(
-                lookup_key(NS_OVERFLOW, suffix).into_boxed_slice(),
+                lookup_key(NS_OVERFLOW, suffix).into(),
                 SubjectId::new(NS_OVERFLOW, local_id).as_u64(),
             );
             local_id += 1;
@@ -312,23 +300,21 @@ impl NsVecBiDict {
         let next_local_ids: Vec<u64> = watermarks.iter().map(|&wm| wm + 1).collect();
         let overflow_watermark = self.next_local_id(NS_OVERFLOW) - 1;
         Self {
-            entries: vec![Vec::new(); n],
-            first_t: vec![Vec::new(); n],
-            reverse: HashMap::new(),
+            entries: vec![Vector::new(); n],
+            reverse: SharedMap::default(),
             local_base: self.local_base,
             watermarks,
             next_local_ids,
             overflow_watermark,
             overflow_next_local_id: overflow_watermark + 1,
-            overflow_entries: Vec::new(),
-            overflow_first_t: Vec::new(),
+            overflow_entries: Vector::new(),
         }
     }
 
     /// Forward lookup: resolve sid64 → `(ns_code, &suffix)`.
     ///
     /// Decomposes the sid64 into namespace and local_id, then indexes
-    /// into the appropriate Vec. Zero hashing.
+    /// into that namespace's entries. Zero hashing.
     pub fn resolve_subject(&self, sid64: u64) -> Option<(u16, &str)> {
         let sid = SubjectId::from_u64(sid64);
         let ns_code = sid.ns_code();
@@ -340,7 +326,7 @@ impl NsVecBiDict {
                 return None;
             }
             let idx = (local_id - wm - 1) as usize;
-            self.overflow_entries.get(idx).map(|s| (ns_code, &**s))
+            self.overflow_entries.get(idx).map(|(s, _)| (ns_code, &**s))
         } else {
             let ns_idx = ns_code as usize;
             if ns_idx >= self.entries.len() {
@@ -351,7 +337,7 @@ impl NsVecBiDict {
                 return None;
             }
             let idx = (local_id - wm - 1) as usize;
-            self.entries[ns_idx].get(idx).map(|s| (ns_code, &**s))
+            self.entries[ns_idx].get(idx).map(|(s, _)| (ns_code, &**s))
         }
     }
 
@@ -374,8 +360,11 @@ impl NsVecBiDict {
             .entries
             .iter()
             .enumerate()
-            .flat_map(|(ns, sufs)| sufs.iter().map(move |s| (ns as u16, &**s)));
-        let overflow = self.overflow_entries.iter().map(|s| (NS_OVERFLOW, &**s));
+            .flat_map(|(ns, sufs)| sufs.iter().map(move |(s, _)| (ns as u16, &**s)));
+        let overflow = self
+            .overflow_entries
+            .iter()
+            .map(|(s, _)| (NS_OVERFLOW, &**s));
         per_ns.chain(overflow)
     }
 
@@ -390,18 +379,9 @@ impl NsVecBiDict {
 }
 
 /// Keep the entries introduced after `t`; returns how many were dropped.
-fn retain_after(entries: &mut Vec<Arc<str>>, first_t: &mut Vec<i64>, t: i64) -> usize {
+fn retain_after(entries: &mut Vector<(Arc<str>, i64)>, t: i64) -> usize {
     let before = entries.len();
-    let mut kept = Vec::with_capacity(before);
-    let mut kept_t = Vec::with_capacity(before);
-    for (value, seen) in entries.drain(..).zip(first_t.drain(..)) {
-        if seen > t {
-            kept.push(value);
-            kept_t.push(seen);
-        }
-    }
-    *entries = kept;
-    *first_t = kept_t;
+    entries.retain(|(_, seen)| *seen > t);
     before - entries.len()
 }
 

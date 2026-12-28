@@ -26,7 +26,7 @@ use crate::ledger_view::CommitRef;
 use crate::{ApiError, Result};
 use fluree_db_core::commit::codec::read_commit;
 use fluree_db_core::{
-    ContentId, ContentStore, FlakeValue, NamespaceTable, OverlayProvider, Sid, Tracker,
+    ContentId, ContentStore, Flake, FlakeValue, NamespaceTable, OverlayProvider, Sid, Tracker,
 };
 use fluree_db_novelty::Commit;
 use fluree_db_query::QueryPolicyEnforcer;
@@ -228,6 +228,64 @@ pub struct TouchedTriple {
     pub asserted: bool,
 }
 
+/// The default graph's triples among `flakes` whose predicate `of` takes, by
+/// their full IRIs. A predicate it does not take costs one decode, however
+/// many triples have it.
+pub(crate) fn touched_triples(
+    flakes: &[Flake],
+    namespaces: Arc<NamespaceTable>,
+    of: impl Fn(&str) -> bool,
+) -> Result<Vec<TouchedTriple>> {
+    let compactor = IriCompactor::from_namespaces(namespaces);
+    // A commit names few predicates and languages, and a subject's
+    // triples together.
+    let mut predicates: HashMap<&Sid, Option<Arc<str>>> = HashMap::new();
+    let mut languages: HashMap<&str, Arc<str>> = HashMap::new();
+    let mut subject: Option<(&Sid, Arc<str>)> = None;
+    let decode = |sid: &Sid| {
+        compactor
+            .decode_sid_shared(sid)
+            .map_err(|e| ApiError::internal(format!("Failed to resolve commit IRI: {e}")))
+    };
+    let mut touched = Vec::new();
+    for flake in flakes.iter().filter(|f| f.g.is_none()) {
+        let p = match predicates.get(&flake.p) {
+            Some(iri) => iri.clone(),
+            None => {
+                let iri = Some(decode(&flake.p)?).filter(|iri| of(iri));
+                predicates.insert(&flake.p, iri.clone());
+                iri
+            }
+        };
+        let Some(p) = p else { continue };
+        let s = match &subject {
+            Some((sid, iri)) if **sid == flake.s => Arc::clone(iri),
+            _ => {
+                let iri = decode(&flake.s)?;
+                subject = Some((&flake.s, Arc::clone(&iri)));
+                iri
+            }
+        };
+        let o = match &flake.o {
+            FlakeValue::Ref(sid) => Some(decode(sid)?),
+            _ => None,
+        };
+        let lang = flake.m.as_ref().and_then(|m| m.lang.as_deref());
+        let lang = lang.map(|tag| {
+            let kept = languages.entry(tag).or_insert_with(|| Arc::from(tag));
+            Arc::clone(kept)
+        });
+        touched.push(TouchedTriple {
+            s,
+            p,
+            o,
+            lang,
+            asserted: flake.op,
+        });
+    }
+    Ok(touched)
+}
+
 /// A commit fetched and decoded, and what its IRIs are read with.
 struct ReadCommit {
     id: ContentId,
@@ -345,53 +403,7 @@ impl<'a, 'g> CommitBuilder<'a, 'g> {
     /// needs no value written out as [`Self::execute`] does.
     pub async fn touched(self) -> Result<Vec<TouchedTriple>> {
         let read = self.read().await?;
-        let compactor = IriCompactor::from_namespaces(read.namespaces);
-        // A commit names few predicates and languages, and a subject's
-        // triples together.
-        let mut predicates: HashMap<&Sid, Arc<str>> = HashMap::new();
-        let mut languages: HashMap<&str, Arc<str>> = HashMap::new();
-        let mut subject: Option<(&Sid, Arc<str>)> = None;
-        let decode = |sid: &Sid| {
-            compactor
-                .decode_sid_shared(sid)
-                .map_err(|e| ApiError::internal(format!("Failed to resolve commit IRI: {e}")))
-        };
-        let mut touched = Vec::with_capacity(read.commit.flakes.len());
-        for flake in read.commit.flakes.iter().filter(|f| f.g.is_none()) {
-            let s = match &subject {
-                Some((sid, iri)) if **sid == flake.s => Arc::clone(iri),
-                _ => {
-                    let iri = decode(&flake.s)?;
-                    subject = Some((&flake.s, Arc::clone(&iri)));
-                    iri
-                }
-            };
-            let p = match predicates.get(&flake.p) {
-                Some(iri) => Arc::clone(iri),
-                None => {
-                    let iri = decode(&flake.p)?;
-                    predicates.insert(&flake.p, Arc::clone(&iri));
-                    iri
-                }
-            };
-            let o = match &flake.o {
-                FlakeValue::Ref(sid) => Some(decode(sid)?),
-                _ => None,
-            };
-            let lang = flake.m.as_ref().and_then(|m| m.lang.as_deref());
-            let lang = lang.map(|tag| {
-                let kept = languages.entry(tag).or_insert_with(|| Arc::from(tag));
-                Arc::clone(kept)
-            });
-            touched.push(TouchedTriple {
-                s,
-                p,
-                o,
-                lang,
-                asserted: flake.op,
-            });
-        }
-        Ok(touched)
+        touched_triples(&read.commit.flakes, read.namespaces, |_| true)
     }
 
     /// Fetch and decode the commit, its flakes those the governance allows.

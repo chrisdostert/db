@@ -51,7 +51,7 @@ pub mod dynamodb;
 // Re-export main types
 pub use error::{AwsStorageError, Result};
 #[cfg(any(feature = "s3", feature = "dynamodb"))]
-pub use per_runtime::sdk_config;
+pub use per_runtime::{in_region, sdk_config};
 
 #[cfg(feature = "s3")]
 pub use s3::{ListResult, S3Config, S3Storage};

@@ -103,7 +103,18 @@ impl Fluree {
     /// it does not read, populate, or lock the connection-wide ledger cache.
     /// The ledger state combines the indexed database with any uncommitted novelty transactions.
     pub async fn ledger(&self, ledger_id: &str) -> Result<LedgerState> {
-        self.load_ledger_uncached(ledger_id).await
+        let (mut state, root) = LedgerState::load_decoding_root(
+            &self.nameservice_mode,
+            ledger_id,
+            self.backend(),
+            crate::ledger_manager::decode_index_root,
+        )
+        .await?;
+        self.attach_index(&mut state, root).await?;
+        // Default context is not loaded here. Opt-in callers route through
+        // `Fluree::db_with_default_context` / `db_at_with_default_context`,
+        // which fetch and attach the context onto the returned `GraphDb`.
+        Ok(state)
     }
 
     /// The ledger's current state for a read of its own: as this process holds
@@ -120,31 +131,6 @@ impl Fluree {
             }
         }
         self.ledger(ledger_id).await
-    }
-
-    /// Load a ledger's state straight from the nameservice and storage,
-    /// touching no ledger-manager state: no cache read, no cache populate, and
-    /// — the load-bearing part — **no lock acquisition**.
-    ///
-    /// The name is the constraint: the cached-handle commit path calls this
-    /// from `DetachedCacheSlot::recover` while holding that ledger's state
-    /// write lock, to repair the cache after a failed commit. Routing this
-    /// through the `LedgerManager` (whose `get_or_load`/`reload` take that
-    /// same lock) would deadlock the transact path — and the failure mode is
-    /// a hang, not a red test. Anything added here must stay manager-free.
-    pub(crate) async fn load_ledger_uncached(&self, ledger_id: &str) -> Result<LedgerState> {
-        let (mut state, root) = LedgerState::load_decoding_root(
-            &self.nameservice_mode,
-            ledger_id,
-            self.backend(),
-            crate::ledger_manager::decode_index_root,
-        )
-        .await?;
-        self.attach_index(&mut state, root).await?;
-        // Default context is not loaded here. Opt-in callers route through
-        // `Fluree::db_with_default_context` / `db_at_with_default_context`,
-        // which fetch and attach the context onto the returned `GraphDb`.
-        Ok(state)
     }
 
     /// Load a historical view of a ledger at a specific time

@@ -143,7 +143,7 @@ impl Fluree {
     ) -> Result<crate::CommitReceipt> {
         let (write_guard, staged) = self.build_retention_commit(ledger_id, batch).await?;
         match write_guard {
-            Some(guard) => self.apply_staged_detached(guard, staged).await,
+            Some(guard) => self.apply_staged(guard, staged).await,
             None => {
                 let id = LedgerId::parse(ledger_id)?;
                 let record = self

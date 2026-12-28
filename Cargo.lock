@@ -3608,6 +3608,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hashbrown 0.16.1",
  "hex",
+ "imbl",
  "libc",
  "lru 0.18.5",
  "memmap2",

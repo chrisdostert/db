@@ -334,7 +334,7 @@ async fn pinned_head(
     );
     let state = match caught_up(ctx, published).await? {
         Some(state) => state,
-        None => ctx.fluree.load_ledger_uncached(id.as_str()).await?,
+        None => ctx.fluree.ledger(id.as_str()).await?,
     };
     let t = crate::time_resolve::resolve_time_spec(&state, spec).await?;
     head_at(&state, id, graph_iri, t).await

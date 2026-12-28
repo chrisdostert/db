@@ -778,3 +778,63 @@ async fn netting_sees_a_named_graph_value_held_only_in_the_index() {
     let receipt = txn.commit(CommitOpts::default()).await.unwrap().receipt;
     assert_eq!((receipt.t, receipt.retract_count), (2, 1));
 }
+
+/// `touched` names, before the commit, what the commit then holds: the
+/// triples of the predicates asked for, each once, as the last operation
+/// left it.
+#[tokio::test]
+async fn touched_names_what_the_staged_operations_change() {
+    let fluree = fluree().await;
+    let update = |sparql: &str| TxnOperation::SparqlUpdate(format!("{PREFIX}{sparql}"), None);
+    let mut txn = begin(&fluree).await;
+    txn.stage(update(
+        "INSERT DATA { ex:a ex:in ex:b ; ex:at 1 ; ex:name \"A\" }",
+    ))
+    .await
+    .unwrap();
+    txn.commit(CommitOpts::default()).await.unwrap();
+
+    let mut txn = begin(&fluree).await;
+    let named = |p: &str| p != "http://example.org/name";
+    assert!(txn.touched(named).await.unwrap().is_empty());
+    txn.stage(update("DELETE DATA { ex:a ex:in ex:b }"))
+        .await
+        .unwrap();
+    txn.stage(update(
+        "INSERT DATA { ex:a ex:in ex:c ; ex:name \"B\" . ex:d ex:at 2 }",
+    ))
+    .await
+    .unwrap();
+    let triple = |c: fluree_db_api::TouchedTriple| {
+        let local = |iri: &str| iri.rsplit('/').next().unwrap().to_string();
+        (
+            local(&c.s),
+            local(&c.p),
+            c.o.as_deref().map(local),
+            c.asserted,
+        )
+    };
+    let mut touched: Vec<_> = (txn.touched(named).await.unwrap().into_iter())
+        .map(triple)
+        .collect();
+    touched.sort();
+    let t = |s: &str, p: &str, o: Option<&str>, asserted| {
+        (s.to_string(), p.to_string(), o.map(String::from), asserted)
+    };
+    assert_eq!(
+        touched,
+        [
+            t("a", "in", Some("b"), false),
+            t("a", "in", Some("c"), true),
+            t("d", "at", None, true),
+        ]
+    );
+    let at = txn.commit(CommitOpts::default()).await.unwrap().receipt.t;
+    let mut committed: Vec<_> = (fluree.graph(LEDGER).commit_t(at).touched().await.unwrap())
+        .into_iter()
+        .filter(|c| named(&c.p))
+        .map(triple)
+        .collect();
+    committed.sort();
+    assert_eq!(touched, committed);
+}

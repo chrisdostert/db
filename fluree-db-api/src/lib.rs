@@ -239,7 +239,7 @@ pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{
     FreshnessCheck, FreshnessSource, LedgerHandle, LedgerManager, LedgerManagerConfig,
     LedgerWriteGuard, NotifyResult, NsNotify, RefreshOpts, RefreshResult, RemoteWatermark,
-    UpdatePlan, WritePathStats, WriterExclusion,
+    UpdatePlan, WritePathStats,
 };
 pub use ledger_view::{CommitRef, GraphNames, LedgerView, COMMIT_PREFIX_MIN_LEN};
 pub use merge::{MergeReport, StagedMerge};
@@ -451,7 +451,7 @@ pub use fluree_db_query::{
     ReasoningConfig, VarRegistry,
 };
 #[cfg(feature = "aws")]
-pub use fluree_db_storage_aws::sdk_config as aws_sdk_config;
+pub use fluree_db_storage_aws::{in_region as aws_in_region, sdk_config as aws_sdk_config};
 // Planner fast-path kill switch — differential correctness harness
 // (tests/it_differential_fastpath.rs) and operational triage.
 pub use fluree_db_query::{fast_paths_disabled, set_fast_paths_disabled};
@@ -5801,16 +5801,9 @@ impl Fluree {
     }
 
     /// Caching disabled: a fresh load wrapped in an ephemeral handle, which is
-    /// NOT cached (each call loads fresh). The concrete `BinaryIndexStore` is
-    /// taken from the state's type-erased store, so the handle's binary store
-    /// stays coherent with the snapshot's range provider.
+    /// NOT cached (each call loads fresh).
     fn ephemeral_handle(ledger_id: &LedgerId, state: LedgerState) -> LedgerHandle {
-        let binary_store = state.binary_store.as_ref().and_then(|te| {
-            te.0.clone()
-                .downcast::<fluree_db_binary_index::BinaryIndexStore>()
-                .ok()
-        });
-        LedgerHandle::new(ledger_id.clone(), state, binary_store)
+        LedgerHandle::new(ledger_id.clone(), state)
     }
 
     /// Disconnect a ledger from the connection cache

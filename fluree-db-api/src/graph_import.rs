@@ -757,8 +757,15 @@ where
         Some(_) => Some(fluree.ledger_cached(&alias).await?),
         None => None,
     };
-    let writers = match &handle {
-        Some(handle) => Some(handle.exclude_writers().await),
+    // Transactions wait; queries go on against the state before the import.
+    let mut writer = match &handle {
+        Some(handle) => {
+            let writer = handle.lock_for_write().await;
+            if let Some(gate) = handle.take_exclusion_gate() {
+                gate.park().await;
+            }
+            Some(writer)
+        }
         None => None,
     };
 
@@ -839,15 +846,6 @@ where
         }
         None => None,
     };
-    // Publish under the state lock and install with it, as a push does. A
-    // snapshot taken meanwhile, this process's cache listener's among them,
-    // waits and reads the new head, rather than a commit head moved past the
-    // state it holds and the import's commits to catch up on.
-    let mut installing = match writers {
-        Some(writers) => Some(writers.lock_state().await),
-        None => None,
-    };
-
     tracing::info!(
         ledger_id = %alias,
         graph = %seed.graph_iri,
@@ -899,11 +897,10 @@ where
         })?;
 
     // Writers held off resume on the new head.
-    if let (Some(handle), Some(guard), Some(state)) = (&handle, installing.as_mut(), prepared) {
-        handle.sync_binary_store_from_state(&state).await;
-        guard.replace(state);
+    if let (Some(writer), Some(state)) = (writer.as_mut(), prepared) {
+        writer.replace(state);
     }
-    drop(installing);
+    drop(writer);
 
     result.graph = Some(crate::import::ImportedGraph {
         iri: seed.graph_iri,

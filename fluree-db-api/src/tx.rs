@@ -256,6 +256,12 @@ impl SequentialStager {
             .expect("virtual state consumed by a final non-advancing stage")
     }
 
+    /// What the operations staged so far come to: each fact once, as the last
+    /// of them left it.
+    pub(crate) fn folded(&self) -> &[fluree_db_core::Flake] {
+        &self.folded
+    }
+
     /// Stage one transaction against the virtual state and fold its flakes.
     /// `advance: false` skips the virtual-state apply — valid only for the
     /// final operation of a run whose caller does no further probes. Returns
@@ -330,8 +336,8 @@ impl SequentialStager {
             .expect("virtual state consumed by a final non-advancing stage");
         // Boxed: a caller's future holds it by pointer, not by its whole type.
         let result = Box::pin(stage(state, self.governance.clone())).await?;
-        // Released before the apply below, whose copy-on-write would
-        // otherwise deep-copy everything this pre-operation state shares.
+        // Released before the apply below, which would otherwise copy the
+        // novelty and snapshot this pre-operation state shares.
         self.current = None;
         if !result.view.graph_drops().is_empty() {
             let mut ns_registry = result.ns_registry.clone();
@@ -4537,7 +4543,6 @@ impl crate::Fluree {
             mgr.disconnect(new_state.ledger_id()).await;
             return;
         }
-        handle.sync_binary_store_from_state(&refreshed).await;
         guard.replace(refreshed);
     }
 

@@ -21,8 +21,7 @@ use serde_json::Value as JsonValue;
 
 use crate::error::{BuilderError, BuilderErrors};
 use crate::ledger_manager::{
-    other_activation, CommitFootprint, LedgerHandle, LedgerManager, LedgerWriteGuard, RefreshOpts,
-    WritePath,
+    other_activation, CommitFootprint, LedgerHandle, LedgerWriteGuard, RefreshOpts, WritePath,
 };
 use crate::tx::{
     IndexingMode, IndexingStatus, StageResult, TransactResult, TransactResultRef, WriteScope,
@@ -33,7 +32,6 @@ use fluree_db_core::{
 };
 use fluree_db_ledger::{IndexConfig, LedgerState, StagedLedger};
 use fluree_db_nameservice::NsRecord;
-use fluree_db_novelty::Novelty;
 use fluree_db_transact::GraphSel;
 use fluree_db_transact::{
     lower_sparql_update_request, CommitOpts, NamespaceRegistry, TransactError, Txn, TxnOpts,
@@ -218,206 +216,6 @@ pub(crate) fn is_retryable_commit_conflict(e: &ApiError) -> bool {
             TransactError::CommitConflict { .. } | TransactError::PublishLostRace { .. }
         )
     )
-}
-
-// ============================================================================
-// DetachedCacheSlot (private)
-// ============================================================================
-
-/// A cached ledger's state, taken out from under a held write lock for the
-/// duration of one commit.
-///
-/// A cached-handle commit stages against a *clone* of the cached
-/// [`LedgerState`] — `clone_state_for_staging()` on the lock-held path, `snapshot()` plus
-/// `to_ledger_state()` on the optimistic path. So while the commit runs, the
-/// cache co-holds an `Arc` clone of every structure the commit is about to
-/// `Arc::make_mut`: the subject/string dictionaries, the runtime small dicts,
-/// and the snapshot — whose attached `BinaryRangeProvider` holds a second pair
-/// of clones of both dictionaries. `make_mut` then copies instead of mutating
-/// in place, at a cost of O(dictionary entries accumulated since the last
-/// index) on *every* commit, which compounds quadratically across a window
-/// where indexing lags.
-///
-/// Taking the cached state out and dropping it restores unique ownership for
-/// the commit window. Dropping is the whole point: parking the old state
-/// anywhere — a local, a field, a restore-on-error slot — keeps its refcount
-/// above 1 and changes nothing. That is why the failure paths reload from
-/// storage instead of putting the old state back.
-///
-/// The write lock is held from `detach` until the slot is refilled, so on
-/// every path that does not unwind, the placeholder left in the slot is never
-/// observable — except the eviction repairs (`recover`'s storage-down fallback
-/// and `evict`), which release the lock a beat before the entry leaves the
-/// manager; see the comments there.
-struct DetachedCacheSlot {
-    /// Held until the slot is refilled. `None` only after `Drop` has taken it.
-    guard: Option<LedgerWriteGuard>,
-    /// Cache manager, for the unwind path's out-of-band repair. `None` when
-    /// the handle is ephemeral (ledger caching disabled), which is also the
-    /// case where there is no shared cache left to repair.
-    manager: Option<Arc<LedgerManager>>,
-    ledger_id: LedgerId,
-    /// True while the slot still holds the placeholder.
-    detached: bool,
-}
-
-impl DetachedCacheSlot {
-    /// Empty the cache slot, leaving a genesis placeholder, so the in-flight
-    /// commit uniquely owns the state it staged against.
-    fn detach(mut guard: LedgerWriteGuard, manager: Option<Arc<LedgerManager>>) -> Self {
-        let ledger_id = guard.state().ledger_id().clone();
-        let placeholder = LedgerState::new(LedgerSnapshot::genesis(&ledger_id), Novelty::new(0));
-        drop(std::mem::replace(guard.state_mut(), placeholder));
-        Self {
-            guard: Some(guard),
-            manager,
-            ledger_id,
-            detached: true,
-        }
-    }
-
-    fn guard_mut(&mut self) -> &mut LedgerWriteGuard {
-        self.guard
-            .as_mut()
-            .expect("slot holds its guard until it is consumed")
-    }
-
-    /// The commit succeeded and its state has been installed. Release the lock
-    /// and return the handle for post-commit work.
-    fn refilled(mut self) -> LedgerHandle {
-        self.detached = false;
-        let guard = self.guard.take().expect("slot holds its guard");
-        let ledger = guard.ledger().clone();
-        drop(guard);
-        ledger
-    }
-
-    /// The commit failed. Refill the slot from durable storage — under the
-    /// still-held lock, so the placeholder is never observed — and release it.
-    ///
-    /// A reload, not a restore: the old `Arc`s are gone by design, and a reload
-    /// is also the more correct answer, since it reflects the durable head
-    /// whether the commit failed before or after publishing. Callers already
-    /// holding this [`LedgerHandle`] keep using it, which is why eviction is
-    /// the fallback rather than the primary repair — dropping the entry from
-    /// the manager would leave those callers reading the placeholder.
-    async fn recover(mut self, fluree: &Fluree) {
-        // `detached` stays set across the reload below, which is the longest
-        // await on this path. If this future is dropped mid-reload, `Drop` must
-        // still see work to do — it tolerates `guard == None` — or the
-        // placeholder would be stranded with no repair scheduled at all.
-        // `commit_shielded` makes that unreachable; this keeps `recover`
-        // correct in isolation.
-        let mut guard = self.guard.take().expect("slot holds its guard");
-
-        // `load_ledger_uncached` (not the manager): this runs while holding
-        // the ledger's state write lock, which the manager's own load/reload
-        // paths would try to take again.
-        match fluree.load_ledger_uncached(&self.ledger_id).await {
-            Ok(fresh) => {
-                let ledger = guard.ledger().clone();
-                ledger.sync_binary_store_from_state(&fresh).await;
-                guard.replace(fresh);
-            }
-            Err(error) => {
-                // Storage is unreachable — often the very reason the commit
-                // failed. Drop the entry so the next access loads fresh rather
-                // than leaving a placeholder cached. Accepted residuals, both
-                // taking a double failure to reach (the commit failed and the
-                // reload failed): callers *already* holding this handle read
-                // the placeholder until they re-fetch; and — a distinct case —
-                // between the `drop(guard)` below and the `disconnect`, a NEW
-                // lookup through the manager still finds the cached entry and
-                // briefly gets the placeholder too. With storage down there is
-                // no good state left to install either way.
-                tracing::warn!(
-                    ledger_id = %self.ledger_id,
-                    %error,
-                    "could not reload the ledger cache after a failed commit; evicting"
-                );
-                drop(guard);
-                if let Some(manager) = self.manager.take() {
-                    manager.disconnect(&self.ledger_id).await;
-                }
-            }
-        }
-
-        self.detached = false;
-    }
-
-    /// The commit failed in a flow whose *caller* repairs the durable head
-    /// after seeing the error — merge and revert roll the nameservice ref back
-    /// via `reset_head` once their apply step returns `Err`.
-    ///
-    /// For those flows `recover`'s reload-first repair would be wrong: it runs
-    /// *before* the caller's rollback, so a post-publish failure would cache
-    /// the very head that is about to be reset — served as live until the next
-    /// write conflict reconciles it. Evicting instead means the next access
-    /// loads whatever head the rollback settles on. Residuals match
-    /// `recover`'s eviction fallback: callers already holding the handle read
-    /// the placeholder until they re-fetch, and a new lookup racing the gap
-    /// between the guard release and the disconnect briefly sees it too —
-    /// acceptable on the failure path of an admin-frequency operation.
-    async fn evict(mut self) {
-        let guard = self.guard.take().expect("slot holds its guard");
-        let ledger_id = self.ledger_id.clone();
-        tracing::warn!(
-            ledger_id = %ledger_id,
-            "branch-op commit failed with the ledger cache detached; evicting the entry"
-        );
-        drop(guard);
-        if let Some(manager) = self.manager.take() {
-            manager.disconnect(&ledger_id).await;
-        }
-        self.detached = false;
-    }
-}
-
-impl Drop for DetachedCacheSlot {
-    fn drop(&mut self) {
-        if !self.detached {
-            return;
-        }
-        // Last resort. `commit_shielded` runs the whole detached window on its
-        // own task, so a cancelled caller cannot reach this; what remains is a
-        // panic inside the commit (and, for `recover`, a cancellation that
-        // `commit_shielded` would have to have been bypassed to produce).
-        // `Drop` cannot await the repair, so release the lock and hand the
-        // reload to the runtime — a caller still holding this handle would
-        // otherwise read an empty ledger. The lock is necessarily released
-        // before the reload lands, which is exactly why this must not be a
-        // routine path.
-        drop(self.guard.take());
-        tracing::error!(
-            ledger_id = %self.ledger_id,
-            "commit unwound with the ledger cache detached; reloading out of band"
-        );
-        let (Some(manager), Ok(runtime)) =
-            (self.manager.take(), tokio::runtime::Handle::try_current())
-        else {
-            // Accepted residual: with no manager there is no shared cache entry
-            // to reload into (an ephemeral, caching-disabled handle), so the
-            // placeholder stays until that handle is dropped. Embedded-only,
-            // and it takes a panic to reach.
-            tracing::error!(
-                ledger_id = %self.ledger_id,
-                "no runtime or cache manager available to reload the detached ledger cache; \
-                 the next access must reload it"
-            );
-            return;
-        };
-        let ledger_id = self.ledger_id.clone();
-        runtime.spawn(async move {
-            if let Err(error) = manager.reload(&ledger_id).await {
-                tracing::error!(
-                    %ledger_id,
-                    %error,
-                    "reload after an unwound commit failed; evicting the cached ledger"
-                );
-                manager.disconnect(&ledger_id).await;
-            }
-        });
-    }
 }
 
 // ============================================================================
@@ -1325,8 +1123,7 @@ impl Fluree {
     /// Finalize a successful commit against the cached [`LedgerHandle`].
     ///
     /// Performs the work every commit path sharing a handle must do — reattach
-    /// the binary store for any new snapshot namespaces, sync the cached
-    /// binary store, replace the cached state, and trigger background indexing
+    /// the binary store for any new snapshot namespaces, replace the cached state, and trigger background indexing
     /// when needed. Consumes the write guard, releasing the lock before the
     /// (potentially slow) reindex trigger so other writers aren't blocked
     /// behind it.
@@ -1349,26 +1146,14 @@ impl Fluree {
         Ok(())
     }
 
-    /// Install a freshly committed state into the locked cache slot.
-    ///
-    /// Split out of [`finalize_commit`] so the cached-handle commit path can
-    /// keep holding its [`DetachedCacheSlot`] across the install: that path has
-    /// emptied the slot for the duration of the commit and must repair it if
-    /// any step here fails, which it cannot do once the guard has been consumed.
+    /// Swap a freshly committed state in as the ledger's.
     async fn install_committed_state(
         &self,
         write_guard: &mut LedgerWriteGuard,
         mut new_state: LedgerState,
     ) -> Result<()> {
-        let ledger = write_guard.ledger().clone();
-
         self.refresh_index(&mut new_state).await?;
-
-        // Sync binary_store BEFORE replacing state so concurrent readers never
-        // observe the new state with a stale binary_store.
-        ledger.sync_binary_store_from_state(&new_state).await;
         write_guard.replace(new_state);
-
         Ok(())
     }
 
@@ -1865,33 +1650,47 @@ impl Fluree {
             });
         }
 
-        // Run the commit on its own task and await the handle: the window where
-        // the cache slot is empty MUST NOT be cancellable. See
-        // [`Fluree::commit_shielded`]. `spawn_shielded` is the target seam:
-        // `tokio::spawn` on native, `spawn_local` + oneshot on wasm32, where a
-        // bare `tokio::spawn` panics (no runtime) — the same seam rationale as
-        // `wasm_compat::spawn_detached`, but with the result awaited.
-        // .instrument keeps the caller's span parentage on the spawned tail —
-        // a bare spawn would orphan commit-side log events from the request's
-        // transact span (request-id linkage).
-        let shielded = crate::wasm_compat::spawn_shielded(tracing::Instrument::instrument(
-            Self::commit_shielded(
-                self.clone(),
-                write_guard,
-                view,
-                ns_registry,
-                index_config.clone(),
-                commit_opts,
-                touched,
-            ),
-            tracing::Span::current(),
-        ));
-
-        let (receipt, indexing) = shielded.await.map_err(|e| {
-            // The commit task panicked. Its `DetachedCacheSlot` unwound with
-            // it, so the cache is already being repaired out of band.
-            ApiError::internal(format!("commit task failed: {e}"))
-        })??;
+        // On its own task: a caller that goes away (a request future dropped
+        // when its client disconnects) abandons the wait, not the commit, so a
+        // head once published is always installed. `.instrument` keeps the
+        // caller's span parentage on it.
+        let fluree = self.clone();
+        let index_config = index_config.clone();
+        let commit = async move {
+            let committed = fluree
+                .commit_staged(view, ns_registry, &index_config, commit_opts)
+                .await;
+            match committed {
+                Ok(committed) => {
+                    fluree
+                        .install_commit(write_guard, committed, &index_config, touched)
+                        .await
+                }
+                Err(error) => {
+                    // The error may hide a publish that landed: read the head
+                    // again. A conflict's caller does so itself.
+                    let ledger = write_guard.ledger().clone();
+                    drop(write_guard);
+                    if !is_retryable_commit_conflict(&error) {
+                        if let Err(refresh) =
+                            fluree.refresh(ledger.id(), RefreshOpts::default()).await
+                        {
+                            tracing::warn!(
+                                ledger = %ledger.id(),
+                                error = %refresh,
+                                "refresh after a failed commit failed"
+                            );
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        };
+        let (receipt, indexing) = crate::wasm_compat::spawn_shielded(
+            tracing::Instrument::instrument(commit, tracing::Span::current()),
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("commit task failed: {e}")))??;
 
         Ok(TransactResultRef {
             receipt,
@@ -1901,100 +1700,45 @@ impl Fluree {
         })
     }
 
-    /// The cancellation-shielded tail of a cached-handle commit: everything
-    /// from emptying the cache slot through refilling it.
-    ///
-    /// Spawned by [`commit_and_finalize`] rather than awaited inline, because
-    /// this span must not be cancellable. `LocalCommitter::transact` awaits the
-    /// commit inside the HTTP request future and axum drops that future when a
-    /// client disconnects (a `tokio::time::timeout` around `execute()` does the
-    /// same). Dropping the caller's future mid-window would run the slot's
-    /// `Drop`, which releases the write lock *before* its out-of-band reload
-    /// lands — handing the genesis placeholder to every reader parked behind
-    /// the commit, i.e. silently empty results at `t = 0` until the reload
-    /// completes. Spawning means a cancelled caller abandons the *wait* for the
-    /// commit, never the commit itself: the slot always runs to completion and
-    /// the cache is always refilled. One task spawn is noise next to a commit's
-    /// storage writes and nameservice publish.
-    ///
-    /// [`commit_and_finalize`]: Fluree::commit_and_finalize
-    async fn commit_shielded(
-        fluree: Fluree,
-        write_guard: LedgerWriteGuard,
-        view: StagedLedger,
-        ns_registry: NamespaceRegistry,
-        index_config: IndexConfig,
-        commit_opts: CommitOpts,
+    /// Install a commit just made as `writer`, and trigger indexing if it is
+    /// due. `touched` is the subjects the commit touched, `None` for all.
+    async fn install_commit(
+        &self,
+        mut writer: LedgerWriteGuard,
+        (receipt, new_state): (fluree_db_transact::CommitReceipt, LedgerState),
+        index_config: &IndexConfig,
         touched: Option<Arc<FxHashSet<Sid>>>,
     ) -> Result<(fluree_db_transact::CommitReceipt, IndexingStatus)> {
-        let parent = write_guard.state().head_commit_id.clone();
-        let pre_us = write_guard.held_for().as_micros() as u64;
-        let hold_started = fluree_db_core::clock::Instant::now() - write_guard.held_for();
-        let phase = fluree_db_core::clock::Instant::now();
-        // Empty the cache slot for the commit window. `view`'s base was cloned
-        // from it, so until the cache's copy is gone every `Arc::make_mut` in
-        // the commit path copy-on-writes the ledger dictionaries instead of
-        // extending them in place. See [`DetachedCacheSlot`].
-        let mut slot = DetachedCacheSlot::detach(write_guard, fluree.ledger_manager.clone());
-        let detach_us = phase.elapsed().as_micros() as u64;
-        let phase = fluree_db_core::clock::Instant::now();
-
-        let (receipt, new_state) = match fluree
-            .commit_staged(view, ns_registry, &index_config, commit_opts)
-            .await
-        {
-            Ok(committed) => committed,
-            Err(e) => {
-                slot.recover(&fluree).await;
-                return Err(e);
-            }
-        };
-        let commit_us = phase.elapsed().as_micros() as u64;
-        let phase = fluree_db_core::clock::Instant::now();
-
-        let indexing_status = IndexingStatus {
-            enabled: fluree.indexing_mode.is_enabled(),
-            needed: new_state.should_reindex(&index_config),
+        let indexing = IndexingStatus {
+            enabled: self.indexing_mode.is_enabled(),
+            needed: new_state.should_reindex(index_config),
             novelty_size: new_state.novelty_size(),
             index_t: new_state.index_t(),
             commit_t: receipt.t,
         };
         let footprint = CommitFootprint {
             t: receipt.t,
-            parent,
+            parent: writer.state().head_commit_id.clone(),
             id: receipt.commit_id.clone(),
             subjects: touched,
         };
-
-        if let Err(e) = fluree
-            .install_committed_state(slot.guard_mut(), new_state)
-            .await
-        {
-            slot.recover(&fluree).await;
-            return Err(e);
-        }
-        // Still under the lock: the footprint lands before any later writer
-        // can ask about it.
-        slot.guard_mut().ledger().record_commit(footprint);
+        self.install_committed_state(&mut writer, new_state).await?;
+        // Still the writer: the footprint lands before any later writer can
+        // ask about it.
+        let ledger = writer.ledger().clone();
+        ledger.record_commit(footprint);
         tracing::debug!(
             target: "fluree::write_path",
-            ledger = %slot.guard_mut().ledger().id(),
+            ledger = %ledger.id(),
             t = receipt.t,
-            pre_us,
-            detach_us,
-            commit_us,
-            install_us = phase.elapsed().as_micros() as u64,
-            hold_us = hold_started.elapsed().as_micros() as u64,
+            hold_us = writer.held_for().as_micros() as u64,
             "commit"
         );
-
-        // Lock released here, before the (potentially slow) reindex trigger.
-        let ledger = slot.refilled();
-        fluree
-            .trigger_reindex_if_needed(&ledger, receipt.t, indexing_status.needed)
+        // Released before the (potentially slow) reindex trigger.
+        drop(writer);
+        self.trigger_reindex_if_needed(&ledger, receipt.t, indexing.needed)
             .await;
-
-        Ok((receipt, indexing_status))
+        Ok((receipt, indexing))
     }
 
     /// Re-base a stage computed against `(base_t, base_head)` onto the state
@@ -2167,85 +1911,34 @@ impl Fluree {
         })
     }
 
-    /// Apply an already-built [`StagedCommit`] against the cached handle with
-    /// the cache slot detached for the window — the branch-op counterpart of
-    /// [`commit_and_finalize`]'s shielded tail, shared by the local merge and
-    /// revert apply steps (`apply_merge` / `apply_revert`).
-    ///
-    /// Those flows stage against a `clone_state()` of the locked cache exactly
-    /// like a transact does, so without the detach their `staged.apply()` —
-    /// which runs the same `finalize_state_with_base` dictionary `make_mut`s —
-    /// deep-clones the dictionaries once per operation. Spawned-and-awaited
-    /// for the same reason as [`commit_shielded`]: merge and revert run inside
-    /// HTTP request futures (`LocalCommitter::{merge,revert}`), and a client
-    /// disconnect mid-window must abandon the wait, never the window.
-    ///
-    /// Failure repair is [`DetachedCacheSlot::evict`], not `recover`: both
-    /// callers roll the nameservice head back (`reset_head`) *after* this
-    /// returns `Err`, so reloading here would cache the head that rollback is
-    /// about to withdraw.
+    /// Apply an already-built [`StagedCommit`] as the cached ledger's writer
+    /// and install its state: the branch operations' and retention's
+    /// counterpart of [`commit_and_finalize`], on its own task for the same
+    /// reason. On failure the cached state is as it was, and the caller rolls
+    /// the head back.
     ///
     /// [`StagedCommit`]: fluree_db_transact::StagedCommit
     /// [`commit_and_finalize`]: Fluree::commit_and_finalize
-    /// [`commit_shielded`]: Fluree::commit_shielded
-    pub(crate) async fn apply_staged_detached(
+    pub(crate) async fn apply_staged(
         &self,
-        write_guard: LedgerWriteGuard,
+        writer: LedgerWriteGuard,
         staged: fluree_db_transact::StagedCommit,
     ) -> Result<fluree_db_transact::CommitReceipt> {
-        let shielded = crate::wasm_compat::spawn_shielded(tracing::Instrument::instrument(
-            Self::apply_staged_shielded(self.clone(), write_guard, staged),
-            tracing::Span::current(),
-        ));
-
-        shielded.await.map_err(|e| {
-            // The apply task panicked. Its `DetachedCacheSlot` unwound with
-            // it, so the cache is already being repaired out of band.
-            ApiError::internal(format!("branch-op commit task failed: {e}"))
-        })?
-    }
-
-    /// The cancellation-shielded window of [`apply_staged_detached`]: detach
-    /// the cache slot, apply the staged commit (blob writes + head publish +
-    /// state finalization), install the result, refill the slot.
-    ///
-    /// [`apply_staged_detached`]: Fluree::apply_staged_detached
-    async fn apply_staged_shielded(
-        fluree: Fluree,
-        write_guard: LedgerWriteGuard,
-        staged: fluree_db_transact::StagedCommit,
-    ) -> Result<fluree_db_transact::CommitReceipt> {
-        // Resolve the publisher before detaching so a missing publisher fails
-        // without ever emptying the slot.
-        let publisher = fluree.publisher()?;
-        let content_store = fluree.content_store(&write_guard.state().storage_namespace());
-
-        let mut slot = DetachedCacheSlot::detach(write_guard, fluree.ledger_manager.clone());
-
-        let (receipt, new_state) = match staged.apply(&content_store, publisher).await {
-            Ok(committed) => committed,
-            Err(e) => {
-                slot.evict().await;
-                return Err(e.into());
-            }
+        let fluree = self.clone();
+        let commit = async move {
+            let content_store = fluree.content_store(&writer.state().storage_namespace());
+            let committed = staged.apply(&content_store, fluree.publisher()?).await?;
+            let (receipt, _) = fluree
+                .install_commit(writer, committed, &fluree.index_config, None)
+                .await?;
+            Ok(receipt)
         };
-
-        let needs_reindex = new_state.should_reindex(&fluree.index_config);
-        if let Err(e) = fluree
-            .install_committed_state(slot.guard_mut(), new_state)
-            .await
-        {
-            slot.evict().await;
-            return Err(e);
-        }
-
-        // Lock released here, before the (potentially slow) reindex trigger.
-        let ledger = slot.refilled();
-        fluree
-            .trigger_reindex_if_needed(&ledger, receipt.t, needs_reindex)
-            .await;
-
-        Ok(receipt)
+        crate::wasm_compat::spawn_shielded(tracing::Instrument::instrument(
+            commit,
+            tracing::Span::current(),
+        ))
+        .await
+        .map_err(|e| ApiError::internal(format!("commit task failed: {e}")))?
     }
 
     /// Stage a transaction against a cached ledger handle and return
@@ -2274,13 +1967,13 @@ impl Fluree {
         let tracker = core.tracker();
 
         read_dropped_class_tables_before_lock(ledger, &core).await;
-        let mut write_guard = ledger.lock_for_write().await;
+        let write_guard = ledger.lock_for_write().await;
         // The dry-run/consensus path has no response channel for a trailing
         // Cypher RETURN — callers reject RETURN-carrying sequential
         // statements before submission.
         let (stage_result, txn_type, commit_opts, _cypher_return) = self
             .stage_core(
-                write_guard.clone_state_for_staging(),
+                write_guard.clone_state(),
                 core,
                 &tracker,
                 &index_config,
@@ -2416,10 +2109,10 @@ impl Fluree {
             || core.policy.is_some()
         {
             read_dropped_class_tables_before_lock(ledger, &core).await;
-            let mut write_guard = ledger.lock_for_write().await;
+            let write_guard = ledger.lock_for_write().await;
             let (stage_result, txn_type, commit_opts, cypher_return) = self
                 .stage_core(
-                    write_guard.clone_state_for_staging(),
+                    write_guard.clone_state(),
                     core,
                     &tracker,
                     &index_config,
@@ -2515,7 +2208,7 @@ impl Fluree {
                     }
 
                     let lock_started = fluree_db_core::clock::Instant::now();
-                    let mut write_guard = ledger.lock_for_write().await;
+                    let write_guard = ledger.lock_for_write().await;
                     tracing::debug!(
                         target: "fluree::write_path",
                         ledger = %ledger.id(),
@@ -2544,7 +2237,7 @@ impl Fluree {
                         let (stage_result, txn_type, commit_opts) = self
                             .stage_plan(
                                 &op_plan,
-                                write_guard.clone_state_for_staging(),
+                                write_guard.clone_state(),
                                 txn_opts.clone(),
                                 &commit_opts_base,
                                 tracker_ref,
@@ -2556,11 +2249,11 @@ impl Fluree {
                         (write_guard, stage_result, txn_type, commit_opts)
                     }
                 } else {
-                    let mut write_guard = ledger.lock_for_write().await;
+                    let write_guard = ledger.lock_for_write().await;
                     let (stage_result, txn_type, commit_opts) = self
                         .stage_plan(
                             &op_plan,
-                            write_guard.clone_state_for_staging(),
+                            write_guard.clone_state(),
                             txn_opts.clone(),
                             &commit_opts_base,
                             tracker_ref,

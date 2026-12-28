@@ -41,9 +41,9 @@
 use std::sync::Arc;
 
 use crate::ns_vec_bi_dict::{lookup_key, with_lookup_key, NsVecBiDict};
-use crate::vec_bi_dict::VecBiDict;
+use crate::vec_bi_dict::{SharedMap, VecBiDict};
 use crate::{Flake, FlakeValue, TripleTermValue};
-use std::collections::HashMap;
+use imbl::Vector;
 
 /// Does not match `namespaces::OVERFLOW` (0xFFFE); no production path assigns this
 /// code, so the special case below is never taken (#1843).
@@ -331,8 +331,8 @@ impl Default for DictNovelty {
 
 /// Subject dictionary novelty: `(ns_code, suffix)` ↔ `sid64`.
 ///
-/// Backed by [`NsVecBiDict`]: Vec-indexed forward lookups (zero hashing),
-/// single-HashMap reverse lookups. Arc-shared string storage. A layered
+/// Backed by [`NsVecBiDict`]: indexed forward lookups (zero hashing),
+/// single-hash reverse lookups. Arc-shared string storage. A layered
 /// dictionary (see [`DictNovelty::layered_over`]) probes its own entries
 /// first and falls through to `parent`.
 #[derive(Clone, Debug, Default)]
@@ -450,8 +450,8 @@ impl SubjectDictNovelty {
 
 /// String dictionary novelty: value ↔ string_id (u32).
 ///
-/// Backed by [`VecBiDict<u32>`]: Vec-indexed forward lookups (zero hashing),
-/// single-HashMap reverse lookups. Arc-shared string storage.
+/// Backed by [`VecBiDict<u32>`]: indexed forward lookups (zero hashing),
+/// single-hash reverse lookups. Arc-shared string storage.
 #[derive(Clone, Debug)]
 pub struct StringDictNovelty {
     inner: VecBiDict<u32>,
@@ -558,8 +558,8 @@ impl StringDictNovelty {
 #[derive(Clone, Debug, Default)]
 pub struct TermDictNovelty {
     /// `(term, earliest t seen)`, by index minus `base`.
-    entries: Vec<(Arc<TripleTermValue>, i64)>,
-    by_term: HashMap<Arc<TripleTermValue>, u32>,
+    entries: Vector<(Arc<TripleTermValue>, i64)>,
+    by_term: SharedMap<Arc<TripleTermValue>, u32>,
     /// Index of this layer's first entry: a layer allocates above its parent.
     base: u32,
     parent: Option<Arc<DictNovelty>>,
@@ -569,8 +569,10 @@ impl TermDictNovelty {
     /// Look up or assign the index of `term`, here or in a parent.
     pub fn assign_or_lookup_at(&mut self, term: &Arc<TripleTermValue>, t: i64) -> u32 {
         if let Some(&local) = self.by_term.get(term) {
-            let entry = &mut self.entries[(local - self.base) as usize];
-            entry.1 = entry.1.min(t);
+            let index = (local - self.base) as usize;
+            if self.entries[index].1 > t {
+                self.entries[index].1 = t;
+            }
             return local;
         }
         if let Some(index) = self.parent.as_ref().and_then(|p| p.terms.find(term)) {
@@ -579,7 +581,7 @@ impl TermDictNovelty {
         let index = self.next_index();
         // The flake's own: a term is held once, however many hold it.
         self.by_term.insert(Arc::clone(term), index);
-        self.entries.push((Arc::clone(term), t));
+        self.entries.push_back((Arc::clone(term), t));
         index
     }
 

@@ -505,11 +505,11 @@ impl Fluree {
             .await?;
 
         // 0) Lock ledger state for write (serialize with transactions).
-        let mut guard = self
+        let guard = self
             .lock_ledger(ledger_id)
             .await?
             .ok_or_else(|| ApiError::internal("push requires a ledger manager"))?;
-        let mut base_state = guard.clone_state_for_staging();
+        let mut base_state = guard.clone_state();
 
         // 1) Read current head ref (CAS expected). Use the lookup
         //    surface rather than the publisher's `get_ref` so this
@@ -1002,12 +1002,6 @@ impl Fluree {
             }
         }
 
-        // Sync binary_store BEFORE replacing state so that concurrent readers
-        // (via snapshot()) never see the new state with a stale binary_store.
-        write_guard
-            .ledger()
-            .sync_binary_store_from_state(&final_state)
-            .await;
         write_guard.replace(final_state);
 
         if indexing_status.enabled && indexing_status.needed {
@@ -3179,7 +3173,7 @@ impl Fluree {
             .lock_ledger(ledger_id)
             .await?
             .ok_or_else(|| ApiError::internal("import requires a ledger manager"))?;
-        let base_state = guard.clone_state_for_staging();
+        let base_state = guard.clone_state();
 
         // 1) Read current head ref.
         let current_ref = self
@@ -3340,12 +3334,6 @@ impl Fluree {
             commit_t: final_head.t,
         };
 
-        // Sync binary_store BEFORE replacing state so that concurrent readers
-        // (via snapshot()) never see the new state with a stale binary_store.
-        guard
-            .ledger()
-            .sync_binary_store_from_state(&new_state)
-            .await;
         guard.replace(new_state);
 
         // 10) Trigger background indexing if enabled and needed.

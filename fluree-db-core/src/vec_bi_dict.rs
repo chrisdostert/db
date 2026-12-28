@@ -1,9 +1,12 @@
-//! Vec-backed bidirectional dictionary for dense sequential IDs.
+//! Bidirectional dictionary for dense sequential IDs.
 //!
-//! [`VecBiDict`] stores forward mappings in a `Vec<Arc<str>>` (O(1) index
-//! lookup, zero hashing) and reverse mappings in a `HashMap<Arc<str>, Id>`
+//! [`VecBiDict`] stores forward mappings in a persistent vector (index
+//! lookup, zero hashing) and reverse mappings in a persistent hash map
 //! (single hash lookup). The `Arc<str>` is shared between both structures —
 //! each string is allocated once and reference-counted.
+//!
+//! Persistent, so a clone is O(1) and shares its structure: a commit extends
+//! a dictionary its readers hold by copying the few nodes it touches.
 //!
 //! This replaces paired `HashMap<K,V>` + `HashMap<V,K>` patterns that
 //! duplicate storage and require manual synchronization.
@@ -12,7 +15,11 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use hashbrown::HashMap;
+use imbl::Vector;
+
+/// A hash map whose clones share structure.
+pub(crate) type SharedMap<K, V> =
+    imbl::GenericHashMap<K, V, hashbrown::DefaultHashBuilder, imbl::shared_ptr::DefaultSharedPtr>;
 
 // ---------------------------------------------------------------------------
 // DictId trait
@@ -92,11 +99,10 @@ impl DictId for u64 {
 
 #[derive(Clone, Debug)]
 pub struct VecBiDict<Id: DictId> {
-    entries: Vec<Arc<str>>,
-    /// Parallel to `entries`: the commit `t` that introduced each entry,
-    /// `i64::MAX` when unknown. What [`Self::retire_seen_through`] keys on.
-    first_t: Vec<i64>,
-    reverse: HashMap<Arc<str>, Id>,
+    /// Each value and the commit `t` that introduced it, `i64::MAX` when
+    /// unknown. What [`Self::retire_seen_through`] keys on.
+    entries: Vector<(Arc<str>, i64)>,
+    reverse: SharedMap<Arc<str>, Id>,
     base_id: Id,
     next_id: Id,
 }
@@ -105,9 +111,8 @@ impl<Id: DictId> VecBiDict<Id> {
     /// Create an empty dictionary with IDs starting at `base_id`.
     pub fn new(base_id: Id) -> Self {
         Self {
-            entries: Vec::new(),
-            first_t: Vec::new(),
-            reverse: HashMap::new(),
+            entries: Vector::new(),
+            reverse: SharedMap::default(),
             base_id,
             next_id: base_id,
         }
@@ -116,13 +121,13 @@ impl<Id: DictId> VecBiDict<Id> {
     /// Reconstruct a dictionary from an ordered list of entries.
     ///
     /// Entry at index `i` gets ID = `base_id + i`. Directly populates the
-    /// entries Vec and reverse HashMap without any path-dependent lookup logic.
+    /// entries and the reverse map without any path-dependent lookup logic.
     ///
     /// This is the safe way to seed a `VecBiDict` from persisted data (e.g.,
     /// an `IndexRoot`'s inline dictionary vectors) — it guarantees ID
     /// stability regardless of insertion order.
     pub fn from_ordered_vec(base_id: Id, entries: Vec<Arc<str>>) -> Self {
-        let mut reverse = HashMap::with_capacity(entries.len());
+        let mut reverse = SharedMap::default();
         let mut next_id = base_id;
         for entry in &entries {
             reverse.insert(Arc::clone(entry), next_id);
@@ -131,8 +136,7 @@ impl<Id: DictId> VecBiDict<Id> {
                 .expect("DictId overflow in from_ordered_vec");
         }
         Self {
-            first_t: vec![i64::MAX; entries.len()],
-            entries,
+            entries: entries.into_iter().map(|entry| (entry, i64::MAX)).collect(),
             reverse,
             base_id,
             next_id,
@@ -153,12 +157,8 @@ impl<Id: DictId> VecBiDict<Id> {
     /// `t` it has been seen at, whatever order the flakes arrive in.
     pub fn assign_or_lookup_at(&mut self, value: &str, t: i64) -> Id {
         if let Some(&id) = self.reverse.get(value) {
-            if let Some(seen) = self
-                .first_t
-                .get_mut(id.to_usize().wrapping_sub(self.base_id.to_usize()))
-            {
-                *seen = (*seen).min(t);
-            }
+            let index = id.to_usize().wrapping_sub(self.base_id.to_usize());
+            note_seen(&mut self.entries, index, t);
             return id;
         }
 
@@ -168,8 +168,7 @@ impl<Id: DictId> VecBiDict<Id> {
             .expect("DictId overflow: too many entries");
 
         let interned: Arc<str> = Arc::from(value);
-        self.entries.push(Arc::clone(&interned));
-        self.first_t.push(t);
+        self.entries.push_back((Arc::clone(&interned), t));
         self.reverse.insert(interned, id);
 
         id
@@ -183,24 +182,15 @@ impl<Id: DictId> VecBiDict<Id> {
     /// were dropped.
     pub fn retire_seen_through(&mut self, t: i64, new_base: Id) -> usize {
         let before = self.entries.len();
-        let mut kept = Vec::with_capacity(before);
-        let mut kept_t = Vec::with_capacity(before);
-        for (value, first_t) in self.entries.drain(..).zip(self.first_t.drain(..)) {
-            if first_t > t {
-                kept.push(value);
-                kept_t.push(first_t);
-            }
-        }
-        self.reverse.clear();
+        self.entries.retain(|(_, seen)| *seen > t);
+        self.reverse = SharedMap::default();
         let mut id = new_base;
-        for value in &kept {
+        for (value, _) in &self.entries {
             self.reverse.insert(Arc::clone(value), id);
             id = id
                 .checked_add(Id::one())
                 .expect("DictId overflow in retire_seen_through");
         }
-        self.entries = kept;
-        self.first_t = kept_t;
         self.base_id = new_base;
         self.next_id = id;
         before - self.entries.len()
@@ -212,11 +202,11 @@ impl<Id: DictId> VecBiDict<Id> {
         self.reverse.get(value).copied()
     }
 
-    /// Forward lookup: resolve ID to value. O(1) Vec index.
+    /// Forward lookup: resolve ID to value, by index.
     #[inline]
     pub fn resolve(&self, id: Id) -> Option<&str> {
         let idx = id.to_usize().checked_sub(self.base_id.to_usize())?;
-        self.entries.get(idx).map(|s| &**s)
+        self.entries.get(idx).map(|(s, _)| &**s)
     }
 
     /// The base offset (watermark + 1, or 1 for genesis).
@@ -249,7 +239,15 @@ impl<Id: DictId> VecBiDict<Id> {
         self.entries
             .iter()
             .enumerate()
-            .map(move |(i, s)| (Id::from_usize(base + i), &**s))
+            .map(move |(i, (s, _))| (Id::from_usize(base + i), &**s))
+    }
+}
+
+/// Keep the earliest `t` the entry at `index` has been seen at. Written only
+/// when it moves: writing copies the node a clone shares.
+pub(crate) fn note_seen(entries: &mut Vector<(Arc<str>, i64)>, index: usize, t: i64) {
+    if entries.get(index).is_some_and(|(_, seen)| *seen > t) {
+        entries[index].1 = t;
     }
 }
 

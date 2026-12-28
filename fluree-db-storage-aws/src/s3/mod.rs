@@ -121,7 +121,27 @@ impl Debug for S3Storage {
     }
 }
 
+/// How long S3 may take to begin its answer before the request is made again:
+/// what AWS advises for small objects, which it answers in tens of
+/// milliseconds. A slow request is rarely slow twice.
+const FIRST_BYTE: Duration = Duration::from_secs(2);
+/// The least an upload is taken to send in a second: S3 answers one only once
+/// it has all of it.
+const UPLOAD_BYTES_PER_SECOND: u64 = 4 << 20;
+
 impl S3Storage {
+    /// The client's configuration, waiting `first_byte` for an answer to begin.
+    fn answering_within(&self, first_byte: Duration) -> aws_sdk_s3::config::Builder {
+        let timeouts = self
+            .client
+            .config()
+            .timeout_config()
+            .map_or_else(TimeoutConfig::builder, TimeoutConfig::to_builder)
+            .read_timeout(first_byte)
+            .build();
+        aws_sdk_s3::config::Builder::new().timeout_config(timeouts)
+    }
+
     /// Create a new S3 storage backend
     ///
     /// For S3 Express buckets (detected by `--x-s3` suffix), the SDK
@@ -182,13 +202,14 @@ impl S3Storage {
             s3_config_builder = s3_config_builder.retry_config(retry_config);
         }
 
-        // Apply timeout if configured
+        let mut timeouts = sdk_config
+            .timeout_config()
+            .map_or_else(TimeoutConfig::builder, TimeoutConfig::to_builder)
+            .read_timeout(FIRST_BYTE);
         if let Some(timeout_ms) = config.timeout_ms {
-            let timeout_config = TimeoutConfig::builder()
-                .operation_timeout(Duration::from_millis(timeout_ms))
-                .build();
-            s3_config_builder = s3_config_builder.timeout_config(timeout_config);
+            timeouts = timeouts.operation_timeout(Duration::from_millis(timeout_ms));
         }
+        s3_config_builder = s3_config_builder.timeout_config(timeouts.build());
 
         let client = Client::from_conf(s3_config_builder.build());
 
@@ -791,7 +812,11 @@ impl StorageWrite for S3Storage {
             .put_object()
             .bucket(&self.bucket)
             .key(&key)
-            .body(ByteStream::from(bytes.to_vec()));
+            .body(ByteStream::from(bytes.to_vec()))
+            .customize()
+            .config_override(self.answering_within(
+                FIRST_BYTE + Duration::from_secs(bytes.len() as u64 / UPLOAD_BYTES_PER_SECOND),
+            ));
 
         match tokio::time::timeout(send_timeout, request.send()).await {
             Ok(Ok(_)) => {}
@@ -1062,7 +1087,11 @@ impl S3Storage {
             .bucket(&self.bucket)
             .key(key)
             .body(ByteStream::from(bytes.to_vec()))
-            .if_none_match("*");
+            .if_none_match("*")
+            // Not made again while it may yet land: it would then read as
+            // another's.
+            .customize()
+            .config_override(self.answering_within(self.send_timeout));
 
         let result = match tokio::time::timeout(self.send_timeout, request.send()).await {
             Ok(result) => result,
@@ -1106,7 +1135,10 @@ impl S3Storage {
             .bucket(&self.bucket)
             .key(key)
             .body(ByteStream::from(bytes.to_vec()))
-            .if_match(&etag_quoted);
+            .if_match(&etag_quoted)
+            // As in `put_if_absent`.
+            .customize()
+            .config_override(self.answering_within(self.send_timeout));
 
         let result = match tokio::time::timeout(self.send_timeout, request.send()).await {
             Ok(result) => result,
