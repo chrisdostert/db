@@ -35,7 +35,7 @@ pub(crate) async fn upload_incremental_reverse_tree_async(
         entries,
         None,
         warm_cache,
-        false,
+        Update::Insert,
     )
     .await
 }
@@ -74,7 +74,7 @@ pub(crate) async fn upload_incremental_reverse_tree_async_strings(
         entries,
         Some(hashes),
         warm_cache,
-        false,
+        Update::Insert,
     )
     .await
 }
@@ -132,7 +132,7 @@ pub(crate) async fn upload_incremental_reverse_tree_async_terms(
         entries,
         None,
         warm_cache,
-        false,
+        Update::Insert,
     )
     .await
 }
@@ -157,13 +157,48 @@ pub(crate) async fn remove_from_reverse_tree_async(
         entries,
         None,
         None,
-        true,
+        Update::Remove,
     )
     .await
 }
 
-/// `remove`: take `entries`' keys out of the tree instead of inserting them.
-///
+/// `existing_refs`' tree as one layer, if it has more: `None` when it is one.
+pub(crate) async fn flatten_reverse_tree(
+    content_store: &dyn ContentStore,
+    dict: fluree_db_core::DictKind,
+    existing_refs: &DictTreeRefs,
+) -> Result<Option<UpdatedReverseTree>> {
+    let bytes = content_store
+        .get(&existing_refs.branch)
+        .await
+        .map_err(|e| IndexerError::StorageRead(format!("load reverse branch: {e}")))?;
+    let branch = fluree_db_binary_index::dict::branch::DictBranch::decode(&bytes)
+        .map_err(|e| IndexerError::StorageRead(format!("decode reverse branch: {e}")))?;
+    if branch.layer_starts.is_empty() {
+        return Ok(None);
+    }
+    upload_incremental_reverse_tree_core(
+        content_store,
+        dict,
+        existing_refs,
+        Vec::new(),
+        None,
+        None,
+        Update::Flatten,
+    )
+    .await
+    .map(Some)
+}
+
+/// What an update of a reverse tree does with the entries it is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Insert,
+    Remove,
+    /// No entries: its layers become one.
+    Flatten,
+}
+
 /// `entries` carry values; they are keyed here by the tree's own scheme, or
 /// by a new tree's when the existing one is empty. A string tree first
 /// counts the hashed values each group it would hash into already holds,
@@ -175,7 +210,7 @@ async fn upload_incremental_reverse_tree_core(
     mut entries: Vec<fluree_db_binary_index::dict::reverse_leaf::ReverseEntry>,
     hashes: Option<&StringHashes>,
     warm_cache: Option<&LeafletCache>,
-    remove: bool,
+    update: Update,
 ) -> Result<UpdatedReverseTree> {
     use fluree_db_binary_index::dict::incremental::{key_new_values, removal_keys, GroupPlan};
     use fluree_db_binary_index::dict::key_scheme::KeyScheme;
@@ -222,7 +257,7 @@ async fn upload_incremental_reverse_tree_core(
     };
     // A hashing tree keys new values by its groups as the leaves fill them
     // (`GroupPlan`), counted in the task, each new value's hash at hand.
-    let keyed = !remove && scheme.reorders();
+    let keyed = update == Update::Insert && scheme.reorders();
     let hash_of: std::collections::HashMap<
         u64,
         [u8; fluree_db_binary_index::dict::key_scheme::KEY_HASH_LEN],
@@ -233,7 +268,7 @@ async fn upload_incremental_reverse_tree_core(
             .collect(),
         _ => Default::default(),
     };
-    if remove {
+    if update == Update::Remove {
         // A value is held under one of the keys a lookup would try.
         entries = removal_keys(existing_branch.keys(), entries.into_iter().map(|e| e.key))
             .into_iter()
@@ -277,24 +312,34 @@ async fn upload_incremental_reverse_tree_core(
         }
         let existing_branch_owned = &branch;
         let mut emit = |leaf| out_tx.blocking_send(leaf).map_err(|_| stopped());
-        if remove {
-            let keys: Vec<Vec<u8>> = entries.into_iter().map(|e| e.key).collect();
-            fluree_db_binary_index::dict::incremental::remove_from_reverse_tree_into(
-                existing_branch_owned,
-                &keys,
-                format,
-                &mut fetch_leaf,
-                &mut emit,
-            )
-        } else {
-            fluree_db_binary_index::dict::incremental::update_reverse_tree_into(
+        use fluree_db_binary_index::dict::builder::DEFAULT_TARGET_LEAF_BYTES;
+        use fluree_db_binary_index::dict::incremental;
+        match update {
+            Update::Insert => incremental::update_reverse_tree_into(
                 existing_branch_owned,
                 &entries,
-                fluree_db_binary_index::dict::builder::DEFAULT_TARGET_LEAF_BYTES,
+                DEFAULT_TARGET_LEAF_BYTES,
                 format,
                 &mut fetch_leaf,
                 &mut emit,
-            )
+            ),
+            Update::Remove => {
+                let keys: Vec<Vec<u8>> = entries.into_iter().map(|e| e.key).collect();
+                incremental::remove_from_reverse_tree_into(
+                    existing_branch_owned,
+                    &keys,
+                    format,
+                    &mut fetch_leaf,
+                    &mut emit,
+                )
+            }
+            Update::Flatten => incremental::flatten_reverse_tree_into(
+                existing_branch_owned,
+                DEFAULT_TARGET_LEAF_BYTES,
+                format,
+                &mut fetch_leaf,
+                &mut emit,
+            ),
         }
     });
 

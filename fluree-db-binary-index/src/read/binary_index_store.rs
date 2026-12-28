@@ -3780,12 +3780,7 @@ impl BinaryIndexStore {
         for range in tree.key_rules().prefix_ranges(prefix.as_bytes()) {
             // An open range ends just past the tree's last key.
             let end = range.end.unwrap_or_else(|| {
-                let mut end = tree
-                    .branch()
-                    .leaves
-                    .last()
-                    .map(|leaf| leaf.last_key.clone())
-                    .unwrap_or_default();
+                let mut end = tree.branch().last_key().unwrap_or_default().to_vec();
                 end.push(0);
                 end
             });

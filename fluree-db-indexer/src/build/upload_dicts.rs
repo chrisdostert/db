@@ -499,6 +499,7 @@ impl ReverseTreeWriter {
             leaves: self.leaves,
             key_scheme: self.scheme,
             raw_groups,
+            layer_starts: Vec::new(),
         };
         let branch = content_store
             .put(self.kind, &branch.encode())
@@ -1611,7 +1612,7 @@ mod tests {
             (20, "x"),
         ] {
             let key = subject_reverse_key(ns_code, name.as_bytes());
-            let leaf_idx = branch.find_leaf(&key).unwrap();
+            let leaf_idx = branch.find_leaves(&key).next().unwrap();
             let bytes = store.get(&subjects.leaves[leaf_idx]).await.unwrap();
             let leaf = ReverseLeaf::from_bytes(&bytes).unwrap();
             assert!(leaf.is_front_coded());
