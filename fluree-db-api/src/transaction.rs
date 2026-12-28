@@ -42,12 +42,13 @@
 
 use crate::cypher_write::{self, ResolvedConditional, WritePlan};
 use crate::format::cypher_typed::CypherCell;
+use crate::graph_commit_builder::touched_triples;
 use crate::ledger_manager::{RefreshOpts, WritePath};
 use crate::tx::{RequestGovernance, SequentialStager, TransactResultRef};
 use crate::tx_builder::{is_retryable_commit_conflict, OpPlan, TransactOperation};
 use crate::{
-    ApiError, CypherParamMap, Fluree, GovernanceOptions, GraphDb, PolicyContext, Result, Tracker,
-    TrackingOptions,
+    ApiError, CypherParamMap, Fluree, GovernanceOptions, GraphDb, PolicyContext, Result,
+    TouchedTriple, Tracker, TrackingOptions,
 };
 use fluree_db_core::ContentId;
 use fluree_db_ledger::{IndexConfig, LedgerState};
@@ -395,6 +396,19 @@ impl Transaction {
             GraphDb::from_ledger_state(self.stager.state())
         };
         self.fluree.resolve_and_attach_config(view).await
+    }
+
+    /// Which triples of the default graph the staged operations assert or
+    /// retract, of the predicates `of` takes: what
+    /// [`crate::CommitBuilder::touched`] says of a commit, before it is one.
+    /// For a caller that stages what follows from them into the same commit.
+    /// One an operation asserts and a later one retracts is named, retracted.
+    /// It counts as reading the transaction, as [`Self::db`] does.
+    pub async fn touched(&mut self, of: impl Fn(&str) -> bool) -> Result<Vec<TouchedTriple>> {
+        self.read.store(true, Ordering::Relaxed);
+        self.settle().await?;
+        let namespaces = self.stager.state().snapshot.shared_namespaces();
+        touched_triples(self.stager.folded(), namespaces, of)
     }
 
     /// Commit every staged operation as one commit. Commits nothing — and

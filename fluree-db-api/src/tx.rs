@@ -213,6 +213,12 @@ impl SequentialStager {
             .expect("virtual state consumed by a final non-advancing stage")
     }
 
+    /// What the operations staged so far come to: each fact once, as the last
+    /// of them left it.
+    pub(crate) fn folded(&self) -> &[fluree_db_core::Flake] {
+        &self.folded
+    }
+
     /// Stage one transaction against the virtual state and fold its flakes.
     /// `advance: false` skips the virtual-state apply — valid only for the
     /// final operation of a run whose caller does no further probes. Returns
