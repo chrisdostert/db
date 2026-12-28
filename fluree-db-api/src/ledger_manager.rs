@@ -16,7 +16,8 @@
 //! # Thread Safety
 //!
 //! - Queries get cheap clones via `snapshot()` (brief lock, then released)
-//! - Transactions serialize via `lock_for_write()` (hold lock for stage+commit)
+//! - Transactions serialize via `lock_for_write()`, each on a copy of the state
+//!   that it swaps in when done: a read never waits for a write's storage
 //! - Manager lock is released during I/O (no blocking other ledgers)
 
 use fluree_db_core::clock::Instant;
@@ -63,22 +64,25 @@ fn monotonic_secs() -> u64 {
 }
 
 // ============================================================================
-// LedgerWriteGuard - Holds mutex for transaction duration
+// LedgerWriteGuard - the one writer of a ledger
 // ============================================================================
 
-/// Write guard that holds the ledger mutex for transaction duration
+/// The right to write a ledger, held across a transaction's stage and commit
+/// so that writes to one ledger follow each other.
 ///
-/// Transactions hold this guard across stage+commit to serialize writes
-/// to the same ledger.
+/// It works on a copy of the cached state (cheap: everything large in it is
+/// shared), and readers go on reading the cached one until [`Self::replace`]
+/// swaps the new state in. So no read waits while a write waits for storage,
+/// and a write that fails, or is dropped, leaves the cached state as it was.
 pub struct LedgerWriteGuard {
     ledger: LedgerHandle,
-    guard: tokio::sync::OwnedRwLockWriteGuard<LedgerState>,
+    state: LedgerState,
     _writer: tokio::sync::OwnedMutexGuard<()>,
     acquired: Instant,
 }
 
 impl LedgerWriteGuard {
-    /// Get the ledger whose write lock this guard holds.
+    /// Get the ledger this guard writes.
     pub fn ledger(&self) -> &LedgerHandle {
         &self.ledger
     }
@@ -86,73 +90,44 @@ impl LedgerWriteGuard {
     /// Start a new line for the state this guard is about to install, which
     /// is not a commit on the cached line (a rebase's result): an index
     /// install planned on the old line is then not made on it.
-    pub(crate) fn start_line(&mut self) {
+    pub(crate) fn start_line(&self) {
         self.ledger
             .inner
             .line
             .store(Line::fresh(), Ordering::Release);
     }
 
-    /// Get reference to current state
+    /// The ledger's current state.
     pub fn state(&self) -> &LedgerState {
-        &self.guard
+        &self.state
     }
 
-    /// How long this guard has held the ledger's write lock.
+    /// How long this guard has been held.
     pub fn held_for(&self) -> Duration {
         self.acquired.elapsed()
     }
 
     /// Clone current state for passing to stage (which consumes by value)
     pub fn clone_state(&self) -> LedgerState {
-        self.guard.clone()
+        self.state.clone()
     }
 
-    /// Clone current state to stage a transaction on, after the tiered
-    /// compaction a query [`LedgerHandle::snapshot`] runs. Staging reads
-    /// novelty — a DELETE's WHERE, an upsert's prior values — and each read
-    /// searches every segment, so a writer that never queries would stage
-    /// against one segment per commit since the last index.
-    pub fn clone_state_for_staging(&mut self) -> LedgerState {
+    /// Swap `new_state` in as the ledger's state, after a successful write,
+    /// its novelty's full size classes merged first: every read and the next
+    /// staging search each segment, and none of them waits for the merge.
+    pub fn replace(&mut self, mut new_state: LedgerState) {
         let tier_width = self.ledger.inner.tier_width.load(Ordering::Relaxed);
-        compact_novelty(&mut self.guard, tier_width, "staging");
-        self.guard.clone()
-    }
-
-    /// Get mutable reference to current state for in-place updates
-    pub fn state_mut(&mut self) -> &mut LedgerState {
-        &mut self.guard
-    }
-
-    /// Replace state with new state after successful commit
-    pub fn replace(&mut self, new_state: LedgerState) {
-        *self.guard = new_state;
-    }
-}
-
-/// Holds a ledger's writers off while its state stays readable; see
-/// [`LedgerHandle::exclude_writers`].
-pub struct WriterExclusion {
-    ledger: LedgerHandle,
-    writer: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl WriterExclusion {
-    /// Take the state lock as well, to install a new state.
-    pub async fn lock_state(self) -> LedgerWriteGuard {
-        LedgerWriteGuard {
-            guard: Arc::clone(&self.ledger.inner.state).write_owned().await,
-            ledger: self.ledger,
-            _writer: self.writer,
-            acquired: Instant::now(),
-        }
+        compact_novelty(&mut new_state, tier_width);
+        self.state = new_state.clone();
+        // Bound first: what it frees is freed with the lock released.
+        let _replaced = std::mem::replace(&mut *self.ledger.inner.state.write(), new_state);
     }
 }
 
 /// Merge `state`'s full novelty size classes: bounded, incremental merges that
 /// keep segment fan-out logarithmic in the commits since the index. Does
 /// nothing unless a class is full or `tier_width < 2`.
-fn compact_novelty(state: &mut LedgerState, tier_width: usize, trigger: &'static str) {
+fn compact_novelty(state: &mut LedgerState, tier_width: usize) {
     if tier_width < 2 || !state.novelty.needs_tier_compaction(tier_width) {
         return;
     }
@@ -164,7 +139,6 @@ fn compact_novelty(state: &mut LedgerState, tier_width: usize, trigger: &'static
         pre_max_segments = pre,
         post_max_segments = state.novelty.max_segment_count(),
         tier_width,
-        trigger,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "novelty tier compaction"
     );
@@ -291,55 +265,39 @@ async fn warn_if_shapes_unenforced(
 ///
 /// `writer` is taken before `state`, and only by writers.
 ///
-/// `config_cache` has its own lock and is never held while acquiring `state`;
-/// `reload`'s swap takes it briefly *while holding* `state`, so the one
-/// permitted order is `state` → `config_cache`, never the reverse.
+/// `config_cache` has its own lock and is never held while acquiring `state`
+/// or `writer`; a reload takes it as the writer.
 struct LedgerHandleInner {
-    /// Guards all access to the ledger state. A `RwLock` so concurrent reads
-    /// (every query takes a brief shared `read()` to clone a cheap, Arc-backed
-    /// snapshot) run in parallel instead of serializing; transactions take an
-    /// exclusive `write()` for the stage+commit duration.
-    ///
-    /// Wrapped in an `Arc` so a [`LedgerWriteGuard`] can hold an
-    /// `OwnedRwLockWriteGuard` and live independently of any handle reference —
-    /// callers don't have to keep a borrow of the handle alive to use the
-    /// guard.
-    state: Arc<RwLock<LedgerState>>,
-    /// Held by whoever writes the ledger. A transaction holds it with
-    /// `state`; an operation that builds a new head outside the transaction
-    /// path holds it alone until it installs that head, so queries go on
-    /// reading `state` meanwhile ([`LedgerHandle::exclude_writers`]).
+    /// The state every read is answered from. The lock is held only to clone
+    /// it or to swap another in, never across an `.await`. Changed by whoever
+    /// holds `writer`; what a reader may write (merged novelty segments, a
+    /// class union read again) changes nothing it means, so a write that
+    /// swaps in a state without it loses nothing.
+    state: parking_lot::RwLock<LedgerState>,
+    /// Held by whoever writes the ledger ([`LedgerHandle::lock_for_write`]).
     writer: Arc<tokio::sync::Mutex<()>>,
     /// Held by [`LedgerManager::notify`] from its plan to its last apply, so a
     /// reader behind the head watermark waits for the catch-up in flight
     /// rather than starting another ([`LedgerManager::get_or_load`]). Taken
-    /// before `state`, and never while holding `entries`.
+    /// before `writer`, and never while holding `entries`.
     catch_up: tokio::sync::Mutex<()>,
     /// Ledger ID (e.g., "mydb:main")
     ledger_id: LedgerId,
     /// Last access time (monotonic secs since process start)
     last_access: AtomicU64,
-    /// Binary columnar index store (v2 only).
-    ///
-    /// Always coherent with `state.snapshot.range_provider` — writers hold
-    /// the `state` lock while updating this.
-    binary_store: RwLock<Option<Arc<BinaryIndexStore>>>,
-    /// Read-side tiered-compaction trigger (tier width). When a query snapshot is
-    /// taken, if any graph has a full size class (>= this many same-class
-    /// segments) novelty is tier-compacted first — bounded incremental merges
-    /// that cap read fan-out without a full rewrite. `0`/`1` disables. Policy:
-    /// query nodes and long-lived servers keep the default; a latency-sensitive
-    /// transactor can disable it. Lock-held staging compacts too
-    /// ([`LedgerWriteGuard::clone_state_for_staging`]): a transaction's reads
-    /// fan out across segments as a query's do.
+    /// How many same-class novelty segments a graph may hold before a write
+    /// merges them, as it swaps its state in
+    /// ([`LedgerWriteGuard::replace`]): bounded incremental merges that cap
+    /// what a read searches without a full rewrite. `0`/`1` disables, for a
+    /// latency-sensitive transactor.
     tier_width: AtomicUsize,
     /// Resolved-config cache, invalidated by the novelty config-write marker.
     /// Independent of `state` (see the lock-ordering note above).
     config_cache: RwLock<ConfigCacheEntry>,
     /// The subjects the most recent commits touched, so a stage computed
     /// against an earlier state can be re-based instead of redone (see
-    /// [`RecentCommits`]). Written and read only under the `state` write
-    /// lock; the mutex just satisfies the borrow checker.
+    /// [`RecentCommits`]). Written and read only by the `writer`; the mutex
+    /// just satisfies the borrow checker.
     recent_commits: parking_lot::Mutex<RecentCommits>,
     /// `t` of the last commit this handle installed through its own commit
     /// path, so the publish listener can tell its own commits from others'
@@ -356,9 +314,8 @@ struct LedgerHandleInner {
     /// staging and before taking the lock (see
     /// [`LedgerHandle::gate_next_optimistic_stage_for_test`]).
     stage_gate: parking_lot::Mutex<Option<StageGate>>,
-    /// Test hook: the next [`LedgerHandle::exclude_writers`] parks here once
-    /// it holds the writers (see
-    /// [`LedgerHandle::gate_next_writer_exclusion_for_test`]).
+    /// Test hook: the next graph import parks here once it holds the writers
+    /// (see [`LedgerHandle::gate_next_writer_exclusion_for_test`]).
     exclusion_gate: parking_lot::Mutex<Option<StageGate>>,
     /// The root a build in this process is about to publish, by its id, for
     /// the install of that root ([`LedgerManager::offer_index`]).
@@ -496,19 +453,14 @@ pub(crate) enum WritePath {
 
 impl LedgerHandle {
     /// Create a new handle wrapping ledger state
-    pub fn new(
-        ledger_id: LedgerId,
-        state: LedgerState,
-        binary_store: Option<Arc<BinaryIndexStore>>,
-    ) -> Self {
+    pub fn new(ledger_id: LedgerId, state: LedgerState) -> Self {
         Self {
             inner: Arc::new(LedgerHandleInner {
-                state: Arc::new(RwLock::new(state)),
+                state: parking_lot::RwLock::new(state),
                 writer: Arc::new(tokio::sync::Mutex::new(())),
                 catch_up: tokio::sync::Mutex::new(()),
                 ledger_id,
                 last_access: AtomicU64::new(monotonic_secs()),
-                binary_store: RwLock::new(binary_store),
                 tier_width: AtomicUsize::new(fluree_db_novelty::DEFAULT_TIER_WIDTH),
                 config_cache: RwLock::new(ConfigCacheEntry::default()),
                 recent_commits: parking_lot::Mutex::new(RecentCommits::default()),
@@ -596,8 +548,8 @@ impl LedgerHandle {
         self.inner.stage_gate.lock().take()
     }
 
-    /// Park the next [`Self::exclude_writers`] on this handle once it holds
-    /// the writers, so a test can read the ledger meanwhile. Same channels and
+    /// Park the next graph import into this ledger once it holds the writers,
+    /// so a test can read the ledger meanwhile. Same channels and
     /// one-shot use as [`Self::gate_next_optimistic_stage_for_test`].
     #[doc(hidden)]
     pub fn gate_next_writer_exclusion_for_test(
@@ -613,6 +565,10 @@ impl LedgerHandle {
             release: release_rx,
         });
         (parked_rx, release_tx)
+    }
+
+    pub(crate) fn take_exclusion_gate(&self) -> Option<StageGate> {
+        self.inner.exclusion_gate.lock().take()
     }
 
     /// How writes through this handle reached their commits so far.
@@ -711,55 +667,17 @@ impl LedgerHandle {
     /// Drop the resolved-config entry so the next read re-resolves.
     ///
     /// Needed by out-of-band state swaps (`LedgerManager::reload`): the marker
-    /// only protects against staleness it can *see* advance. A reader that
-    /// raced the unwind gap of a detached commit (see `DetachedCacheSlot`)
-    /// can have resolved config against the empty placeholder and cached it
-    /// under `config_write_t = 0` — and a reloaded state whose config graph
-    /// was last written at or below `index_t` legitimately carries marker `0`
-    /// too, so that entry would *hit*, silently serving "no config" for a
-    /// configured ledger until the next config write. Clearing at the swap
-    /// point closes it (all but a resolve still in flight across the swap,
-    /// whose put can land after this clear — reaching even that needs a panic
-    /// plus two racing windows).
+    /// only protects against staleness it can *see* advance, and the state
+    /// swapped in may be of another line whose marker is the same.
     pub(crate) async fn config_cache_clear(&self) {
         let mut entry = self.inner.config_cache.write().await;
         *entry = ConfigCacheEntry::default();
     }
 
-    /// Set the novelty tier width that query snapshots and lock-held staging
-    /// compact to (`0`/`1` disables compaction). Policy hook: long-lived
-    /// servers / query nodes keep the default; a latency-sensitive transactor
-    /// can disable it.
+    /// Set the novelty tier width writes compact to (`0`/`1` disables
+    /// compaction, for a latency-sensitive transactor).
     pub fn set_tier_width(&self, tier_width: usize) {
         self.inner.tier_width.store(tier_width, Ordering::Relaxed);
-    }
-
-    /// Read-side tiered-compaction trigger. If any graph has a full size class,
-    /// run bounded incremental merges (under the write lock) before serving so
-    /// this and subsequent reads avoid segment fan-out — no full rewrite, no
-    /// growing cliff. Idempotent and amortized over the request. Common case (no
-    /// full class) only pays a brief shared read-lock check.
-    async fn compact_if_needed(&self) {
-        let tier_width = self.inner.tier_width.load(Ordering::Relaxed);
-        if tier_width < 2 {
-            return;
-        }
-        // Cheap shared-lock check first; escalate to the write lock only when
-        // there is real work, so the steady state never serializes queries.
-        let needs = {
-            self.inner
-                .state
-                .read()
-                .await
-                .novelty
-                .needs_tier_compaction(tier_width)
-        };
-        if !needs {
-            return;
-        }
-        let mut state = self.inner.state.write().await;
-        // Re-checked inside: another query may have compacted between the locks.
-        compact_novelty(&mut state, tier_width, "snapshot");
     }
 
     /// Create an ephemeral handle (for when caching is disabled)
@@ -767,14 +685,12 @@ impl LedgerHandle {
     /// This is functionally identical to `new()`, but the naming clarifies
     /// that this handle is NOT cached and each call creates a fresh load.
     pub fn ephemeral(ledger_id: LedgerId, state: LedgerState) -> Self {
-        Self::new(ledger_id, state, None)
+        Self::new(ledger_id, state)
     }
 
-    /// A clone of the cached state, taken under a brief read lock. Mid-commit
-    /// repairs can leave a genesis placeholder showing for a moment, so a
-    /// caller checks the head it gets.
+    /// A clone of the cached state.
     pub async fn clone_state(&self) -> LedgerState {
-        self.inner.state.read().await.clone()
+        self.inner.state.read().clone()
     }
 
     /// Get read-only snapshot for queries (brief lock, clone, release)
@@ -783,23 +699,16 @@ impl LedgerHandle {
     /// The snapshot is a cheap clone; the lock is released immediately after.
     pub async fn snapshot(&self) -> LedgerView {
         self.touch();
-        self.compact_if_needed().await;
-        let mut state = self.inner.state.read().await;
-        if state.snapshot.needs_class_union() {
-            let missing = Arc::clone(&state.snapshot);
-            drop(state);
-            self.fill_missing_class_union(&missing).await;
-            state = self.inner.state.read().await;
+        let mut view = LedgerView::from_state(&self.inner.state.read());
+        if view.snapshot.needs_class_union() {
+            self.fill_missing_class_union(&view.snapshot).await;
+            view = LedgerView::from_state(&self.inner.state.read());
         }
-        let binary_store = self.inner.binary_store.read().await.clone();
-        let mut snap = LedgerView::from_state(&state);
-        snap.binary_store = binary_store;
         debug_assert!(
-            snap.snapshot.range_provider.is_some() == snap.binary_store.is_some(),
+            view.snapshot.range_provider.is_some() == view.binary_store.is_some(),
             "range_provider and binary_store must be coherent"
         );
-        snap
-        // Locks released here
+        view
     }
 
     /// Read again the class union `snapshot`, the cached head's, is missing:
@@ -809,70 +718,44 @@ impl LedgerHandle {
         let Some(union) = snapshot.read_class_union().await else {
             return;
         };
-        let mut state = self.inner.state.write().await;
+        let mut state = self.inner.state.write();
         if state.snapshot.index_root_id() == snapshot.index_root_id() {
             Arc::make_mut(&mut state.snapshot).fill_class_union(union);
         }
     }
 
     /// The cached head's graph names, for resolving a request's dataset
-    /// references ahead of its query: no [`LedgerView`] is built, and the
-    /// read-side compaction check [`snapshot`](Self::snapshot) runs, which
-    /// visits every graph in novelty, is left to the query's own load.
+    /// references ahead of its query: no [`LedgerView`] is built.
     pub async fn graph_names(&self) -> GraphNames {
         self.touch();
-        let state = self.inner.state.read().await;
-        let binary_store = self.inner.binary_store.read().await.clone();
+        let state = self.inner.state.read();
         GraphNames {
             snapshot: Arc::clone(&state.snapshot),
-            binary_store,
+            binary_store: crate::ledger_view::index_store_of(&state),
         }
-        // Locks released here
     }
 
-    /// Acquire exclusive access for transaction (hold lock for stage+commit)
+    /// Become the ledger's one writer, after the writes before it. Readers go
+    /// on reading the current state until the guard swaps a new one in.
     pub async fn lock_for_write(&self) -> LedgerWriteGuard {
         self.touch();
         let writer = Arc::clone(&self.inner.writer).lock_owned().await;
         LedgerWriteGuard {
             ledger: self.clone(),
-            guard: Arc::clone(&self.inner.state).write_owned().await,
+            state: self.inner.state.read().clone(),
             _writer: writer,
             acquired: Instant::now(),
         }
     }
 
-    /// Hold off this ledger's writers without blocking its readers:
-    /// transactions wait, queries go on against the current state. For an
-    /// operation that builds a new head outside the transaction path and
-    /// installs it at the end ([`WriterExclusion::lock_state`]).
-    pub async fn exclude_writers(&self) -> WriterExclusion {
-        self.touch();
-        let writer = Arc::clone(&self.inner.writer).lock_owned().await;
-        let gate = self.inner.exclusion_gate.lock().take();
-        if let Some(gate) = gate {
-            gate.park().await;
+    /// Let the write in flight finish if the state lacks commit `t`. A commit
+    /// publishes its head before it swaps its state in, so a caller that has
+    /// seen the head waits for that swap rather than read the commit back
+    /// from storage.
+    async fn settle(&self, t: i64) {
+        if self.inner.state.read().t() < t {
+            drop(self.inner.writer.lock().await);
         }
-        WriterExclusion {
-            ledger: self.clone(),
-            writer,
-        }
-    }
-
-    /// Keep the out-of-band cached binary store coherent with the current state.
-    ///
-    /// Call this while holding the state lock, **before** `guard.replace()`,
-    /// passing `&new_state`. This ensures the binary_store is updated before
-    /// the new state becomes visible to concurrent readers via `snapshot()`,
-    /// preventing a TOCTOU window where a reader could observe the new state
-    /// paired with the old binary_store.
-    pub async fn sync_binary_store_from_state(&self, state: &LedgerState) {
-        let binary_store = state.binary_store.as_ref().and_then(|te| {
-            std::sync::Arc::clone(&te.0)
-                .downcast::<BinaryIndexStore>()
-                .ok()
-        });
-        *self.inner.binary_store.write().await = binary_store;
     }
 
     /// Update last access time
@@ -899,7 +782,7 @@ impl LedgerHandle {
 
     /// Check if currently locked (for eviction - skip if in use)
     pub fn is_locked(&self) -> bool {
-        self.inner.writer.try_lock().is_err() || self.inner.state.try_write().is_err()
+        self.inner.writer.try_lock().is_err()
     }
 
     /// Get current index_t (brief lock to read)
@@ -907,7 +790,7 @@ impl LedgerHandle {
     /// This returns the indexed DB's t value, NOT including novelty.
     /// For freshness checking against remote watermarks, use this method.
     pub async fn index_t(&self) -> i64 {
-        let state = self.inner.state.read().await;
+        let state = self.inner.state.read();
         state.index_t()
     }
 
@@ -916,7 +799,7 @@ impl LedgerHandle {
     /// This returns the ledger's current t including any unindexed novelty.
     /// Use this for comparing against nameservice commit_t to detect staleness.
     pub async fn t(&self) -> i64 {
-        let state = self.inner.state.read().await;
+        let state = self.inner.state.read();
         state.t()
     }
 
@@ -924,20 +807,20 @@ impl LedgerHandle {
     ///
     /// Returns the `t` and installed index needed for UpdatePlan::plan()
     pub async fn state_metrics(&self) -> (i64, InstalledIndex) {
-        let state = self.inner.state.read().await;
+        let state = self.inner.state.read();
         (state.t(), state.installed_index())
     }
 
     /// The bits of the instance the cached state belongs to; see
     /// [`LedgerState::instance_bits`].
     pub async fn instance_bits(&self) -> u128 {
-        self.inner.state.read().await.instance_bits()
+        self.inner.state.read().instance_bits()
     }
 
     /// Whether `record` belongs to another activation than the cached state;
     /// see [`other_activation`].
     pub async fn is_other_activation(&self, record: &NsRecord) -> bool {
-        let state = self.inner.state.read().await;
+        let state = self.inner.state.read();
         other_activation(state.ns_record.as_ref(), record)
     }
 
@@ -946,7 +829,7 @@ impl LedgerHandle {
     /// [`InstalledIndex::is_replaced_by`]).
     pub async fn check_freshness(&self, remote: &RemoteWatermark) -> FreshnessCheck {
         let (local, instance) = {
-            let state = self.inner.state.read().await;
+            let state = self.inner.state.read();
             let instance = state.ns_record.as_ref().and_then(NsRecord::instance);
             (state.installed_index(), instance)
         };
@@ -970,13 +853,11 @@ impl LedgerHandle {
     /// Apply a v2 binary index root to this handle. At the installed index
     /// time the caller must confirm an unfamiliar root against the nameservice.
     ///
-    /// All I/O (root read, BinaryIndexStore load) happens outside any lock.
-    /// The state lock is held while the snapshot is applied — novelty trim
-    /// and runtime-dict reseed scale with accumulated novelty, so this is
-    /// not a constant-time swap; see the `index_install_wait` /
-    /// `index_install_lock` spans — and both `state` and `binary_store` are
-    /// swapped under it, ensuring coherence between `db.range_provider` and
-    /// `binary_store` (lock ordering: state → binary_store).
+    /// All I/O (root read, BinaryIndexStore load) happens before it becomes
+    /// the ledger's writer. The snapshot is applied to the writer's copy —
+    /// novelty trim and runtime-dict reseed scale with accumulated novelty;
+    /// see the `index_install_wait` / `index_install_lock` spans — which is
+    /// then swapped in, so reads go on meanwhile.
     ///
     /// `cs` MUST be branch-aware for branched ledgers (built via
     /// [`fluree_db_nameservice::branched_content_store_for_record`]) so the
@@ -1049,9 +930,8 @@ impl LedgerHandle {
 
         // The store this publish replaces: an incremental root shares nearly
         // all of its artifacts with it, and the load carries those over by
-        // content id instead of reopening them. A brief read of the store
-        // slot alone (no `state` lock held) cannot invert the lock order.
-        let prev_store = self.inner.binary_store.read().await.clone();
+        // content id instead of reopening them.
+        let prev_store = crate::ledger_view::index_store_of(&self.inner.state.read());
         let mut store = BinaryIndexStore::load_from_root_v6_reusing(
             Arc::clone(&cs),
             &root,
@@ -1105,43 +985,41 @@ impl LedgerHandle {
             std::collections::HashSet::new();
         if store.class_tables_in_store() {
             let dropped = {
-                let head = self.inner.state.read().await;
+                let head = self.inner.state.read();
                 dropped_after_index(&db.graph_registry, &head.snapshot.graph_registry, index_t)
             };
             read_drops.extend(dropped.iter().copied());
             db.read_class_tables(&dropped).await;
         }
 
-        // Exclusive lock: apply snapshot (trims novelty, rebuilds dict_novelty),
-        // then wire up range_provider with the correct dict_novelty.
-        // Lock ordering: state → binary_store (same as snapshot()).
+        // Become the writer: apply the snapshot (trims novelty, rebuilds
+        // dict_novelty), then wire up range_provider with the correct
+        // dict_novelty.
         //
         // Wait and hold are bracketed by separate spans so each aggregates
-        // independently: a long `index_install_wait` is contention on the
-        // state lock (points at backpressure or install batching), while a
-        // long `index_install_lock` is the guarded work itself — the two
-        // novelty walks inside (apply_loaded_db, reseed_runtime_small_dicts)
-        // scale with accumulated novelty, so this is not a constant-time
-        // swap. No event fires inside the lock: under a default `fmt`
-        // subscriber, span lifecycle is in-memory bookkeeping rather than a
-        // formatted write to a shared writer.
+        // independently: a long `index_install_wait` is contention with other
+        // writers (points at backpressure or install batching), while a long
+        // `index_install_lock` is the work itself — the two novelty walks
+        // inside (apply_loaded_db, reseed_runtime_small_dicts) scale with
+        // accumulated novelty.
         let load_us = load_started.elapsed().as_micros() as u64;
         let wait_started = Instant::now();
-        let state_guard = loop {
+        let mut writer = loop {
             let guard = self
-                .inner
-                .state
-                .write()
+                .lock_for_write()
                 .instrument(tracing::debug_span!("index_install_wait"))
                 .await;
             if !store.class_tables_in_store() {
                 break guard;
             }
-            let unread: Vec<fluree_db_core::GraphId> =
-                dropped_after_index(&db.graph_registry, &guard.snapshot.graph_registry, index_t)
-                    .into_iter()
-                    .filter(|g_id| read_drops.insert(*g_id))
-                    .collect();
+            let unread: Vec<fluree_db_core::GraphId> = dropped_after_index(
+                &db.graph_registry,
+                &guard.state().snapshot.graph_registry,
+                index_t,
+            )
+            .into_iter()
+            .filter(|g_id| read_drops.insert(*g_id))
+            .collect();
             if unread.is_empty() {
                 break guard;
             }
@@ -1160,7 +1038,7 @@ impl LedgerHandle {
             return Ok(false);
         }
         let install = async move {
-            let mut state = state_guard;
+            let mut state = writer.clone_state();
             let novelty_flakes_before = state.novelty.len();
 
             // apply_loaded_db: validates, trims novelty, retires the
@@ -1216,11 +1094,15 @@ impl LedgerHandle {
 
             let te_store: Arc<dyn std::any::Any + Send + Sync> = arc_store.clone();
             state.binary_store = Some(TypeErasedStore(te_store));
-            *self.inner.binary_store.write().await = Some(arc_store);
             // An index that keeps big integers' subtypes, replacing an earlier
             // release's, changes what the commits staged by value still in
             // novelty retract.
             fluree_db_transact::resolve_by_value_retractions(&mut state).await?;
+            // Freeing the flakes the trim dropped, often most of novelty, is
+            // the costliest part of an install when no reader holds them.
+            let trimmed = Arc::clone(&writer.state().novelty);
+            writer.replace(state.clone());
+            fluree_db_ledger::drop_off_thread(trimmed);
             tracing::debug!(
                 target: "fluree::write_path",
                 ledger = ledger_id,
@@ -1830,7 +1712,7 @@ async fn attach_binary_store_only(
     snap.range_provider = Some(Arc::new(provider));
 
     // Also attach the type-erased store to the state so transaction staging
-    // (which clones LedgerState under the write lock) can construct
+    // (which clones LedgerState) can construct
     // graph-scoped BinaryRangeProviders (needed for named-graph upsert deletions).
     let te_store: Arc<dyn std::any::Any + Send + Sync> = arc_store.clone();
     state.binary_store = Some(TypeErasedStore(te_store));
@@ -2279,7 +2161,10 @@ impl LedgerManager {
     /// construction.
     async fn holds(handle: &LedgerHandle, target: Option<i64>) -> bool {
         match target {
-            Some(target) => handle.t().await >= target,
+            Some(target) => {
+                handle.settle(target).await;
+                handle.t().await >= target
+            }
             None => true,
         }
     }
@@ -2318,14 +2203,13 @@ impl LedgerManager {
     /// Clone out a `Ready` handle, releasing the `entries` guard before
     /// returning.
     ///
-    /// Every caller that goes on to touch the handle's `state` lock must
-    /// come through here. Holding `entries` across a `state` acquisition
-    /// is the one ordering this file forbids: a transaction holds
-    /// `state` for its whole commit, so a reader parked behind it while
-    /// still holding `entries` blocks the next `entries.write()` — a
-    /// cold load of any ledger — and, because the lock is write-fair,
-    /// every `entries.read()` after that. The manager wedges for the
-    /// duration of an unrelated write.
+    /// Every caller that goes on to wait on the handle must come through
+    /// here. Holding `entries` while waiting for a ledger's `writer` is the
+    /// one ordering this file forbids: a transaction holds that for its
+    /// whole commit, so a caller parked behind it while still holding
+    /// `entries` blocks the next `entries.write()` — a cold load of any
+    /// ledger — and, because the lock is write-fair, every `entries.read()`
+    /// after that. The manager wedges for the duration of an unrelated write.
     async fn ready_handle(&self, ledger_id: &LedgerId) -> Option<LedgerHandle> {
         let canonical_alias = ledger_id.clone();
         let entries = self.entries.read().await;
@@ -2356,6 +2240,7 @@ impl LedgerManager {
     /// published is in the state.
     pub(crate) async fn held_as_of(&self, record: &NsRecord) -> Option<(LedgerHandle, LedgerView)> {
         let handle = self.get_loaded_handle(&record.ledger_id).await?;
+        handle.settle(record.commit_t).await;
         let view = handle.snapshot().await;
         // A ledger dropped and created again under its name is another one.
         let held = !other_activation(view.ns_record.as_ref(), record) && view.t >= record.commit_t;
@@ -2572,7 +2457,7 @@ impl LedgerManager {
                 )
                 .await
                 {
-                    Ok(binary_store) => Ok((state, binary_store)),
+                    Ok(_) => Ok(state),
                     Err(e) => {
                         tracing::warn!(
                             ledger_id = %ledger_id,
@@ -2587,11 +2472,11 @@ impl LedgerManager {
             Err(e) => Err(e),
         };
         let publish = match publish {
-            Ok((state, binary_store)) => {
+            Ok(state) => {
                 tracing::debug!(alias = %canonical_alias, "ledger.load.binary_store.done");
                 #[cfg(feature = "shacl")]
                 let loaded_config = warn_if_shapes_unenforced(&state).await;
-                let handle = LedgerHandle::new(canonical_alias.clone(), state, binary_store);
+                let handle = LedgerHandle::new(canonical_alias.clone(), state);
                 #[cfg(feature = "shacl")]
                 if let Some((key, config)) = loaded_config {
                     handle.config_cache_put(key, config).await;
@@ -2770,7 +2655,7 @@ impl LedgerManager {
         &self,
         ledger_id: &LedgerId,
         handle: &LedgerHandle,
-    ) -> Result<(LedgerState, Option<Arc<BinaryIndexStore>>)> {
+    ) -> Result<LedgerState> {
         let (mut state, root) = LedgerState::load_decoding_root(
             &self.nameservice_mode,
             ledger_id,
@@ -2778,8 +2663,8 @@ impl LedgerManager {
             decode_index_root,
         )
         .await?;
-        let prev_store = handle.inner.binary_store.read().await.clone();
-        let store = load_and_attach_binary_store(
+        let prev_store = crate::ledger_view::index_store_of(&handle.inner.state.read());
+        load_and_attach_binary_store(
             &self.backend,
             self.nameservice_mode.reader(),
             &mut state,
@@ -2788,7 +2673,7 @@ impl LedgerManager {
             root,
         )
         .await?;
-        Ok((state, store))
+        Ok(state)
     }
 
     async fn reload_installing(&self, ledger_id: &LedgerId, install: Install) -> Result<()> {
@@ -2888,15 +2773,12 @@ impl LedgerManager {
         let mut confirmed_behind: Option<u64> = None;
         let result = loop {
             let (index_before_load, seq_before_load) = {
-                let state = handle.inner.state.read().await;
+                let state = handle.inner.state.read();
                 (state.head_index_id.clone(), state.installed_index().seq)
             };
-            let (new_state, new_binary_store) = match self.load_for_reload(ledger_id, &handle).await
-            {
+            let new_state = match self.load_for_reload(ledger_id, &handle).await {
                 Ok(loaded) => loaded,
-                Err(error)
-                    if handle.inner.state.read().await.head_index_id != index_before_load =>
-                {
+                Err(error) if handle.inner.state.read().head_index_id != index_before_load => {
                     // The load can fail if GC collected the superseded root.
                     tracing::debug!(
                         %ledger_id,
@@ -2915,11 +2797,6 @@ impl LedgerManager {
                 }
             };
 
-            // Brief coherent swap. Lock order: state -> binary_store;
-            // acquire both before mutating so there is no `.await`
-            // between the two assignments (no incoherent
-            // state/binary_store window on cancellation, and readers
-            // blocked on `state` never observe a half-applied swap).
             let mut write_guard = handle.lock_for_write().await;
             let cached = write_guard.state();
             let replaced = new_state
@@ -2988,18 +2865,11 @@ impl LedgerManager {
                 || (moved_back && confirmed_behind == Some(loaded_seq))
                 || new_state.t() >= cached.t()
             {
-                let mut bs_guard = handle.inner.binary_store.write().await;
                 write_guard.replace(new_state);
-                handle.inner.line.store(Line::fresh(), Ordering::Release);
-                *bs_guard = new_binary_store;
-                // Out-of-band swap: any resolved-config entry may
-                // have been cached against a state this swap just
-                // replaced — including a detached-commit
-                // placeholder whose marker (0) a reloaded state
-                // can legitimately share. See `config_cache_clear`.
-                // Taking the config lock while holding `state` is
-                // safe: no path acquires `state` while holding the
-                // config lock.
+                write_guard.start_line();
+                // Out-of-band swap: a resolved-config entry may have been
+                // cached from a state of another line. See
+                // `config_cache_clear`.
                 handle.config_cache_clear().await;
             } else {
                 // A concurrent commit advanced the in-memory state
@@ -3352,7 +3222,7 @@ struct CachedHead {
 
 impl CachedHead {
     async fn of(handle: &LedgerHandle) -> Self {
-        let state = handle.inner.state.read().await;
+        let state = handle.inner.state.read();
         Self {
             t: state.t(),
             head: state.head_commit_id.clone(),
@@ -3502,11 +3372,15 @@ impl LedgerManager {
                     }
                 },
             };
-            let state = handle.inner.state.read().await;
-            let local_t = state.t();
-            let local_index = state.installed_index();
-            let other_activation = other_activation(state.ns_record.as_ref(), &record);
-            drop(state);
+            handle.settle(record.commit_t).await;
+            let (local_t, local_index, other_activation) = {
+                let state = handle.inner.state.read();
+                (
+                    state.t(),
+                    state.installed_index(),
+                    other_activation(state.ns_record.as_ref(), &record),
+                )
+            };
             // A lower revision naming another head at a later `t` is the one
             // case revisions cannot order: it predates a reset, or the
             // branch's count went back (an earlier writer, a restored
@@ -3520,12 +3394,10 @@ impl LedgerManager {
                 continue;
             }
             if unordered && !other_activation {
-                handle
-                    .inner
-                    .state
-                    .write()
-                    .await
-                    .forget_index_revision(local_index.id.as_ref());
+                let mut writer = handle.lock_for_write().await;
+                let mut state = writer.clone_state();
+                state.forget_index_revision(local_index.id.as_ref());
+                writer.replace(state);
                 continue;
             }
             // A prefetched head at this t can predate several replacements.
@@ -3564,12 +3436,10 @@ impl LedgerManager {
                 && record.index_seq > local_index.seq
                 && record.index_head_id == local_index.id
             {
-                handle
-                    .inner
-                    .state
-                    .write()
-                    .await
-                    .note_index_revision(record.index_head_id.as_ref(), record.index_seq);
+                let mut writer = handle.lock_for_write().await;
+                let mut state = writer.clone_state();
+                state.note_index_revision(record.index_head_id.as_ref(), record.index_seq);
+                writer.replace(state);
             }
             break (record, local_t, plan);
         };
@@ -3735,8 +3605,9 @@ impl LedgerManager {
                     Arc<fluree_db_core::dict_novelty::DictNovelty>,
                 )>;
 
-                // Apply commits under write lock (brief — all sync).
-                // Re-check state.t() under lock to guard against concurrent updates.
+                // Apply the commits as the ledger's writer, to a copy that is
+                // swapped in once all have gone in.
+                // Re-check state.t() to guard against concurrent updates.
                 {
                     let mut write_guard = handle.lock_for_write().await;
                     let current_t = write_guard.state().t();
@@ -3794,14 +3665,8 @@ impl LedgerManager {
                             return Ok(NotifyResult::Reloaded);
                         }
                     }
-                    // Detach the range provider before the commit loop. A
-                    // BinaryRangeProvider owns Arc clones of dict_novelty /
-                    // runtime_small_dicts; while attached, each `apply_single_commit`'s
-                    // `Arc::make_mut` on those dicts sees strong_count >= 2 and
-                    // deep-clones the (growing) dictionaries every commit — the
-                    // O(accumulated-novelty) cost that returns right after the first
-                    // reindex. Capture its store first so we can rebuild the provider
-                    // with the updated dicts afterward.
+                    // The provider reads the dictionaries the commits extend:
+                    // take its store, to build it again over the extended ones.
                     let provider_store = write_guard
                         .state()
                         .snapshot
@@ -3809,20 +3674,11 @@ impl LedgerManager {
                         .as_ref()
                         .and_then(|rp| rp.as_any().downcast_ref::<BinaryRangeProvider>())
                         .map(|brp| Arc::clone(brp.store()));
-                    if provider_store.is_some() {
-                        Arc::make_mut(&mut write_guard.state_mut().snapshot).range_provider = None;
-                    }
+                    let mut state = write_guard.clone_state();
 
-                    // Apply commits, capturing the first error instead of `?`-ing
-                    // straight out: the provider MUST be reattached even on a
-                    // mid-loop failure, or the live cached state is stranded with
-                    // `range_provider == None` and silently loses overlay
-                    // translation for this ledger until a reload.
-                    //
                     // Each commit's terms are registered against the index's
                     // dictionaries, as its commit registered them: a term the
                     // index holds keeps its id.
-                    let mut apply_err = None;
                     for commit in commits {
                         use fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe;
                         let store = provider_store.as_deref();
@@ -3831,67 +3687,41 @@ impl LedgerManager {
                              flakes: &[fluree_db_core::Flake]| {
                                 populate_dict_novelty_safe(dict, store, flakes)
                             };
-                        if let Err(e) = write_guard
-                            .state_mut()
+                        if let Err(e) = state
                             .apply_single_commit_registering(commit, &ledger_id_canonical, register)
                             .await
                         {
-                            apply_err = Some(e);
-                            break;
+                            tracing::warn!(
+                                alias = %input.ledger_id,
+                                error = %e,
+                                "incremental catch-up: apply failed, falling back to reload"
+                            );
+                            drop(write_guard);
+                            self.reload(&input.ledger_id).await?;
+                            return Ok(NotifyResult::Reloaded);
                         }
                     }
 
-                    // Rebuild + reattach the provider pointing at the updated
-                    // DictNovelty / runtime dicts so overlay translation resolves
-                    // novelty-only strings/subjects introduced by these commits.
-                    // (`apply_single_commit` mutates the dicts in place now that the
-                    // provider no longer pins them.) Runs unconditionally — even
-                    // after an apply error — so the provider is never left detached.
                     #[cfg(any(target_arch = "wasm32", feature = "residency"))]
                     {
-                        translation_prefetch = provider_store.as_ref().map(|store| {
-                            (
-                                Arc::clone(store),
-                                Arc::clone(&write_guard.state().dict_novelty),
-                            )
-                        });
+                        translation_prefetch = provider_store
+                            .as_ref()
+                            .map(|store| (Arc::clone(store), Arc::clone(&state.dict_novelty)));
                     }
 
                     if let Some(store) = provider_store {
-                        let dn = Arc::clone(&write_guard.state().dict_novelty);
-                        let runtime_small_dicts =
-                            Arc::clone(&write_guard.state().runtime_small_dicts);
-                        let namespaces = write_guard.state().snapshot.shared_namespaces();
-                        Arc::make_mut(&mut write_guard.state_mut().snapshot).range_provider =
-                            Some(Arc::new(BinaryRangeProvider::new(
-                                store,
-                                dn,
-                                runtime_small_dicts,
-                                namespaces,
-                            )));
+                        let dn = Arc::clone(&state.dict_novelty);
+                        let runtime_small_dicts = Arc::clone(&state.runtime_small_dicts);
+                        let namespaces = state.snapshot.shared_namespaces();
+                        Arc::make_mut(&mut state.snapshot).range_provider = Some(Arc::new(
+                            BinaryRangeProvider::new(store, dn, runtime_small_dicts, namespaces),
+                        ));
                     }
 
                     // A commit that dropped a graph leaves the store still
                     // holding it.
-                    if fluree_db_transact::hide_dropped_graphs(write_guard.state_mut()) {
-                        handle
-                            .sync_binary_store_from_state(write_guard.state())
-                            .await;
-                    }
-
-                    // A failed apply can leave the cached state part-applied
-                    // (a registration read that failed after the commit's
-                    // flakes went in): replace it.
-                    if let Some(e) = apply_err {
-                        tracing::warn!(
-                            alias = %input.ledger_id,
-                            error = %e,
-                            "incremental catch-up: apply failed, falling back to reload"
-                        );
-                        drop(write_guard);
-                        self.reload(&input.ledger_id).await?;
-                        return Ok(NotifyResult::Reloaded);
-                    }
+                    fluree_db_transact::hide_dropped_graphs(&mut state);
+                    write_guard.replace(state);
                 }
 
                 // Apply index update if present (after commits so novelty has latest flakes).
@@ -4207,12 +4037,11 @@ mod tests {
         assert_eq!(NotifyResult::Reloaded, NotifyResult::Reloaded);
     }
 
-    /// The read-side tiered-compaction trigger: a long-lived handle accumulates
-    /// one segment per incremental commit; taking a query `snapshot()` runs
-    /// tiered compaction, keeping segment count ~logarithmic (not linear in
-    /// commits) without losing any flake.
+    /// A long-lived handle gets one segment per incremental commit; swapping
+    /// each in merges full size classes, keeping the segment count
+    /// ~logarithmic (not linear in commits) without losing any flake.
     #[tokio::test]
-    async fn snapshot_triggers_tier_compaction() {
+    async fn a_swapped_in_state_is_compacted() {
         use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot, Sid};
         use fluree_db_ledger::LedgerState;
         use fluree_db_novelty::Novelty;
@@ -4233,7 +4062,7 @@ mod tests {
             LedgerSnapshot::genesis("test/compact:main"),
             Novelty::new(0),
         );
-        let handle = LedgerHandle::new(id("test/compact:main"), state, None);
+        let handle = LedgerHandle::new(id("test/compact:main"), state);
         let tier_width = 4;
         handle.set_tier_width(tier_width);
         let rg = std::collections::HashMap::new();
@@ -4242,12 +4071,12 @@ mod tests {
         for i in 0..commits {
             {
                 let mut g = handle.lock_for_write().await;
-                Arc::make_mut(&mut g.state_mut().novelty)
+                let mut state = g.clone_state();
+                Arc::make_mut(&mut state.novelty)
                     .apply_commit(vec![mk(i + 1, i64::from(i) + 1)], i64::from(i) + 1, &rg)
                     .expect("apply_commit");
+                g.replace(state);
             }
-            // Query path: snapshot() runs compact_if_needed (tiered) before serving.
-            let _view = handle.snapshot().await;
             let k = handle
                 .lock_for_write()
                 .await
@@ -4256,7 +4085,7 @@ mod tests {
                 .max_segment_count();
             assert!(
                 k <= tier_width * 4,
-                "tiered snapshot must keep K ~logarithmic; got {k} after commit {i}"
+                "tiering must keep K ~logarithmic; got {k} after commit {i}"
             );
         }
 
@@ -4272,10 +4101,10 @@ mod tests {
         );
     }
 
-    /// Tier width 0 disables the read-side trigger (e.g. a latency-sensitive
-    /// transactor opting out): segments accumulate unbounded across snapshots.
+    /// Tier width 0 disables compaction (e.g. a latency-sensitive transactor
+    /// opting out): segments accumulate unbounded.
     #[tokio::test]
-    async fn snapshot_tier_compaction_disabled_when_width_zero() {
+    async fn tier_width_zero_disables_compaction() {
         use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot, Sid};
         use fluree_db_ledger::LedgerState;
         use fluree_db_novelty::Novelty;
@@ -4284,14 +4113,15 @@ mod tests {
             LedgerSnapshot::genesis("test/nocompact:main"),
             Novelty::new(0),
         );
-        let handle = LedgerHandle::new(id("test/nocompact:main"), state, None);
+        let handle = LedgerHandle::new(id("test/nocompact:main"), state);
         handle.set_tier_width(0);
         let rg = std::collections::HashMap::new();
 
         for i in 0..12u16 {
             {
                 let mut g = handle.lock_for_write().await;
-                Arc::make_mut(&mut g.state_mut().novelty)
+                let mut state = g.clone_state();
+                Arc::make_mut(&mut state.novelty)
                     .apply_commit(
                         vec![Flake::new(
                             Sid::new(i + 1, format!("s{i}")),
@@ -4306,8 +4136,8 @@ mod tests {
                         &rg,
                     )
                     .expect("apply_commit");
+                g.replace(state);
             }
-            let _ = handle.snapshot().await;
         }
         let k = handle
             .lock_for_write()
@@ -4315,53 +4145,7 @@ mod tests {
             .state()
             .novelty
             .max_segment_count();
-        assert_eq!(k, 12, "tier width 0 must disable read-triggered compaction");
-    }
-
-    /// A writer that never takes a snapshot: staging on the locked state
-    /// compacts as a snapshot does, and stages on the compacted novelty.
-    #[tokio::test]
-    async fn staging_on_the_locked_state_compacts_novelty() {
-        use fluree_db_core::{Flake, FlakeValue, LedgerSnapshot, Sid};
-        use fluree_db_ledger::LedgerState;
-        use fluree_db_novelty::Novelty;
-
-        let state = LedgerState::new(
-            LedgerSnapshot::genesis("test/stage-compact:main"),
-            Novelty::new(0),
-        );
-        let handle = LedgerHandle::new(id("test/stage-compact:main"), state, None);
-        let tier_width = 4;
-        handle.set_tier_width(tier_width);
-        let rg = std::collections::HashMap::new();
-
-        let commits = 50u16;
-        for i in 0..commits {
-            let mut g = handle.lock_for_write().await;
-            let staged = g.clone_state_for_staging();
-            assert!(
-                staged.novelty.max_segment_count() <= tier_width * 4,
-                "staging must see compacted novelty; got {} segments before commit {i}",
-                staged.novelty.max_segment_count()
-            );
-            Arc::make_mut(&mut g.state_mut().novelty)
-                .apply_commit(
-                    vec![Flake::new(
-                        Sid::new(i + 1, format!("s{i}")),
-                        Sid::new(1, "p"),
-                        FlakeValue::Long(i64::from(i)),
-                        Sid::new(2, "long"),
-                        i64::from(i) + 1,
-                        true,
-                        None,
-                    )],
-                    i64::from(i) + 1,
-                    &rg,
-                )
-                .expect("apply_commit");
-        }
-        let g = handle.lock_for_write().await;
-        assert_eq!(g.state().novelty.len(), commits as usize, "no flake lost");
+        assert_eq!(k, 12, "tier width 0 must disable compaction");
     }
 
     // ========================================================================
@@ -4749,7 +4533,7 @@ mod tests {
         let snapshot = LedgerSnapshot::genesis("test:main");
         let novelty = Novelty::new(5);
         let state = LedgerState::new(snapshot, novelty);
-        let handle = LedgerHandle::new(id("test:main"), state, None);
+        let handle = LedgerHandle::new(id("test:main"), state);
 
         let mgr = LedgerManager::new(backend, ns_mode, LedgerManagerConfig::default());
         async fn behind(mgr: &LedgerManager, handle: &LedgerHandle) -> bool {
@@ -4876,7 +4660,7 @@ mod tests {
         use fluree_db_ledger::LedgerState;
         use fluree_db_novelty::Novelty;
         let state = LedgerState::new(LedgerSnapshot::genesis(alias), Novelty::new(1));
-        LedgerHandle::new(id(alias), state, None)
+        LedgerHandle::new(id(alias), state)
     }
 
     /// The shape of the wedge a writer can cause: a transaction holds
@@ -5118,7 +4902,7 @@ mod tests {
         use fluree_db_core::db::LedgerSnapshot;
         use fluree_db_novelty::Novelty;
         let state = LedgerState::new(LedgerSnapshot::genesis(alias), Novelty::new(0));
-        LedgerHandle::new(id(alias), state, None)
+        LedgerHandle::new(id(alias), state)
     }
 
     /// Regression: a reload-leader future cancelled mid-load must not orphan its
@@ -5368,7 +5152,7 @@ mod tests {
             .insert(alias.clone(), LoadState::Ready(stale.clone()));
         mgr.note_head_advance(&alias, 1);
 
-        let commit = stale.inner.state.write().await;
+        let commit = stale.inner.writer.lock().await;
         let holders = Arc::strong_count(&stale.inner);
         let checking = spawn_get(&mgr, &alias);
         let held = &stale.inner;
@@ -5423,7 +5207,7 @@ mod tests {
             .insert(alias.clone(), LoadState::Ready(stale.clone()));
         mgr.note_head_advance(&alias, 1);
 
-        let commit = stale.inner.state.write().await;
+        let commit = stale.inner.writer.lock().await;
         let holders = Arc::strong_count(&stale.inner);
         let checking = spawn_get(&mgr, &alias);
         let held = &stale.inner;
@@ -5440,7 +5224,7 @@ mod tests {
             !checking.is_finished(),
             "the reader took the state being replaced"
         );
-        *stale.inner.state.write().await =
+        *stale.inner.state.write() =
             LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
         publish_reload(&mgr, &alias, generation).await;
         let checked = checking
@@ -5484,7 +5268,7 @@ mod tests {
         let held = &cached.inner;
         until(|| async move { Arc::strong_count(held) > holders }).await;
 
-        *cached.inner.state.write().await =
+        *cached.inner.state.write() =
             LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
         drop(in_flight);
 
@@ -5513,7 +5297,7 @@ mod tests {
         until(|| async move { load_waiters(m, a, generation).await == Some(1) }).await;
 
         let loaded = make_test_handle("x:main");
-        let applying = loaded.inner.state.write().await;
+        let applying = loaded.inner.writer.lock().await;
         publish_load(&mgr, &alias, generation, &loaded).await;
         let reload = begin_reload(&mgr, &alias, &loaded).await;
         drop(applying);
@@ -5525,7 +5309,7 @@ mod tests {
             "the reader took a handle behind its target"
         );
 
-        *loaded.inner.state.write().await =
+        *loaded.inner.state.write() =
             LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
         publish_reload(&mgr, &alias, reload).await;
         let read = joined
@@ -5552,14 +5336,14 @@ mod tests {
             .insert(alias.clone(), LoadState::Ready(stale.clone()));
         mgr.note_head_advance(&alias, 1);
 
-        let commit = stale.inner.state.write().await;
+        let commit = stale.inner.writer.lock().await;
         let holders = Arc::strong_count(&stale.inner);
         let reading = spawn_get(&mgr, &alias);
         let held = &stale.inner;
         until(|| async move { Arc::strong_count(held) > holders }).await;
 
         let loaded = make_test_handle("x:main");
-        let mut applying = loaded.inner.state.write().await;
+        let applying = loaded.inner.writer.lock().await;
         mgr.entries
             .write()
             .await
@@ -5573,7 +5357,8 @@ mod tests {
             "the reader took a handle behind its target"
         );
 
-        *applying = LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
+        *loaded.inner.state.write() =
+            LedgerState::new(LedgerSnapshot::genesis("x:main"), Novelty::new(1));
         drop(applying);
         let read = reading
             .await

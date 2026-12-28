@@ -41,16 +41,14 @@ where
 }
 
 /// Detach `fut` onto its own task and return a future for its result — the
-/// cancellation shield used by the commit windows ([`Fluree::commit_shielded`],
-/// [`Fluree::apply_staged_detached`]): the work is running from the moment this
+/// cancellation shield of a commit ([`Fluree::install_commit`]): the work is running from the moment this
 /// returns, and dropping the returned future abandons only the *wait*, never
 /// the work.
 ///
 /// Native: `tokio::spawn`, in the caller's collection write scope; the error
 /// string is the `JoinError` rendering, so panic/cancel detail survives.
 ///
-/// [`Fluree::commit_shielded`]: crate::Fluree
-/// [`Fluree::apply_staged_detached`]: crate::Fluree
+/// [`Fluree::install_commit`]: crate::Fluree
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn spawn_shielded<F>(
     fut: F,

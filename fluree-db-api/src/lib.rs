@@ -239,7 +239,7 @@ pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{
     FreshnessCheck, FreshnessSource, LedgerHandle, LedgerManager, LedgerManagerConfig,
     LedgerWriteGuard, NotifyResult, NsNotify, RefreshOpts, RefreshResult, RemoteWatermark,
-    UpdatePlan, WritePathStats, WriterExclusion,
+    UpdatePlan, WritePathStats,
 };
 pub use ledger_view::{CommitRef, GraphNames, LedgerView, COMMIT_PREFIX_MIN_LEN};
 pub use merge::{MergeReport, StagedMerge};
@@ -5801,16 +5801,9 @@ impl Fluree {
     }
 
     /// Caching disabled: a fresh load wrapped in an ephemeral handle, which is
-    /// NOT cached (each call loads fresh). The concrete `BinaryIndexStore` is
-    /// taken from the state's type-erased store, so the handle's binary store
-    /// stays coherent with the snapshot's range provider.
+    /// NOT cached (each call loads fresh).
     fn ephemeral_handle(ledger_id: &LedgerId, state: LedgerState) -> LedgerHandle {
-        let binary_store = state.binary_store.as_ref().and_then(|te| {
-            te.0.clone()
-                .downcast::<fluree_db_binary_index::BinaryIndexStore>()
-                .ok()
-        });
-        LedgerHandle::new(ledger_id.clone(), state, binary_store)
+        LedgerHandle::new(ledger_id.clone(), state)
     }
 
     /// Disconnect a ledger from the connection cache

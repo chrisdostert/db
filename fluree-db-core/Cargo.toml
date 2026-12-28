@@ -23,6 +23,7 @@ fluree-graph-ir = { path = "../fluree-graph-ir" }
 futures = { workspace = true }
 async-trait = { workspace = true }
 hashbrown = { workspace = true }
+imbl = { workspace = true }
 once_cell = { workspace = true }
 parking_lot = "0.12"
 serde = { workspace = true }

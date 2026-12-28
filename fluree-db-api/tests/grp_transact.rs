@@ -1,10 +1,6 @@
 #[path = "support/mod.rs"]
 mod support;
 
-#[path = "it_cached_handle_cow_cancel.rs"]
-mod it_cached_handle_cow_cancel;
-#[path = "it_cached_handle_cow_recovery.rs"]
-mod it_cached_handle_cow_recovery;
 #[path = "it_concurrent_update_reconcile.rs"]
 mod it_concurrent_update_reconcile;
 #[path = "it_cypher_txn.rs"]
@@ -48,6 +44,8 @@ mod it_projection_lists;
 mod it_raw_txn_parallel_upload;
 #[path = "it_rdf_text_parity.rs"]
 mod it_rdf_text_parity;
+#[path = "it_reads_during_commit.rs"]
+mod it_reads_during_commit;
 #[path = "it_reserved_graph_writes.rs"]
 mod it_reserved_graph_writes;
 #[path = "it_stable_blank_nodes.rs"]

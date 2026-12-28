@@ -1,7 +1,8 @@
 use crate::flake::Flake;
 use crate::ids::{RuntimeDatatypeId, RuntimePredicateId};
 use crate::sid::Sid;
-use std::collections::HashMap;
+use crate::vec_bi_dict::SharedMap;
+use imbl::Vector;
 
 /// Ledger-scoped runtime identity for low-cardinality predicate/datatype spaces.
 ///
@@ -121,8 +122,8 @@ impl RuntimeSmallDicts {
 #[derive(Debug, Clone)]
 struct RuntimeSidDict<Id> {
     persisted_len: usize,
-    by_id: Vec<Sid>,
-    by_sid: HashMap<Sid, usize>,
+    by_id: Vector<Sid>,
+    by_sid: SharedMap<Sid, usize>,
     _phantom: std::marker::PhantomData<Id>,
 }
 
@@ -130,8 +131,8 @@ impl<Id> Default for RuntimeSidDict<Id> {
     fn default() -> Self {
         Self {
             persisted_len: 0,
-            by_id: Vec::new(),
-            by_sid: HashMap::new(),
+            by_id: Vector::new(),
+            by_sid: SharedMap::default(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -149,7 +150,7 @@ impl<Id> RuntimeSidDict<Id> {
             return wrap(id as u32);
         }
         let id = self.by_id.len();
-        self.by_id.push(sid.clone());
+        self.by_id.push_back(sid.clone());
         self.by_sid.insert(sid.clone(), id);
         wrap(id as u32)
     }

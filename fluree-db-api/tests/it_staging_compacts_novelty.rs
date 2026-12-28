@@ -2,10 +2,9 @@
 //!
 //! Novelty holds one segment per commit until a compaction merges them, and
 //! each read a transaction stages — a DELETE's WHERE, an upsert's prior
-//! values — searches every segment. A query snapshot compacts first; so must
-//! the lock-held write path, which a policy-gated request (as every server
-//! request is) takes, and a push, which reads novelty for every retraction it
-//! carries.
+//! values — searches every segment. So each write path swaps its state in
+//! compacted: a policy-gated request's (as every server request is), and a
+//! push's, which reads novelty for every retraction it carries.
 
 use crate::support;
 use fluree_db_api::{

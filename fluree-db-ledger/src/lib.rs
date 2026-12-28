@@ -1154,24 +1154,15 @@ impl LedgerState {
             merged_snapshot.graph_registry.apply_delta(&old_graph_iris);
         }
         carry_graph_drops(&self.snapshot.graph_registry, &mut merged_snapshot);
-        // The old snapshot goes first: its range provider holds the
-        // dictionary novelty, and while it lives the retire below would copy
-        // the whole dictionary instead of trimming it in place.
         self.snapshot = Arc::new(merged_snapshot);
-        // Freeing the flakes the trim dropped, often most of novelty, is the
-        // costliest part of an install when nothing else holds them, and it
-        // needs no lock: let a background thread do it.
-        drop_off_thread(std::mem::replace(&mut self.novelty, Arc::new(new_novelty)));
+        self.novelty = Arc::new(new_novelty);
         let merge_us = phase.elapsed().as_micros() as u64;
         let phase = fluree_db_core::clock::Instant::now();
 
         // The dictionary novelty: drop what the indexed commits introduced and
         // renumber the rest above the new watermarks. A dictionary that
         // cannot be trimmed (a placeholder, a layer) is rebuilt from the
-        // remaining flakes. Mutated through the field itself: a clone taken
-        // first would be a second reference, and the whole dictionary would
-        // be copied on every install whether or not a reader holds it.
-        let dict_shared = Arc::strong_count(&self.dict_novelty) > 1;
+        // remaining flakes.
         let retired = Arc::make_mut(&mut self.dict_novelty).retire_seen_through(
             self.snapshot.t,
             &self.snapshot.subject_watermarks,
@@ -1208,7 +1199,6 @@ impl LedgerState {
             novelty_us,
             merge_us,
             retire_us = phase.elapsed().as_micros() as u64,
-            dict_shared,
             ?retired,
             "index install phases"
         );
@@ -1523,24 +1513,7 @@ impl LedgerState {
         // the caller then replaces this state rather than serve it.
         self.novelty.can_apply(&all_flakes, &reverse_graph)?;
 
-        // Ownership probe: if a range provider is still attached it co-holds Arc
-        // clones of these dicts (strong_count >= 2) and the `make_mut` below
-        // deep-clones them every commit — the O(novelty) post-reindex regression.
-        // The caller (LedgerManager commit loop) detaches the provider before this
-        // runs, so the steady-state count should be 1. Debug-level + dedicated
-        // target (`RUST_LOG=fluree::cow_probe=debug`) so it stays silent otherwise.
-        tracing::debug!(
-            target: "fluree::cow_probe",
-            dict_novelty_strong = Arc::strong_count(&self.dict_novelty),
-            runtime_small_dicts_strong = Arc::strong_count(&self.runtime_small_dicts),
-            provider_attached = self.snapshot.range_provider.is_some(),
-            "apply_single_commit dict ownership before make_mut"
-        );
-
-        // Extend dict_novelty / small dicts / novelty in place when this state
-        // uniquely owns them (Arc::make_mut), copy-on-write only when a reader or
-        // cache still holds the prior Arc. Matches the snapshot handling above and
-        // avoids the unconditional deep clone the previous clone-then-swap forced.
+        // Each structure shares its unchanged parts with what readers hold.
         let registered = |e: std::io::Error| {
             LedgerError::InvalidData(format!("commit t={commit_t} dictionary entries: {e}"))
         };
@@ -1656,7 +1629,7 @@ impl LedgerState {
 /// Drop `value` on a short-lived thread, so the caller (holding a ledger
 /// lock) does not pay for freeing it. Dropped in place where threads are
 /// unavailable or cannot be spawned.
-fn drop_off_thread<T: Send + 'static>(value: T) {
+pub fn drop_off_thread<T: Send + 'static>(value: T) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // A failed spawn hands the closure, and so `value`, back to be dropped.

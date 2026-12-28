@@ -138,4 +138,45 @@ mod tests {
             taken[1] - began
         );
     }
+
+    /// A request S3 takes and never answers is made again, on another
+    /// connection, rather than waited on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_is_never_answered_is_made_again() {
+        use fluree_db_core::StorageRead;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let s3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (_unanswered, _) = s3.accept().await.unwrap();
+            let (mut answered, _) = s3.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = answered.read(&mut request).await.unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nblob";
+            answered.write_all(answer).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let sdk = in_region(sdk_config().await)
+            .into_builder()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                Credentials::new("id", "secret", None, None, "test"),
+            ))
+            .build();
+        let config = crate::S3Config {
+            bucket: "b".into(),
+            endpoint: Some(endpoint),
+            force_path_style: Some(true),
+            ..Default::default()
+        };
+        let store = crate::S3Storage::new(&sdk, config).await.unwrap();
+        let began = Instant::now();
+        let read = store.read_bytes("fluree:s3://blob").await.unwrap();
+        assert_eq!(read, b"blob");
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+    }
 }

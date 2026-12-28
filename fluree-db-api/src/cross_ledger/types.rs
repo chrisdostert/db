@@ -691,10 +691,7 @@ impl<'a> ResolveCtx<'a> {
         if let Some(state) = self.data_state.as_ref().filter(|s| at_head(s)) {
             return Ok(GraphDb::from_ledger_state(state));
         }
-        let state = self
-            .fluree
-            .load_ledger_uncached(canonical_model_ledger_id)
-            .await?;
+        let state = self.fluree.ledger(canonical_model_ledger_id).await?;
         if at_head(&state) {
             return Ok(GraphDb::from_ledger_state(&state));
         }

@@ -803,14 +803,9 @@ impl crate::Fluree {
             .await?;
         }
 
-        // No cache detach here (unlike merge/revert's `apply_staged_detached`):
-        // the replay base is a direct storage load (`self.ledger(&source_id)`),
-        // never a clone of the cached state, so the cache co-holds none of the
-        // dictionaries the replay's `make_mut`s extend — the state threads
-        // owned through the loop. This install performs no dictionary work.
         // `final_state` is the replay's last state, or the source's when
         // nothing replayed: installed wherever the branch's head moved.
-        if let Some(mut guard) = write_guard.filter(|_| new_head_id.is_some() || became_source) {
+        if let Some(guard) = write_guard.filter(|_| new_head_id.is_some() || became_source) {
             // The rebased state is another line than the cached one: an index
             // install planned on that line must not land on this one.
             guard.start_line();

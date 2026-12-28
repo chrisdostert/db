@@ -976,13 +976,6 @@ pub async fn build_commit(
     // attached the extension below would copy the table. It is taken off for
     // the extension and put back as it was; `finalize_state_with_base` rebuilds
     // it over the extended table.
-    tracing::debug!(
-        target: "fluree::cow_probe",
-        snapshot_strong = Arc::strong_count(&base.snapshot),
-        ns_delta = ns_delta.len(),
-        graph_iris = graph_iris.len(),
-        "build_commit snapshot ownership before envelope apply"
-    );
     // Nothing to apply is the common case, and `make_mut` on a snapshot
     // another holder shares (an index build in flight, a concurrent reader)
     // copies the whole snapshot, stats included — so an empty delta must
@@ -1274,6 +1267,8 @@ where
                     "commit head published"
                 );
             }
+            // A publish whose answer was lost, and so was made again.
+            CasResult::Conflict { actual: Some(head) } if head == new_head_ref => {}
             CasResult::Conflict { actual } => {
                 return Err(TransactError::PublishLostRace {
                     ledger_id: ledger_id_for_publish.clone(),
@@ -1350,52 +1345,21 @@ fn finalize_state_with_base(
     let mut all_flakes = std::mem::take(&mut commit_record.flakes);
     all_flakes.extend(commit_metadata_flakes);
 
-    // Move the snapshot out of `base` up front so we can DETACH its range
-    // provider *before* mutating the dictionaries below. A `BinaryRangeProvider`
-    // owns `Arc::clone`s of `dict_novelty` / `runtime_small_dicts`; if it stays
-    // attached, the per-commit `Arc::make_mut` on those dicts sees
-    // `strong_count >= 2` and deep-clones the (growing) dictionaries on every
-    // commit once an index has been published — an O(accumulated-novelty)
-    // per-commit cost that returns right after the first reindex. Detaching
-    // first restores unique ownership so `make_mut` mutates in place; the
-    // provider is rebuilt with the updated dicts after mutation.
-    //
-    // Extract the BinaryIndexStore (needed both to dedup new dict entries against
-    // the persisted tree and to rebuild the provider) before dropping the
-    // provider.
+    // The index store is needed both to dedup new dictionary entries against
+    // the persisted tree and to build the range provider again over what this
+    // commit adds. Everything extended below shares its unchanged parts with
+    // the state readers hold.
     let store = binary_store(&base);
     let mut snapshot = base.snapshot;
     let had_binary_provider = snapshot
         .range_provider
         .as_ref()
         .is_some_and(|rp| rp.as_any().is::<BinaryRangeProvider>());
-
-    // Detach the provider so its Arc clones of the dicts are released before the
-    // `make_mut` calls (rebuilt + reattached after mutation, below).
     if snapshot.range_provider.is_some() {
         Arc::make_mut(&mut snapshot).range_provider = None;
     }
-
-    // Move the dict Arcs out of `base` (not `Arc::clone`) so `make_mut` mutates
-    // in place when this commit uniquely owns them.
     let mut dict_novelty = base.dict_novelty;
     let mut runtime_small_dicts = base.runtime_small_dicts;
-
-    // Ownership probe: after detaching the provider these should be uniquely
-    // owned (`strong_count == 1`) so the `make_mut` below mutates in place. A
-    // count > 1 means another live holder (e.g. a concurrent reader's snapshot)
-    // still pins the dict and `make_mut` will deep-clone it — the O(novelty)
-    // post-reindex regression. Debug-level + dedicated target so it stays silent
-    // unless `RUST_LOG=fluree::cow_probe=debug` is set.
-    tracing::debug!(
-        target: "fluree::cow_probe",
-        dict_novelty_strong = Arc::strong_count(&dict_novelty),
-        runtime_small_dicts_strong = Arc::strong_count(&runtime_small_dicts),
-        snapshot_strong = Arc::strong_count(&snapshot),
-        novelty_strong = Arc::strong_count(&base.novelty),
-        had_binary_provider,
-        "commit_txn dict ownership before make_mut"
-    );
 
     // 10.1 Populate DictNovelty with subjects/strings from this commit. It
     // still covers novelty after the commit if it did before

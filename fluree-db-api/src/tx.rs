@@ -264,8 +264,8 @@ impl SequentialStager {
             .clone()
             .expect("virtual state consumed by a final non-advancing stage");
         let result = stage(state, self.governance.clone()).await?;
-        // Released before the apply below, whose copy-on-write would
-        // otherwise deep-copy everything this pre-operation state shares.
+        // Released before the apply below, which would otherwise copy the
+        // novelty and snapshot this pre-operation state shares.
         self.current = None;
         if !result.view.graph_drops().is_empty() {
             let mut ns_registry = result.ns_registry.clone();
@@ -4447,7 +4447,6 @@ impl crate::Fluree {
             mgr.disconnect(new_state.ledger_id()).await;
             return;
         }
-        handle.sync_binary_store_from_state(&refreshed).await;
         guard.replace(refreshed);
     }
 

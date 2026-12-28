@@ -316,17 +316,12 @@ impl crate::Fluree {
         };
 
         match write_guard {
-            // Cached-handle path: the staged base was cloned from the locked
-            // cache, so detach the slot for the apply window — otherwise the
-            // revert commit's dictionary `make_mut`s deep-clone against the
-            // cache's co-held Arcs. Shielded + evict-on-failure semantics
-            // live in the shared helper.
             Some(guard) => {
-                let receipt = self.apply_staged_detached(guard, staged).await?;
+                let receipt = self.apply_staged(guard, staged).await?;
                 Ok((receipt.t, receipt.commit_id))
             }
             // No manager: the build loaded fresh state with no shared cache
-            // to detach or finalize.
+            // to install into.
             None => {
                 let content_store = self.content_store(branch_namespace);
                 let publisher = self.publisher()?;
