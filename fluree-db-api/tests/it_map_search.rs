@@ -309,6 +309,44 @@ async fn a_search_of_the_map_gives_what_the_filter_does() {
     }
 }
 
+/// The first boundary a ledger is given is found before the index has seen
+/// one: an index with no geometry has no map to search, one with a point has.
+#[tokio::test]
+async fn the_first_boundary_is_found_as_soon_as_it_is_written() {
+    for (first, mapped) in [
+        ("ex:a ex:n 1", false),
+        ("ex:a ex:at \"POINT(9 9)\"^^geo:wktLiteral", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+            .without_indexing()
+            .without_ledger_caching()
+            .build()
+            .unwrap();
+        const LEDGER: &str = "it/map-first:main";
+        fluree.create_ledger(LEDGER).await.unwrap();
+        update(&fluree, LEDGER, &format!("INSERT DATA {{ {first} }}")).await;
+        rebuild_and_publish_index(&fluree, LEDGER).await;
+        update(
+            &fluree,
+            LEDGER,
+            "INSERT DATA { ex:town ex:area \"POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))\"^^geo:wktLiteral . ex:shop ex:at \"POINT(1 1)\"^^geo:wktLiteral }",
+        )
+        .await;
+        let state = fluree.ledger(LEDGER).await.unwrap();
+        let provider = state.snapshot.range_provider.as_ref().unwrap();
+        let provider = provider.as_any().downcast_ref::<BinaryRangeProvider>();
+        assert_eq!(provider.unwrap().store().has_map(), mapped);
+        let db = GraphDb::from_ledger_state(&state);
+        let patterns = "?s ex:at ?at . ?t ex:area ?area FILTER(geof:sfContains(?area, ?at))";
+        assert_eq!(
+            rows(&fluree, &db, "?s ?t", patterns).await.len(),
+            1,
+            "{first}"
+        );
+    }
+}
+
 /// What a place spreads over is where a real share of it lies: a neighbour
 /// it only borders, or whose edge another map draws a hair apart, is none.
 #[tokio::test]

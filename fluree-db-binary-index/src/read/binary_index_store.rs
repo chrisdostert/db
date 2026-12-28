@@ -3885,9 +3885,16 @@ impl BinaryIndexStore {
         &self.dicts.namespaces
     }
 
-    /// Whether the index has the map order: all but `main`'s format do.
+    /// Whether the index has a map to search: the map order, which all but
+    /// `main`'s format have, and a geometry in it. Before its first, novelty's
+    /// have a datatype it cannot name, and are read as written.
     pub fn has_map(&self) -> bool {
+        let wkt = Sid::new(
+            fluree_vocab::namespaces::OGC_GEO,
+            fluree_vocab::geo_names::WKT_LITERAL,
+        );
         self.num_big_typing() == fluree_db_core::NumBigTyping::Declared
+            && self.find_dt_id(&wkt).is_some()
     }
 
     /// Access the o_type table.
