@@ -451,7 +451,7 @@ pub use fluree_db_query::{
     ReasoningConfig, VarRegistry,
 };
 #[cfg(feature = "aws")]
-pub use fluree_db_storage_aws::sdk_config as aws_sdk_config;
+pub use fluree_db_storage_aws::{in_region as aws_in_region, sdk_config as aws_sdk_config};
 // Planner fast-path kill switch — differential correctness harness
 // (tests/it_differential_fastpath.rs) and operational triage.
 pub use fluree_db_query::{fast_paths_disabled, set_fast_paths_disabled};

@@ -11,8 +11,11 @@ use aws_smithy_runtime_api::client::http::{
     HttpClient, HttpConnectorSettings, SharedHttpClient, SharedHttpConnector,
 };
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_types::retry::RetryConfig;
+use aws_smithy_types::timeout::TimeoutConfig;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use tokio::runtime::{Handle, Id};
 
 /// One `T` for each runtime that asks, kept as long as this is.
@@ -76,4 +79,63 @@ pub async fn sdk_config() -> aws_config::SdkConfig {
         .http_client(SharedHttpClient::new(connections))
         .load()
         .await
+}
+
+/// How long a connection in a region may take to open, its TLS handshake
+/// included: it takes a few milliseconds, and one that hangs is given up for
+/// another. The SDK's 3.1 s would be the wait of whoever reads.
+const CONNECT: Duration = Duration::from_millis(250);
+/// How often a request is tried: more than the SDK's 3, as each connection
+/// that isn't open in time (a busy host's too) takes one.
+const ATTEMPTS: u32 = 5;
+
+/// `config` for a store in the caller's own region, whose readers wait on it.
+pub fn in_region(config: aws_config::SdkConfig) -> aws_config::SdkConfig {
+    config
+        .into_builder()
+        .timeout_config(TimeoutConfig::builder().connect_timeout(CONNECT).build())
+        .retry_config(RetryConfig::standard().with_max_attempts(ATTEMPTS))
+        .build()
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::{Builder as S3Builder, Credentials, Region};
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+
+    /// A connection that hangs is given up for another, soon enough that no
+    /// reader waits the SDK's 3.1 s for the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_that_hangs_is_soon_given_up_for_another() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", silent.local_addr().unwrap());
+        let taken = tokio::spawn(async move {
+            let mut opened = Vec::new();
+            while opened.len() < ATTEMPTS as usize {
+                opened.push((silent.accept().await.unwrap().0, Instant::now()));
+            }
+            opened.into_iter().map(|(_, at)| at).collect::<Vec<_>>()
+        });
+        let config = S3Builder::from(&in_region(sdk_config().await))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(endpoint)
+            .force_path_style(true)
+            .build();
+        let began = Instant::now();
+        let asked = aws_sdk_s3::Client::from_conf(config)
+            .head_bucket()
+            .bucket("b")
+            .send()
+            .await;
+        assert!(asked.is_err());
+        let taken = taken.await.unwrap();
+        assert!(
+            taken[1] - began < Duration::from_millis(3100),
+            "the second attempt came after {:?}",
+            taken[1] - began
+        );
+    }
 }
