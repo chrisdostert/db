@@ -6,9 +6,9 @@
 use crate::cells::{parse_wkt, point};
 use fluree_db_core::GeoPointBits;
 use geo::coordinate_position::{CoordPos, CoordinatePosition};
-use geo::{BooleanOps, BoundingRect, Intersects, LinesIter, Relate};
-use geo_types::{Coord, Geometry, Line, LineString, MultiPolygon, Polygon, Rect};
-use rstar::RTree;
+use geo::{BooleanOps, BoundingRect, Euclidean, Intersects, Length, LinesIter, Relate};
+use geo_types::{Coord, Geometry, Line, LineString, MultiLineString, MultiPolygon, Polygon, Rect};
+use rstar::{RTree, AABB};
 use std::sync::{Arc, OnceLock};
 
 /// A geometry, with what testing it against many others needs worked out once.
@@ -82,8 +82,9 @@ impl Shape {
     }
 
     /// `geof:intersection`: of two areas, the areas inside both (the edge they
-    /// may share besides is no area); of a point and any other, the point.
-    /// None for lines, whose is not worked out.
+    /// may share besides is no area); of a line and an area, the line inside
+    /// it; of a point and any other, the point. None for two lines, whose is
+    /// not worked out.
     pub fn intersection(self: &Arc<Self>, other: &Arc<Self>) -> Option<Arc<Self>> {
         let made = |areas| Arc::new(Self::from(Geometry::MultiPolygon(areas)));
         let none = || made(MultiPolygon(vec![]));
@@ -93,6 +94,12 @@ impl Shape {
                     true => Arc::clone(one),
                     false => none(),
                 });
+            }
+        }
+        for (line, area) in [(self, other), (other, self)] {
+            if let Some(lines) = lines(&line.geometry) {
+                let (inside, _) = area.divide(lines)?;
+                return Some(Arc::new(Self::from(Geometry::MultiLineString(inside))));
             }
         }
         self.areas().and(other.areas())?;
@@ -113,6 +120,38 @@ impl Shape {
         Some(made(
             self.part_near(other).intersection(&other.part_near(self)),
         ))
+    }
+
+    /// The part of `lines` inside this and the part outside it, if it is an
+    /// area.
+    pub fn divide(
+        &self,
+        lines: &[LineString<f64>],
+    ) -> Option<(MultiLineString<f64>, MultiLineString<f64>)> {
+        self.areas()?;
+        let (mut inside, mut outside) = (vec![], vec![]);
+        for line in lines {
+            let Some(around) = line.bounding_rect() else {
+                continue;
+            };
+            let corners = AABB::from_corners(around.min().into(), around.max().into());
+            let edges = || self.edges().locate_in_envelope_intersecting(&corners);
+            // Where no edge is near, one point tells where all of it lies.
+            if !self.bounds.is_some_and(|b| b.intersects(&around)) || edges().next().is_none() {
+                match self.position(line.0[0]) {
+                    CoordPos::Inside => inside.push(line.clone()),
+                    _ => outside.push(line.clone()),
+                }
+                continue;
+            }
+            let (near, whole) = (self.part_in(around), MultiLineString(vec![line.clone()]));
+            // Where a line only touches an edge, rounding leaves a piece of it
+            // a tenth of a millimeter long on the other side.
+            let real = |piece: &LineString<f64>| piece.length::<Euclidean>() > 1e-8;
+            inside.extend(near.clip(&whole, false).into_iter().filter(real));
+            outside.extend(near.clip(&whole, true).into_iter().filter(real));
+        }
+        Some((MultiLineString(inside), MultiLineString(outside)))
     }
 
     /// `geof:metricArea`: the area on the WGS 84 ellipsoid, in square meters;
@@ -147,13 +186,18 @@ impl Shape {
         matches!((self.bounds, other.bounds), (Some(a), Some(b)) if a.intersects(&b))
     }
 
-    /// The part of this that may share something with `other`: an overlay
+    /// The part of this that may share something with `other`.
+    fn part_near(&self, other: &Self) -> MultiPolygon<f64> {
+        other
+            .bounds
+            .map_or(MultiPolygon(vec![]), |bounds| self.part_in(bounds))
+    }
+
+    /// The part of this in `bounds`, and a little around them: an overlay
     /// takes its time by all the edges it is given, and a county has a hundred
     /// for each a town in it has.
-    fn part_near(&self, other: &Self) -> MultiPolygon<f64> {
-        let (areas, Some(bounds)) = (self.areas().unwrap_or_default(), other.bounds) else {
-            return MultiPolygon(vec![]);
-        };
+    fn part_in(&self, bounds: Rect<f64>) -> MultiPolygon<f64> {
+        let areas = self.areas().unwrap_or_default();
         let part = |one: &Polygon<f64>| {
             let outer = clip(one.exterior(), bounds)?;
             let holes = one.interiors().iter().filter_map(|hole| clip(hole, bounds));
@@ -205,6 +249,14 @@ impl Shape {
 impl From<GeoPointBits> for Shape {
     fn from(at: GeoPointBits) -> Self {
         point(at).into()
+    }
+}
+
+fn lines(geometry: &Geometry<f64>) -> Option<&[LineString<f64>]> {
+    match geometry {
+        Geometry::LineString(one) => Some(std::slice::from_ref(one)),
+        Geometry::MultiLineString(many) => Some(&many.0),
+        _ => None,
     }
 }
 
@@ -353,5 +405,52 @@ mod tests {
             }
         }
         assert!(met > 20 && held > 20 && apart > 20, "{met} {held} {apart}");
+    }
+
+    /// A line is divided where it crosses an edge, a hole's too, and nowhere
+    /// else, whichever way it runs; all of it is in one part or the other.
+    #[test]
+    fn a_line_is_what_is_inside_an_area_and_what_is_outside() {
+        let county = star(10.0, 50.0, 2.0, 400);
+        let whole = MultiPolygon(county.areas().unwrap().to_vec());
+        let [mut crossing, mut held, mut apart] = [0; 3];
+        for i in 0..400 {
+            let from = Coord {
+                x: 7.5 + f64::from(i % 20) * 0.25,
+                y: 47.5 + f64::from(i / 20) * 0.25,
+            };
+            let along = Coord {
+                x: f64::from(i % 7 - 3) * 0.05,
+                y: f64::from(i % 5 - 2) * 0.07 + 0.01,
+            };
+            let road = LineString(vec![from, from + along, from + along * 3.0]);
+            let (inside, outside) = county.divide(std::slice::from_ref(&road)).unwrap();
+            let lies = |part: &MultiLineString<f64>, as_said: bool| {
+                part.lines_iter().all(|l| {
+                    let middle = l.start + l.delta() / 2.0;
+                    (whole.coordinate_position(&middle) == CoordPos::Inside) == as_said
+                })
+            };
+            assert!(lies(&inside, true) && lies(&outside, false), "{i}");
+            let [all, a, b] = [
+                road.length::<Euclidean>(),
+                inside.length::<Euclidean>(),
+                outside.length::<Euclidean>(),
+            ];
+            assert!((all - a - b).abs() < 1e-7, "{i}: {a} and {b} of {all}");
+            match (a > 0.0, b > 0.0) {
+                (true, true) => crossing += 1,
+                (true, false) => held += 1,
+                _ => apart += 1,
+            }
+        }
+        assert!(
+            crossing > 20 && held > 20 && apart > 20,
+            "{crossing} {held} {apart}"
+        );
+        assert!(
+            Shape::parse("POINT(1 1)").unwrap().divide(&[]).is_none(),
+            "no area"
+        );
     }
 }

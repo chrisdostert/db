@@ -128,7 +128,7 @@ pub(crate) fn relates(func: &Function, a: &Shape, b: &Shape) -> Result<bool> {
 /// meters on the WGS 84 ellipsoid.
 ///
 /// No answer where an argument has none, as in [`eval_geof_relation`], and
-/// for the intersection of lines, which is not supported.
+/// for the intersection of two lines, which is not supported.
 pub fn eval_geof_shape<R: RowAccess>(
     func: &Function,
     args: &[Expression],
@@ -391,7 +391,15 @@ mod tests {
             area_of(&shared_text(square, "POINT(3 3)").unwrap()),
             Some(0.0)
         );
-        assert_eq!(shared_text(square, "LINESTRING(0 0, 1 1)"), None);
+        for (a, b) in [
+            (square, "LINESTRING(0.5 0.5, 2 0.5)"),
+            ("LINESTRING(0.5 0.5, 2 0.5)", square),
+        ] {
+            let inside = shared_text(a, b).unwrap();
+            assert_eq!(inside, "MULTILINESTRING((0.5 0.5,1 0.5))");
+        }
+        let line = "LINESTRING(0 0, 1 1)";
+        assert_eq!(shared_text(line, line), None);
     }
 
     use crate::binding::Batch;
