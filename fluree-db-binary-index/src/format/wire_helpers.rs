@@ -293,7 +293,7 @@ pub(crate) fn read_class_store_refs(data: &[u8], pos: &mut usize) -> io::Result<
 ///
 /// Forward dictionaries use packed FPK1 format (DictPackRefs).
 /// Reverse dictionaries use CoW tree format (DictTreeRefs).
-/// Per-graph specialty arenas (numbig, vectors, spatial) live in
+/// Per-graph specialty arenas (numbig, vectors, fulltext) live in
 /// `GraphArenaRefs` on the root, not here.
 #[derive(Debug, Clone)]
 pub struct DictRefs {
@@ -326,7 +326,7 @@ pub struct TermDictRefs {
     pub object_reverse: Option<DictTreeRefs>,
 }
 
-/// Per-graph specialty arena refs (numbig, vectors, spatial).
+/// Per-graph specialty arena refs (numbig, vectors, fulltext).
 ///
 /// One entry per graph that has any specialty arenas.
 #[derive(Debug, Clone)]
@@ -336,9 +336,8 @@ pub struct GraphArenaRefs {
     pub numbig: Vec<NumBigArenaRef>,
     /// Per-predicate vector arenas, sorted by p_id.
     pub vectors: Vec<VectorDictRef>,
-    /// Per-predicate spatial index refs, sorted by p_id.
-    pub spatial: Vec<SpatialArenaRef>,
-    /// Per-predicate fulltext BoW arena refs, sorted by p_id.
+    /// Per-predicate and language fulltext segment refs, sorted by both; an
+    /// arena's segments oldest first.
     pub fulltext: Vec<FulltextArenaRef>,
 }
 
@@ -388,21 +387,7 @@ pub struct VectorDictRef {
     pub shards: Vec<ContentId>,
 }
 
-/// Spatial index ref for one (graph, predicate) pair.
-#[derive(Debug, Clone)]
-pub struct SpatialArenaRef {
-    pub p_id: u32,
-    /// CID of the serialized `SpatialIndexRoot` JSON blob (contains SpatialConfig, hashes, etc.).
-    pub root_cid: ContentId,
-    /// CID of the cell index manifest.
-    pub manifest: ContentId,
-    /// CID of the geometry arena.
-    pub arena: ContentId,
-    /// CIDs of all leaflet chunks (for GC).
-    pub leaflets: Vec<ContentId>,
-}
-
-/// Fulltext arena ref for one (graph, predicate, language) triple.
+/// One segment of the fulltext arena of a (graph, predicate, language) triple.
 ///
 /// `lang_id` is the ordinary dict-assigned ID for the bucket's BCP-47 tag.
 /// `@fulltext`-datatype arenas and config-driven English content both resolve
@@ -412,8 +397,8 @@ pub struct SpatialArenaRef {
 pub struct FulltextArenaRef {
     pub p_id: u32,
     pub lang_id: u16,
-    /// CID of the FTA1 blob.
-    pub arena_cid: ContentId,
+    /// CID of the segment.
+    pub segment_cid: ContentId,
 }
 
 // ============================================================================

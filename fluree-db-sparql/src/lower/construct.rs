@@ -301,8 +301,7 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                 | Pattern::Graph { .. }
                 | Pattern::Service(_)
                 | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_)
+                | Pattern::MapSearch(_)
                 | Pattern::DefaultGraphSource { .. } => {}
             }
         }

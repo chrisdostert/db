@@ -246,10 +246,12 @@ async fn assert_no_default_graph_leaf(fluree: &Fluree, ledger: &str) {
                 .is_none_or(|branch| branch.leaves.is_empty()),
             "{ledger}: no {order:?} leaf for the default graph"
         );
+        // Only what is somewhere is on the map, and nothing here is.
         assert!(
-            store
-                .dedicated_branch(g1, order)
-                .is_some_and(|branch| !branch.leaves.is_empty()),
+            matches!(order, RunSortOrder::Cell | RunSortOrder::CellG)
+                || store
+                    .dedicated_branch(g1, order)
+                    .is_some_and(|branch| !branch.leaves.is_empty()),
             "{ledger}: {order:?} leaves for g1"
         );
     }

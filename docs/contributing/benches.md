@@ -64,8 +64,7 @@ If your bench needs realistic data, reach for
 | Random `f64` vectors | `gen::vectors::rng_one(rng, dim)` (RNG-driven) or `gen::vectors::hashed_pair(dim)` (deterministic, no RNG) |
 | Paragraph documents | `gen::corpora::random_paragraph(rng)` |
 
-If your domain is genuinely new (e.g., spatial geometries, Turtle-import
-edge cases), keep the generator co-located with the bench file. Lift it
+If your domain is genuinely new (e.g., Turtle-import edge cases), keep the generator co-located with the bench file. Lift it
 into `gen::` only when a second bench wants to reuse it.
 
 ### 4. Add the `[[bench]]` entry
@@ -205,9 +204,8 @@ JSON. Adding a new category is one row here and one section in
 documented.
 
 **Where benches actually live today:** every shipped bench (existing
-and new) is currently under one of three crates' `benches/` directories
-— `fluree-db-api/benches/`, `fluree-db-query/benches/`,
-`fluree-db-spatial/benches/`. The `index`, `novelty`, and `core`
+and new) is currently under one of two crates' `benches/` directories
+— `fluree-db-api/benches/` and `fluree-db-query/benches/`. The `index`, `novelty`, and `core`
 categories below are end-to-end-realised under `fluree-db-api/benches/`
 because their user-facing entry points (`Fluree::reindex`,
 `Fluree::trigger_index`, `fluree.graph(...).load()`) live there. If a
@@ -225,7 +223,6 @@ future micro-bench wants to exercise `fluree-db-indexer`,
 | `datalog` | rule materialization after a commit (derived-facts cache missed) | `fluree-db-api/benches/datalog_fixpoint.rs` |
 | `novelty` | replay, catch-up, bulk-apply | `fluree-db-api/benches/novelty_replay.rs` |
 | `vector_math` | SIMD vs scalar math micro-benches | `fluree-db-query/benches/vector_math.rs` |
-| `spatial` | S2 covering / build / query | `fluree-db-spatial/benches/spatial_bench.rs` |
 | `insert_formats` | JSON-LD vs Turtle insert format comparison | `fluree-db-api/benches/insert_formats.rs` |
 | `jsonld_parse` | JSON-LD transaction parsing alone (expansion, annotation lowering, templates; no staging) | `fluree-db-api/benches/jsonld_parse.rs` |
 | `format` | writing a query result in an output format, timed apart from the query | `fluree-db-api/benches/format_node_iris.rs` (stored and computed node IRIs in JSON-LD, typed JSON, SPARQL JSON and CSV display) |

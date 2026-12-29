@@ -382,6 +382,27 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     "http://www.opengis.net/def/function/geosparql/distance" => {
                         Function::GeofDistance
                     }
+                    "http://www.opengis.net/def/function/geosparql/sfContains" => {
+                        Function::GeofSfContains
+                    }
+                    "http://www.opengis.net/def/function/geosparql/sfWithin" => {
+                        Function::GeofSfWithin
+                    }
+                    "http://www.opengis.net/def/function/geosparql/sfIntersects" => {
+                        Function::GeofSfIntersects
+                    }
+                    "http://www.opengis.net/def/function/geosparql/intersection" => {
+                        Function::GeofIntersection
+                    }
+                    "http://www.opengis.net/def/function/geosparql/metricLength" => {
+                        Function::GeofMetricLength
+                    }
+                    "http://www.opengis.net/def/function/geosparql/metricArea" => {
+                        Function::GeofMetricArea
+                    }
+                    "http://www.w3.org/2005/xpath-functions#normalize-unicode" => {
+                        Function::NormalizeUnicode
+                    }
                     FULLTEXT_FUNCTION => Function::Fulltext,
                     // XSD datatype constructor (cast) functions — W3C SPARQL 1.1 §17.5
                     xsd::BOOLEAN => Function::XsdBoolean,

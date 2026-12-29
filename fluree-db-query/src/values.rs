@@ -412,9 +412,10 @@ impl Operator for ValuesOperator {
         )?;
         let num_cols = self.schema.len();
         let child_num_cols = self.child.schema().len();
-        let max_rows = input_batch.len() * self.value_rows.len();
+        // Room for one match a row, grown as there are more: every pair is what
+        // it could come to, 24 GB for 100,000 values and a batch, not what it does.
         let mut columns: Vec<Vec<Binding>> = (0..num_cols)
-            .map(|_| Vec::with_capacity(max_rows))
+            .map(|_| Vec::with_capacity(input_batch.len()))
             .collect();
 
         let norm = crate::object_binding::equality_norm(ctx);

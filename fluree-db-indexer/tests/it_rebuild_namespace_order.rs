@@ -8,6 +8,7 @@
 //! and is otherwise an error rather than an empty prefix.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use fluree_db_binary_index::IndexRoot;
@@ -161,9 +162,9 @@ async fn rebuild_takes_a_namespace_no_commit_publishes_from_the_previous_root() 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
 }
 
-/// Reads of one blob fail with a storage error; everything else passes through.
+/// So many reads of one blob fail with a storage error; everything else passes through.
 #[derive(Debug)]
-struct FailsReading(Arc<dyn ContentStore>, ContentId);
+struct FailsReading(Arc<dyn ContentStore>, ContentId, AtomicUsize);
 
 #[async_trait::async_trait]
 impl ContentStore for FailsReading {
@@ -172,7 +173,8 @@ impl ContentStore for FailsReading {
     }
 
     async fn get(&self, id: &ContentId) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
-        if *id == self.1 {
+        let left = |n: usize| n.checked_sub(1);
+        if *id == self.1 && self.2.fetch_update(Relaxed, Relaxed, left).is_ok() {
             return Err(fluree_db_core::Error::storage("injected read failure"));
         }
         self.0.get(id).await
@@ -223,6 +225,7 @@ async fn rebuild_retries_when_the_previous_root_cannot_be_read() {
     let failing = Arc::new(FailsReading(
         Arc::new(store) as Arc<dyn ContentStore>,
         prev.root_id.clone(),
+        AtomicUsize::new(usize::MAX),
     )) as Arc<dyn ContentStore>;
     let err =
         fluree_db_indexer::rebuild_index_from_commits(failing, LEDGER, &record, config(&staging))
@@ -282,6 +285,37 @@ async fn incremental_build_resolves_a_namespace_published_later_in_its_window() 
     assert_eq!(built.index_t, 3);
 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
+}
+
+/// An incremental build whose read breaks off runs again; the ledger is not
+/// rebuilt for it. The first commit is gone here, so no rebuild can succeed.
+#[tokio::test]
+async fn a_read_that_breaks_off_does_not_rebuild_the_ledger() {
+    let store = MemoryContentStore::new();
+    let published = [(SUBJECTS, SUBJECTS_NS), (VOCAB, VOCAB_NS)];
+    let c1 = put_commit(&store, 1, None, &published).await;
+    let c2 = put_commit(&store, 2, Some(&c1), &[]).await;
+
+    let staging = tempfile::TempDir::new().expect("tempdir");
+    let cs = Arc::new(store.clone()) as Arc<dyn ContentStore>;
+    let base = fluree_db_indexer::rebuild_index_from_commits(
+        cs.clone(),
+        LEDGER,
+        &record_at(&c1, 1),
+        config(&staging),
+    )
+    .await
+    .expect("base index at t=1");
+    store.release(&c1).await.expect("the first commit is gone");
+
+    let mut record = record_at(&c2, 2);
+    record.index_head_id = Some(base.root_id);
+    record.index_t = 1;
+    let breaks_once = Arc::new(FailsReading(cs, c2, AtomicUsize::new(1)));
+    let built = fluree_db_indexer::build_index_for_record(breaks_once, &record, config(&staging))
+        .await
+        .expect("the window is read again");
+    assert_eq!(built.index_t, 2);
 }
 
 /// A code that no commit publishes cannot be resolved to an IRI: the build

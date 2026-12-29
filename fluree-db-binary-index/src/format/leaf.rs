@@ -1045,10 +1045,38 @@ pub struct LeafletDirEntryV3 {
 impl LeafletDirEntryV3 {
     /// Whether this leaflet's directory keys allow one of `keys` (sorted
     /// ascending): subjects for SPOT; for PSOT, `p_id`'s subjects, or the
-    /// leaflet's own predicate's when `p_id` is `None`; objects for a
-    /// single-`o_type` OPST leaflet. A leaflet its keys can't bound may hold
+    /// leaflet's own predicate's when `p_id` is `None`; objects for an
+    /// OPST leaflet of one `o_type`, and a POST or map leaflet of one predicate
+    /// and `o_type`. A leaflet its keys can't bound may hold
     /// any key. Rows a history replay restores can lie outside these keys.
     pub fn may_hold_keys(&self, order: RunSortOrder, p_id: Option<u32>, keys: &[u64]) -> bool {
+        self.may_hold(order, p_id, |lo, hi| {
+            let i = keys.partition_point(|&key| key < lo);
+            keys.get(i).is_some_and(|&key| key <= hi)
+        })
+    }
+
+    /// As [`Self::may_hold_keys`], for a key in one of `ranges`: the first and
+    /// last of each, apart and in order.
+    pub fn may_hold_ranges(
+        &self,
+        order: RunSortOrder,
+        p_id: Option<u32>,
+        ranges: &[(u64, u64)],
+    ) -> bool {
+        self.may_hold(order, p_id, |lo, hi| {
+            let i = ranges.partition_point(|&(_, last)| last < lo);
+            ranges.get(i).is_some_and(|&(first, _)| first <= hi)
+        })
+    }
+
+    /// Whether a key `wanted` finds between two others can be in this leaflet.
+    fn may_hold(
+        &self,
+        order: RunSortOrder,
+        p_id: Option<u32>,
+        wanted: impl Fn(u64, u64) -> bool,
+    ) -> bool {
         let first = read_ordered_key_v2(order, &self.first_key);
         let last = read_ordered_key_v2(order, &self.last_key);
         // Within one graph a GSPO leaflet orders by subject, as SPOT does.
@@ -1081,10 +1109,12 @@ impl LeafletDirEntryV3 {
                 (first.s_id.as_u64(), last.s_id.as_u64())
             }
             (RunSortOrder::Opst, _) if first.o_type == last.o_type => (first.o_key, last.o_key),
+            (RunSortOrder::Post, _) if (first.p_id, first.o_type) == (last.p_id, last.o_type) => {
+                (first.o_key, last.o_key)
+            }
             _ => return true,
         };
-        let i = keys.partition_point(|&k| k < lo);
-        i < keys.len() && keys[i] <= hi
+        wanted(lo, hi)
     }
 
     /// Whether a read replaying to `replay_to` takes rows from this leaflet's
@@ -1579,6 +1609,10 @@ mod tests {
             make_rec(20, 1, 0, 0, 0),
         );
         assert!(spot.may_hold_keys(RunSortOrder::Spot, None, &[10]));
+        let holds = |ranges| spot.may_hold_ranges(RunSortOrder::Spot, None, ranges);
+        assert!(holds(&[(1, 5), (8, 10)]));
+        assert!(holds(&[(1, 90)]), "a range around all of the leaflet");
+        assert!(!holds(&[(1, 9), (21, 30)]));
         assert!(spot.may_hold_keys(RunSortOrder::Spot, None, &[20]));
         assert!(!spot.may_hold_keys(RunSortOrder::Spot, None, &[9, 21]));
 

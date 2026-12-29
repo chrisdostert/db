@@ -58,6 +58,7 @@ impl Function {
             Function::Str => string::eval_str(args, row, ctx),
             Function::Lang { strict } => string::eval_lang(args, row, ctx, *strict),
             Function::Lcase => string::eval_lcase(args, row, ctx),
+            Function::NormalizeUnicode => string::eval_normalize_unicode(args, row, ctx),
             Function::Ucase => string::eval_ucase(args, row, ctx),
             Function::Strlen => string::eval_strlen(args, row, ctx),
             Function::Contains => string::eval_contains(args, row, ctx),
@@ -172,6 +173,20 @@ impl Function {
                     ctx.tracker.consume_fuel(1)?;
                 }
                 geo::eval_geof_distance(args, row, ctx)
+            }
+
+            // Exact geometry relations — 5 micro-fuel (parse and walk both boundaries)
+            Function::GeofSfContains | Function::GeofSfWithin | Function::GeofSfIntersects => {
+                if let Some(ctx) = ctx {
+                    ctx.tracker.consume_fuel(5)?;
+                }
+                geo::eval_geof_relation(self, args, row, ctx)
+            }
+            Function::GeofIntersection | Function::GeofMetricArea | Function::GeofMetricLength => {
+                if let Some(ctx) = ctx {
+                    ctx.tracker.consume_fuel(5)?;
+                }
+                geo::eval_geof_shape(self, args, row, ctx)
             }
 
             // Fulltext scoring — 5 micro-fuel (touches multiple corpus stats per match)

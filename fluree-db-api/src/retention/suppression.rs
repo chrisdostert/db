@@ -172,10 +172,7 @@ fn read_by(pattern: &Pattern, snapshot: &LedgerSnapshot, out: &mut Vec<Fact>) ->
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_) => true,
-        Pattern::ShortestPath(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_)
-        | Pattern::Service(_) => false,
+        Pattern::ShortestPath(_) | Pattern::MapSearch(_) | Pattern::Service(_) => false,
     }
 }
 

@@ -396,8 +396,7 @@ impl<'e, E: IriEncoder + ?Sized> FootprintWalker<'e, E> {
                 Pattern::IndexSearch(_)
                 | Pattern::VectorSearch(_)
                 | Pattern::R2rml(_)
-                | Pattern::GeoSearch(_)
-                | Pattern::S2Search(_)
+                | Pattern::MapSearch(_)
                 | Pattern::Service(_) => self.read(graph, PredicateFootprint::Any),
             }
         }

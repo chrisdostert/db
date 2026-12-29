@@ -274,13 +274,15 @@ impl<'a> TryFrom<RawObject<'a>> for crate::FlakeValue {
         match raw {
             RawObject::TripleTerm(term) => {
                 let RawTripleTerm { s, p, dt, lang, o } = *term;
-                Ok(FlakeValue::TripleTerm(Box::new(crate::TripleTermValue {
-                    s: Sid::new(s.0, s.1),
-                    p: Sid::new(p.0, p.1),
-                    o: FlakeValue::try_from(o)?,
-                    dt: Sid::new(dt.0, dt.1),
-                    lang: lang.map(str::to_string),
-                })))
+                Ok(FlakeValue::TripleTerm(std::sync::Arc::new(
+                    crate::TripleTermValue {
+                        s: Sid::new(s.0, s.1),
+                        p: Sid::new(p.0, p.1),
+                        o: FlakeValue::try_from(o)?,
+                        dt: Sid::new(dt.0, dt.1),
+                        lang: lang.map(str::to_string),
+                    },
+                )))
             }
             RawObject::Ref { ns_code, name } => Ok(FlakeValue::Ref(Sid::new(ns_code, name))),
             RawObject::Long(n) => Ok(FlakeValue::Long(n)),

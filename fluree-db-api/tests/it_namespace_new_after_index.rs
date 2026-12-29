@@ -512,3 +512,82 @@ async fn filter_and_bind_read_terms_in_new_namespace_after_index() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A class in a namespace no index has seen is found however its instance is
+/// bound: by name, by `VALUES`, or not at all.
+#[tokio::test]
+async fn a_class_in_a_new_namespace_is_found_from_a_subject_bound_by_values() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/ns-new-class:main";
+    let ledger = fluree.create_ledger(ledger_id).await.unwrap();
+    let old = json!({
+        "@context": { "a": "http://example.org/a/" },
+        "@graph": [
+            { "@id": "a:old", "@type": "a:Kind", "a:val": "seed" },
+            { "@id": "a:bare", "a:val": "seed", "a:of": { "@id": "a:old" } }
+        ]
+    });
+    fluree.insert(ledger, &old).await.unwrap();
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .unwrap();
+    let handle = fluree.ledger_cached(ledger_id).await.unwrap();
+    let ledger = handle.snapshot().await.to_ledger_state();
+    let new = json!({
+        "@context": { "a": "http://example.org/a/", "n": "urn:new:" },
+        "@graph": [
+            { "@id": "a:old", "@type": "n:Kind", "a:of": { "@id": "n:thing" } },
+            { "@id": "a:bare", "@type": "n:Kind" },
+            { "@id": "a:fresh", "@type": "n:Kind", "a:val": "later" }
+        ]
+    });
+    let ledger = fluree.insert(ledger, &new).await.unwrap().ledger;
+    let count = async |pattern: &str| {
+        let (pattern, order) = pattern.split_once(" ORDER").unwrap_or((pattern, ""));
+        let order = order.replacen(" BY", "ORDER BY", 1);
+        let sparql = format!(
+            "PREFIX a: <http://example.org/a/> PREFIX n: <urn:new:> \
+             SELECT ?t WHERE {{ {pattern} }} {order}"
+        );
+        let found = support::query_sparql(&fluree, &ledger, &sparql)
+            .await
+            .unwrap()
+            .to_jsonld_async(ledger.as_graph_db_ref(0))
+            .await
+            .unwrap();
+        found.as_array().map_or(0, Vec::len)
+    };
+    let mut wrong = Vec::new();
+    for (pattern, want) in [
+        ("?t a n:Kind", 3),
+        ("VALUES ?t { a:fresh } ?t a n:Kind", 1),
+        ("VALUES ?t { a:old } ?t a n:Kind", 1),
+        ("VALUES ?t { a:bare } ?t a n:Kind", 1),
+        ("VALUES ?t { a:old a:bare a:fresh a:none } ?t a n:Kind", 3),
+        ("VALUES ?t { a:old a:fresh } ?t a a:Kind", 1),
+        ("VALUES ?t { a:old a:fresh } ?t a n:Other", 0),
+        (
+            "VALUES ?t { a:old a:fresh } VALUES ?c { n:Kind a:Kind } ?t a ?c",
+            3,
+        ),
+        ("VALUES ?t { a:old a:fresh } ?t a:of n:thing", 1),
+        ("?t a:of n:thing", 1),
+        ("?t a a:Kind ; a:of n:thing", 1),
+        ("?t a:of n:thing ; a n:Kind", 1),
+        ("?t a:val \"seed\" . ?t a n:Kind", 2),
+        ("?t a n:Kind ; a:val ?v ORDER BY ?v LIMIT 5", 3),
+        ("?t a n:Kind ; a:val ?v ORDER BY DESC(?v) LIMIT 1", 1),
+        ("?t a:val ?v ; a n:Kind ; a a:Kind", 1),
+        (
+            "?t a:val \"seed\" OPTIONAL { ?t a ?c FILTER(?c = n:Kind) }",
+            2,
+        ),
+    ] {
+        let got = count(pattern).await;
+        if got != want {
+            wrong.push(format!("{pattern}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

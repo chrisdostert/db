@@ -21,6 +21,7 @@
 //! - Manager lock is released during I/O (no blocking other ledgers)
 
 use fluree_db_core::clock::Instant;
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -33,7 +34,7 @@ use fluree_db_binary_index::{BinaryIndexStore, LeafletCache};
 use fluree_db_core::db::LedgerSnapshot;
 use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::ledger_config::LedgerConfig;
-use fluree_db_core::trace_first_parent_commits_by_id;
+use fluree_db_core::trace_first_parent_commits_ahead;
 use fluree_db_core::{ContentId, ContentStore, LedgerId, Sid, StorageBackend};
 use fluree_db_ledger::{DecodedIndexRoot, InstalledIndex, LedgerState, TypeErasedStore};
 use fluree_db_nameservice::NsRecord;
@@ -2262,9 +2263,10 @@ impl LedgerManager {
             }
         }
         // Boxed so the ledger lifecycle (catch-up, cold load, index install)
-        // stays out of every caller's future: inlined, it nests past rustc's
-        // layout depth limit in downstream crates.
-        Box::pin(self.acquire(ledger_id, target)).await
+        // stays out of every caller's future, its type too: named there, it
+        // nests past rustc's depth limits in downstream crates.
+        let acquired: BoxFuture<'_, _> = Box::pin(self.acquire(ledger_id, target));
+        acquired.await
     }
 
     /// The cached handle a request may be served from, or the error of a
@@ -3028,9 +3030,10 @@ impl LedgerManager {
 // Notify Types - Update Plan
 // ============================================================================
 
-/// Maximum number of commits to catch up incrementally before falling back to
-/// full reload. For gaps larger than this, the cost of N individual commit loads
-/// exceeds the cost of a single full reload.
+/// Maximum number of commits to catch up incrementally, before falling back to
+/// full reload, where the published index covers some of them: a reload reads
+/// only those after it. Where it covers none, a reload reads them all and the
+/// ones already held, so a gap of any size is caught up.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_INCREMENTAL_COMMITS: i64 = 5;
 /// Browser peers: an SSE reconnect after a tab sleeps routinely wakes tens
@@ -3064,8 +3067,9 @@ pub enum UpdatePlan {
         index_t: i64,
     },
 
-    /// Small commit gap — catch up incrementally
-    /// (ns.commit_t > local.t() AND gap <= MAX_INCREMENTAL_COMMITS)
+    /// Commits missing here that a reload would read too — catch up incrementally
+    /// (ns.commit_t > local.t() AND (gap <= MAX_INCREMENTAL_COMMITS OR
+    /// ns.index_t <= local.t()))
     /// Action: walk backward from commit_head to local_t, apply in oldest→newest order
     CommitCatchUp {
         /// CID of the remote commit head
@@ -3079,7 +3083,8 @@ pub enum UpdatePlan {
     },
 
     /// Stale - remote is too many commits ahead for incremental catch-up
-    /// (ns.commit_t - local.t() > MAX_INCREMENTAL_COMMITS)
+    /// (ns.commit_t - local.t() > MAX_INCREMENTAL_COMMITS AND
+    /// ns.index_t > local.t())
     /// Action: full reload from nameservice
     Reload,
 }
@@ -3089,8 +3094,9 @@ impl UpdatePlan {
     ///
     /// This mirrors the legacy `plan-ns-update` logic:
     /// - If commit_t matches local t(), check if index advanced
-    /// - If commit_t is exactly local t() + 1, we can apply just that commit
-    /// - If commit_t is further ahead, we're stale and need full reload
+    /// - If commit_t is ahead by a few, or by more that the published index
+    ///   covers none of, apply just those commits
+    /// - Otherwise a full reload reads less
     ///
     /// # Arguments
     /// * `local_t` - Local ledger's current t (max of index + novelty)
@@ -3130,8 +3136,13 @@ impl UpdatePlan {
                 },
                 None => UpdatePlan::Noop,
             }
-        } else if ns.commit_t > local_t && (ns.commit_t - local_t) <= MAX_INCREMENTAL_COMMITS {
-            // Small gap — catch up incrementally
+        } else if ns.commit_t > local_t
+            && (ns.commit_t - local_t <= MAX_INCREMENTAL_COMMITS || ns.index_t <= local_t)
+        {
+            // A reload would read these commits and those held since the
+            // index, and drop every translation kept for the held ones. On a
+            // ledger another instance writes without pause it also falls
+            // behind by more than it read, and so reloads for good.
             let gap = ns.commit_t - local_t;
             match &ns.commit_head_id {
                 Some(cid) => UpdatePlan::CommitCatchUp {
@@ -3143,7 +3154,7 @@ impl UpdatePlan {
                 None => UpdatePlan::Reload,
             }
         } else if ns.commit_t > local_t {
-            // Large gap — full reload
+            // Large gap, indexed in part — full reload
             UpdatePlan::Reload
         } else {
             // ns.commit_t < local_t: the record is older than the cached
@@ -3321,8 +3332,8 @@ impl LedgerManager {
     /// Uses update planning to determine minimal action:
     /// - Noop: nothing to do
     /// - IndexOnly: load new index root, trim novelty (incremental)
-    /// - CommitCatchUp: load 1-5 commits, merge into novelty (incremental)
-    /// - Reload: full reload from storage (large gaps)
+    /// - CommitCatchUp: load the commits missing here, merge into novelty (incremental)
+    /// - Reload: full reload from storage (large gaps, indexed in part)
     pub async fn notify(&self, input: NsNotify) -> Result<NotifyResult> {
         self.notify_planned(input, None).await
     }
@@ -3506,14 +3517,21 @@ impl LedgerManager {
                 let cs: Arc<dyn ContentStore> = cs_for_record().await?;
 
                 // Load commits outside any lock.
-                // trace_first_parent_commits_by_id walks HEAD → oldest, stopping at local_t.
+                // The walk goes HEAD → oldest, stopping at local_t, many read at once.
                 // Collect then reverse to apply oldest → newest.
                 let mut commits = Vec::with_capacity(gap as usize);
                 {
-                    let stream = trace_first_parent_commits_by_id(
+                    let listed = fluree_db_ledger::listed_commits(
+                        self.nameservice_mode.reader(),
+                        &ns_record,
+                        local_t,
+                    )
+                    .await;
+                    let stream = trace_first_parent_commits_ahead(
                         Arc::clone(&cs),
                         commit_head_id.clone(),
                         local_t,
+                        listed,
                     );
                     futures::pin_mut!(stream);
                     while let Some(result) = futures::StreamExt::next(&mut stream).await {
@@ -4408,7 +4426,7 @@ mod tests {
 
     #[test]
     fn test_update_plan_reload_when_stale() {
-        // ns.commit_t far ahead of local -> Reload (gap > MAX_INCREMENTAL_COMMITS)
+        // ns.commit_t far ahead of local, most of it indexed -> Reload
         let local_idx = make_index_cid("index:5");
         let ns = make_ns_record(
             20,
@@ -4432,6 +4450,28 @@ mod tests {
                 commit_t: 13,
                 gap: 3,
                 index_update: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_update_plan_catch_up_when_a_large_gap_is_not_indexed() {
+        // A reload would read the same commits, and those held since the index.
+        let local_idx = make_index_cid("index:5");
+        let ns = make_ns_record(
+            210,
+            10,
+            Some(make_cid("commit:210")),
+            Some(make_index_cid("index:10")),
+        );
+        let plan = UpdatePlan::plan(10, &installed(5, Some(&local_idx)), &ns);
+        assert!(matches!(
+            plan,
+            UpdatePlan::CommitCatchUp {
+                commit_t: 210,
+                gap: 200,
+                index_update: Some((_, 10)),
                 ..
             }
         ));

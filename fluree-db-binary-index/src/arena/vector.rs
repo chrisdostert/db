@@ -68,13 +68,18 @@ const VAS_HEADER_SIZE: usize = 16;
 
 /// Per-predicate vector arena storing packed f32 arrays.
 /// Vectors are appended sequentially; each gets a u32 handle.
+///
+/// An arena that adds to a stored one ([`Self::following`]) holds only the
+/// vectors it adds: the stored ones stay in their shards.
 #[derive(Debug)]
 pub struct VectorArena {
     /// Fixed dimensionality per property; 0 until first insert.
     dims: u16,
-    /// Packed f32 values: values[handle * dims .. (handle+1) * dims].
+    /// The handle of the first vector held: the number stored before it.
+    first: u32,
+    /// Packed f32 values of the vectors held, from handle `first` on.
     values: Vec<f32>,
-    /// Number of vectors stored.
+    /// The next handle: the vectors stored before this arena and in it.
     count: u32,
     /// Whether all inserted vectors have unit norm (±epsilon).
     all_unit_norm: bool,
@@ -84,9 +89,25 @@ impl VectorArena {
     pub fn new() -> Self {
         Self {
             dims: 0,
+            first: 0,
             values: Vec::new(),
             count: 0,
             all_unit_norm: true,
+        }
+    }
+
+    /// An empty arena that adds to the stored one `manifest` describes: its
+    /// handles go on from the stored ones.
+    pub fn following(manifest: &VectorManifest) -> Self {
+        if manifest.total_count == 0 {
+            return Self::new();
+        }
+        Self {
+            dims: manifest.dims,
+            first: manifest.total_count,
+            values: Vec::new(),
+            count: manifest.total_count,
+            all_unit_norm: manifest.normalized,
         }
     }
 
@@ -120,13 +141,14 @@ impl VectorArena {
         self.insert_f32(&f32_vec)
     }
 
-    /// Borrow an f32 slice for a given handle (zero-copy hot path).
+    /// Borrow an f32 slice for a given handle (zero-copy hot path). `None`
+    /// for a vector stored before this arena.
     pub fn get_f32(&self, handle: u32) -> Option<&[f32]> {
         if handle >= self.count || self.dims == 0 {
             return None;
         }
         let d = self.dims as usize;
-        let start = handle as usize * d;
+        let start = handle.checked_sub(self.first)? as usize * d;
         let end = start + d;
         Some(&self.values[start..end])
     }
@@ -142,9 +164,14 @@ impl VectorArena {
         self.dims
     }
 
-    /// Number of vectors stored.
+    /// Number of vectors: those stored before this arena and those in it.
     pub fn len(&self) -> u32 {
         self.count
+    }
+
+    /// Number of vectors this arena holds itself.
+    pub fn added(&self) -> u32 {
+        self.count - self.first
     }
 
     pub fn is_empty(&self) -> bool {
@@ -156,7 +183,7 @@ impl VectorArena {
         self.all_unit_norm && self.count > 0
     }
 
-    /// Raw packed values (for persistence).
+    /// Raw packed values of the vectors held (for persistence).
     pub fn raw_values(&self) -> &[f32] {
         &self.values
     }
@@ -173,19 +200,13 @@ impl VectorArena {
             return None;
         }
         let d = self.dims as usize;
-        for handle in 0..self.count {
-            let start = handle as usize * d;
-            let end = start + d;
-            let stored = &self.values[start..end];
-            if stored
-                .iter()
-                .zip(needle.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-            {
-                return Some(handle);
-            }
-        }
-        None
+        let bits = |v: &[f32]| {
+            v.iter()
+                .map(|x| x.to_bits())
+                .eq(needle.iter().map(|x| x.to_bits()))
+        };
+        let at = self.values.chunks_exact(d).position(bits)?;
+        Some(self.first + at as u32)
     }
 }
 
@@ -233,6 +254,18 @@ pub struct VectorManifest {
     pub shard_capacity: u32,
     pub total_count: u32,
     pub shards: Vec<ShardInfo>,
+}
+
+impl VectorManifest {
+    /// The shard holding `handle` and the handle's offset within it; `None`
+    /// out of range.
+    pub fn shard_of(&self, handle: u32) -> Option<(usize, u32)> {
+        if handle >= self.total_count || self.shard_capacity == 0 {
+            return None;
+        }
+        let cap = self.shard_capacity;
+        Some(((handle / cap) as usize, handle % cap))
+    }
 }
 
 /// One shard entry in the manifest.
@@ -473,49 +506,6 @@ pub fn read_vector_manifest(data: &[u8]) -> io::Result<VectorManifest> {
     serde_json::from_slice(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Reassemble a VectorArena from a manifest and shard data.
-pub fn load_arena_from_shards(
-    manifest: &VectorManifest,
-    shard_data: Vec<VectorShard>,
-) -> io::Result<VectorArena> {
-    let mut arena = VectorArena::new();
-    if manifest.total_count == 0 {
-        return Ok(arena);
-    }
-
-    // Pre-allocate
-    let total_floats = manifest.total_count as usize * manifest.dims as usize;
-    arena.dims = manifest.dims;
-    arena.values.reserve(total_floats);
-    arena.all_unit_norm = manifest.normalized;
-
-    for shard in &shard_data {
-        if shard.dims != manifest.dims {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "shard dims {} != manifest dims {}",
-                    shard.dims, manifest.dims
-                ),
-            ));
-        }
-        arena.values.extend_from_slice(&shard.values);
-        arena.count += shard.count;
-    }
-
-    if arena.count != manifest.total_count {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "total count mismatch: shards have {}, manifest says {}",
-                arena.count, manifest.total_count
-            ),
-        ));
-    }
-
-    Ok(arena)
-}
-
 // ============================================================================
 // LazyVectorArena — on-demand shard loading backed by LeafletCache
 // ============================================================================
@@ -676,11 +666,7 @@ impl LazyVectorArena {
     /// for a caller that keeps shards across many lookups instead of paying
     /// [`Self::lookup_vector`]'s cache probe per handle.
     pub fn shard_of(&self, handle: u32) -> Option<(usize, u32)> {
-        if handle >= self.manifest.total_count || self.manifest.shard_capacity == 0 {
-            return None;
-        }
-        let cap = self.manifest.shard_capacity;
-        Some(((handle / cap) as usize, handle % cap))
+        self.manifest.shard_of(handle)
     }
 
     /// Shard `shard_idx`, loaded through the cache.
@@ -1176,18 +1162,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An arena that adds to a stored one holds only what it adds, under the
+    /// handles after the stored ones.
     #[test]
-    fn test_load_arena_from_shards() {
-        let mut arena = VectorArena::new();
-        for i in 0..5u32 {
-            arena.insert_f32(&[i as f32, (i + 1) as f32]).unwrap();
-        }
-
-        let manifest = VectorManifest {
+    fn an_arena_that_follows_a_stored_one_holds_only_its_own() {
+        let stored = VectorManifest {
             version: 1,
             dims: 2,
             dtype: "f32".to_string(),
-            normalized: false,
+            normalized: true,
             shard_capacity: SHARD_CAPACITY,
             total_count: 5,
             shards: vec![ShardInfo {
@@ -1195,18 +1178,18 @@ pub(crate) mod tests {
                 count: 5,
             }],
         };
-
-        let shard = VectorShard {
-            dims: 2,
-            count: 5,
-            values: arena.raw_values().to_vec(),
-        };
-
-        let loaded = load_arena_from_shards(&manifest, vec![shard]).unwrap();
-        assert_eq!(loaded.len(), 5);
-        assert_eq!(loaded.dims(), 2);
-        assert_eq!(loaded.get_f32(0).unwrap(), &[0.0f32, 1.0]);
-        assert_eq!(loaded.get_f32(4).unwrap(), &[4.0f32, 5.0]);
+        let mut arena = VectorArena::following(&stored);
+        assert_eq!((arena.len(), arena.added(), arena.dims()), (5, 0, 2));
+        assert!(arena.insert_f32(&[1.0, 2.0, 3.0]).is_err(), "other dims");
+        assert_eq!(arena.insert_f32(&[1.0, 0.0]).unwrap(), 5);
+        assert!(arena.is_normalized());
+        assert_eq!(arena.insert_f32(&[3.0, 4.0]).unwrap(), 6);
+        assert!(!arena.is_normalized());
+        assert_eq!((arena.len(), arena.added()), (7, 2));
+        assert_eq!(arena.raw_values(), [1.0, 0.0, 3.0, 4.0]);
+        assert_eq!(arena.get_f32(4), None);
+        assert_eq!(arena.get_f32(6).unwrap(), [3.0, 4.0]);
+        assert_eq!(arena.find_handle_by_value(&[1.0, 0.0]), Some(5));
     }
 
     #[test]

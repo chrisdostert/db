@@ -290,7 +290,7 @@ pub(crate) fn triple_term_value(
             "a triple term's subject and predicate must be IRIs or blank nodes",
         ));
     };
-    Ok(FlakeValue::TripleTerm(Box::new(
+    Ok(FlakeValue::TripleTerm(std::sync::Arc::new(
         fluree_db_core::TripleTermValue {
             s,
             p,

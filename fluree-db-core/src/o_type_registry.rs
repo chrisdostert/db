@@ -19,6 +19,8 @@ pub struct OTypeRegistry {
     /// For reserved values (0–14), populated from hardcoded mapping.
     /// For custom values (≥15), resolved from IRI or tagged as customer type.
     dt_otypes: Vec<OType>,
+    /// The `OType` of `geo:wktLiteral` text, once the ledger uses it.
+    wkt_literal: Option<OType>,
 }
 
 impl OTypeRegistry {
@@ -54,13 +56,20 @@ impl OTypeRegistry {
         debug_assert_eq!(dt_otypes.len(), DatatypeDictId::RESERVED_COUNT as usize);
 
         // Custom datatypes (≥15).
+        let mut wkt_literal = None;
         for (i, iri) in custom_datatype_iris.iter().enumerate() {
             let dt_id = DatatypeDictId::RESERVED_COUNT + i as u16;
             let otype = resolve_iri_to_otype(iri, dt_id);
             dt_otypes.push(otype);
+            if iri == fluree_vocab::geo::WKT_LITERAL {
+                wkt_literal = Some(otype);
+            }
         }
 
-        Self { dt_otypes }
+        Self {
+            dt_otypes,
+            wkt_literal,
+        }
     }
 
     /// Build an empty registry (no custom datatypes). Suitable for tests
@@ -132,6 +141,13 @@ impl OTypeRegistry {
             // Unknown / future ObjKind values.
             _ => OType::RESERVED,
         }
+    }
+
+    /// The `OType` a geometry stored as WKT text has: every `geo:wktLiteral`
+    /// but a point, which is [`OType::GEO_POINT`]. `None` when the ledger has
+    /// none.
+    pub fn wkt_literal(&self) -> Option<OType> {
+        self.wkt_literal
     }
 
     /// Look up the pre-resolved OType for a DatatypeDictId.

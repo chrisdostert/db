@@ -246,6 +246,9 @@ pub struct BinaryScanOperator {
     index: IndexType,
     /// The planner's index choice.
     planned_index: IndexType,
+    /// The pattern as planned, while `pattern` is as another ledger codes it
+    /// ([`pattern_in_snapshot`]); reset from it on every open.
+    planned_pattern: Option<TriplePattern>,
     /// Read the pooled tree across all its graphs, for
     /// [`Self::drain_probe_graphs`] (see [`Self::into_pool_probe`]).
     pool_probe: bool,
@@ -932,6 +935,7 @@ impl BinaryScanOperator {
             pattern,
             index,
             planned_index: index,
+            planned_pattern: None,
             pool_probe: false,
             quad: None,
             schema,
@@ -2142,14 +2146,16 @@ impl BinaryScanOperator {
     ///   predicate first.
     ///
     /// A subject window also pins the predicate when it is bound, and beneath
-    /// a predicate a reference object: SPOT keeps each of those contiguous and
-    /// every op of a fact shares them. Without the predicate the object is
+    /// a predicate a reference or string object: SPOT keeps each of those
+    /// contiguous and every op of a fact shares them. Without the predicate the object is
     /// scattered across the subject's predicates and does not narrow. A window
     /// is always a superset of the pattern's matches; the cursor's own
     /// `overlay_window_for_range` and row filters remain the correctness
     /// backstop, exactly as they are for the whole-overlay product.
     ///
-    /// Literal objects are deliberately NOT used to narrow, even on OPST — but
+    /// A string narrows as a reference does: it equals itself alone, so the
+    /// flakes a scan for it matches are one run (`exact_object_bounds`).
+    /// Other literals are deliberately NOT used to narrow, even on OPST — but
     /// not because of cross-type numeric identity: `FlakeValue`'s `Ord` (and
     /// `PartialEq`) route both-numeric comparisons through `numeric_cmp`
     /// ("a number is a number", value.rs), so `Long(5)` and `Double(5.0)`
@@ -2165,8 +2171,8 @@ impl BinaryScanOperator {
     ///   exceeding the comparator's equal-value run. (`FlakeValue::Ord` is
     ///   itself a total order across the numeric corners, NaN after `INF`
     ///   and every NaN equal, so run contiguity holds.) Subject/predicate brackets compare
-    ///   `Sid`s only and need none of that reasoning. Reference objects use
-    ///   that same exact Sid ordering in `bounded_object_walk` below.
+    ///   `Sid`s only and need none of that reasoning. References and strings
+    ///   need none either: `bounded_object_walk` below.
     ///
     /// The walk order is a property of the bracketed term, NOT of `self.index`:
     /// the *set* of novelty flakes for a subject is the same however it is
@@ -2211,7 +2217,7 @@ impl BinaryScanOperator {
                 Some(p) => (
                     (p.clone(), p.clone()),
                     object
-                        .and_then(Self::reference_object_bounds)
+                        .and_then(Self::exact_object_bounds)
                         .unwrap_or_else(any_object),
                 ),
                 None => ((Sid::min(), Sid::max()), any_object()),
@@ -2229,22 +2235,25 @@ impl BinaryScanOperator {
         None
     }
 
-    /// Reference values form an exact, contiguous run in OPST order, or
-    /// within one predicate in POST order. Keep every datatype, subject,
+    /// Reference and string values form an exact, contiguous run in OPST order,
+    /// or within one predicate in POST order. Keep every datatype, subject,
     /// timestamp and metadata value in that run so a base assertion never
     /// loses its cancelling overlay op. A triple term orders by its base
     /// subject and predicate first, so the terms sharing those form a run that
     /// holds every flake the scan's handle compare can match.
-    /// Literal objects keep the existing whole-graph fallback: their scan
+    /// Other literals keep the existing whole-graph fallback: their scan
     /// match semantics can exceed a single comparator equality class.
-    fn reference_object_bounds(object: &FlakeValue) -> Option<(FlakeValue, FlakeValue)> {
+    fn exact_object_bounds(object: &FlakeValue) -> Option<(FlakeValue, FlakeValue)> {
         match object {
             FlakeValue::Ref(sid) => {
                 Some((FlakeValue::Ref(sid.clone()), FlakeValue::Ref(sid.clone())))
             }
+            FlakeValue::String(s) => {
+                Some((FlakeValue::String(s.clone()), FlakeValue::String(s.clone())))
+            }
             FlakeValue::TripleTerm(term) => {
                 let bound = |o: FlakeValue, dt: Sid| {
-                    FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                    FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                         s: term.s.clone(),
                         p: term.p.clone(),
                         o,
@@ -2265,7 +2274,7 @@ impl BinaryScanOperator {
         object: Option<&FlakeValue>,
         predicate: Option<&Sid>,
     ) -> Option<BoundedOverlayWalk> {
-        let (lo, hi) = Self::reference_object_bounds(object?)?;
+        let (lo, hi) = Self::exact_object_bounds(object?)?;
         Some(BoundedOverlayWalk {
             // POST leads with predicate, then object value/datatype; OPST
             // leads with object value/datatype. Both brackets span all dt
@@ -2465,6 +2474,37 @@ fn build_match_val_for_snapshot(
     Ok(match_val)
 }
 
+/// `pattern`, coded in the primary snapshot's namespace space, in
+/// `snapshot`'s, when that is another ledger's. A term it cannot code stays as
+/// it is.
+fn pattern_in_snapshot(
+    ctx: &ExecutionContext<'_>,
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    pattern: &TriplePattern,
+) -> Option<TriplePattern> {
+    if snapshot.ledger_id == ctx.original_snapshot.ledger_id {
+        return None;
+    }
+    let coded = |sid: &mut Sid| {
+        if let Some(there) = crate::context::reencode_sid(ctx, snapshot, sid) {
+            *sid = there;
+        }
+    };
+    let mut pattern = pattern.clone();
+    for term in [&mut pattern.s, &mut pattern.p] {
+        if let Ref::Sid(sid) = term {
+            coded(sid);
+        }
+    }
+    if let Term::Sid(sid) | Term::Value(FlakeValue::Ref(sid)) = &mut pattern.o {
+        coded(sid);
+    }
+    if let Some(fluree_db_core::DatatypeConstraint::Explicit(dt)) = &mut pattern.dtc {
+        *dt = datatype_in_snapshot(ctx, snapshot, dt);
+    }
+    Some(pattern)
+}
+
 /// A pattern's datatype, coded in the primary snapshot's namespace space, in
 /// `snapshot`'s. A built-in namespace codes it the same in every ledger, and a
 /// snapshot of the primary's ledger codes it as the primary does, so only a
@@ -2539,6 +2579,9 @@ impl Operator for BinaryScanOperator {
         // The same operator reopens per graph (GRAPH ?g, per-row probes), and
         // a pooled graph remaps the index below.
         self.index = self.planned_index;
+        if let Some(planned) = self.planned_pattern.take() {
+            self.pattern = planned;
+        }
         if let Some(bounds) = self.object_bounds.as_mut() {
             resolve_bound_datatype(bounds, ctx, self.store.as_deref());
         }
@@ -2611,6 +2654,10 @@ impl Operator for BinaryScanOperator {
                 .extend_from_slice(store_ref.scan_hidden_p_ids());
         }
 
+        // The pattern's terms are coded as the query's own ledger codes them.
+        if let Some(coded) = pattern_in_snapshot(ctx, ctx.active_snapshot, &self.pattern) {
+            self.planned_pattern = Some(std::mem::replace(&mut self.pattern, coded));
+        }
         // Extract bound terms in snapshot namespace space and build the persisted-ID filter
         // by translating through full IRIs into store namespace space.
         let (s_sid, p_sid, o_val) =
@@ -3464,14 +3511,24 @@ impl Operator for BinaryScanOperator {
             // afterwards by `overlay_window_for_range` — a binary search over an
             // array that cost O(novelty) to build (fluree/db#1722).
             // A subject stays the leading bound for per-row probes. With no
-            // subject, use both predicate and reference object when available:
-            // translating a whole predicate discards the selective object bound.
+            // subject, use both predicate and an exact object when available:
+            // translating a whole predicate discards the selective object bound,
+            // once per row of a join that probes it.
+            //
+            // A string constrained to a datatype held as something else
+            // (`"5"^^xsd:float`) matches rows that are no strings.
+            let object = self.bound_o.as_ref().filter(|o| {
+                !matches!(o, FlakeValue::String(_))
+                    || self.bound_o_encoded.is_none_or(|(o_type, _)| {
+                        OType::from_u16(o_type).decode_kind() == DecodeKind::StringDict
+                    })
+            });
             let bounded = if s_sid.is_none() {
-                Self::bounded_object_walk(self.bound_o.as_ref(), p_sid.as_ref())
+                Self::bounded_object_walk(object, p_sid.as_ref())
             } else {
                 None
             }
-            .or_else(|| Self::bounded_overlay_walk(&s_sid, &p_sid, self.bound_o.as_ref()));
+            .or_else(|| Self::bounded_overlay_walk(&s_sid, &p_sid, object));
 
             let translate_span = tracing::debug_span!(
                 "overlay_translate",
@@ -4296,11 +4353,17 @@ pub fn translate_overlay_flakes_in_range(
 /// `next_ephemeral_p_id` counter moving) — so the caller falls back to the
 /// whole-graph path for the whole assembly.
 ///
-/// Caching uses the shared `LeafletCache` byte budget ("one pool, one budget"),
+/// A segment holds the same flakes in every order, and looking their terms up
+/// is nearly all a translation costs, so it is translated once, in subject
+/// order, and every other order is that one sorted again.
+///
+/// Caching uses a share of the `LeafletCache` byte budget,
 /// keyed by `segment_ops_key(store_id, seg_id, index)`. `store_id`
 /// (process-unique per store instance) is what makes the key sound: a dictionary
 /// rebuild constructs a fresh store (new id → no stale reuse), while ordinary
-/// commits reuse the same store (cross-commit reuse preserved). With no leaflet
+/// commits reuse the same store (cross-commit reuse preserved). Readers that
+/// miss together wait for one of them
+/// ([`LeafletCache::get_or_make_segment_ops`]). With no leaflet
 /// cache attached, the segment is translated fresh (no cross-query reuse) but
 /// still correct.
 #[allow(clippy::too_many_arguments)]
@@ -4315,14 +4378,70 @@ fn translate_segment_cached(
     seg_id: u64,
     seg_idx: usize,
 ) -> Option<Arc<CachedOverlaySegment>> {
-    let cache = store.leaflet_cache();
-    let cache_key = LeafletCache::segment_ops_key(store.store_id(), seg_id, index);
-    if let Some(c) = cache {
-        if let Some(hit) = c.get_segment_ops(cache_key) {
-            return Some(hit);
-        }
+    let translate = |index, order| {
+        translate_segment(
+            overlay,
+            store,
+            dict_novelty,
+            runtime_small_dicts,
+            g_id,
+            index,
+            order,
+            seg_id,
+            seg_idx,
+        )
+    };
+    let Some(cache) = store.leaflet_cache() else {
+        return translate(index, order);
+    };
+    let key = |index| LeafletCache::segment_ops_key(store.store_id(), seg_id, index);
+    if let Some(kept) = cache.get_segment_ops(key(index)) {
+        return Some(kept);
     }
+    // One these dictionaries cannot translate stays so until a commit adds to
+    // them: each probe would else find that out again, a segment at a time.
+    let failed =
+        LeafletCache::failed_segment_key(key(IndexType::Spot), dictionary_of(dict_novelty));
+    if cache.get_segment_ops(failed).is_some() {
+        return None;
+    }
+    let Some(by_subject) = cache.get_or_make_segment_ops(key(IndexType::Spot), || {
+        translate(IndexType::Spot, RunSortOrder::Spot)
+    }) else {
+        cache.insert_segment_ops(failed, Arc::default());
+        return None;
+    };
+    if index == IndexType::Spot {
+        return Some(by_subject);
+    }
+    cache.get_or_make_segment_ops(key(index), || {
+        let mut ops = by_subject.ops.to_vec();
+        sort_overlay_ops(&mut ops, order);
+        let mut untranslated = by_subject.untranslated.to_vec();
+        untranslated.sort_by(index.comparator());
+        Some(Arc::new(CachedOverlaySegment {
+            ops: ops.into(),
+            untranslated: untranslated.into(),
+            ephemeral_preds: Arc::clone(&by_subject.ephemeral_preds),
+            dictionary: by_subject.dictionary,
+            segments: Arc::from([]),
+        }))
+    })
+}
 
+/// [`translate_segment_cached`]'s translation, kept nowhere.
+#[allow(clippy::too_many_arguments)]
+fn translate_segment(
+    overlay: &dyn OverlayProvider,
+    store: &Arc<BinaryIndexStore>,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+    runtime_small_dicts: Option<&RuntimeSmallDicts>,
+    g_id: GraphId,
+    index: IndexType,
+    order: RunSortOrder,
+    seg_id: u64,
+    seg_idx: usize,
+) -> Option<Arc<CachedOverlaySegment>> {
     let base_p_id = runtime_small_dicts
         .map(|d| d.predicate_count().max(store.predicate_count()))
         .unwrap_or_else(|| store.predicate_count());
@@ -4362,17 +4481,19 @@ fn translate_segment_cached(
 
     sort_overlay_ops(&mut ops, order);
 
-    let entry = Arc::new(CachedOverlaySegment {
+    Some(Arc::new(CachedOverlaySegment {
         ops: ops.into(),
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
-        dictionary: dict_novelty.map_or([0; 3], |dn| dn.frontier()),
+        dictionary: dictionary_of(dict_novelty),
         segments: Arc::from([]),
-    });
-    if let Some(c) = cache {
-        c.insert_segment_ops(cache_key, Arc::clone(&entry));
-    }
-    Some(entry)
+    }))
+}
+
+fn dictionary_of(
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> [usize; 3] {
+    dict_novelty.map_or([0; 3], |dn| dn.frontier())
 }
 
 /// Assemble the overlay's merged ops from per-segment caches, mirroring the
@@ -4396,13 +4517,25 @@ fn collect_segment_merged_ops(
         g_id,
         index,
         to_t,
+        None,
     )
+}
+
+/// The part of each segment one probe can match: the key spans it reads, and
+/// the slice of a segment's untranslated flakes (in the index's order) that
+/// can belong to them.
+pub(crate) struct SegmentWindow<'a> {
+    pub(crate) spans: &'a [(RunRecordV2, RunRecordV2)],
+    pub(crate) untranslated: &'a dyn for<'f> Fn(&'f [Flake]) -> &'f [Flake],
 }
 
 /// [`collect_segment_merged_ops`] given its overlay and dictionaries rather
 /// than a query's context: what the range provider assembles its overlay
 /// translation from (`binary_range`), so a commit re-translates only its own
-/// segment there too.
+/// segment there too. With a `window`, only what falls in it is copied: each
+/// segment is sorted, so a probe costs a binary search a segment and what it
+/// matches, not the whole overlay.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn segment_merged_ops(
     overlay: &dyn OverlayProvider,
     store: &Arc<BinaryIndexStore>,
@@ -4411,6 +4544,7 @@ pub(crate) fn segment_merged_ops(
     g_id: GraphId,
     index: IndexType,
     to_t: i64,
+    window: Option<SegmentWindow<'_>>,
 ) -> Option<(Vec<OverlayOp>, Vec<Flake>, EphemeralPredicateMap)> {
     let segs = overlay.overlay_segments(g_id);
     // Non-segment-native overlays report one synthetic segment; route them to
@@ -4447,21 +4581,48 @@ pub(crate) fn segment_merged_ops(
         contributing.push((seg, cached));
     }
 
-    let total_ops: usize = contributing.iter().map(|(_, c)| c.ops.len()).sum();
+    let parts = |c: &CachedOverlaySegment| -> Vec<(usize, usize)> {
+        match &window {
+            None => vec![(0, c.ops.len())],
+            Some(w) => w
+                .spans
+                .iter()
+                .map(|(min, max)| {
+                    fluree_db_binary_index::overlay_window_for_range(&c.ops, min, max, order)
+                })
+                .collect(),
+        }
+    };
+    let contributing: Vec<_> = contributing
+        .into_iter()
+        .map(|(seg, c)| (seg, parts(&c), c))
+        .collect();
+    let total_ops: usize = contributing
+        .iter()
+        .flat_map(|(_, parts, _)| parts)
+        .map(|(start, end)| end - start)
+        .sum();
     let mut merged_ops: Vec<OverlayOp> = Vec::with_capacity(total_ops);
     let mut merged_untranslated: Vec<Flake> = Vec::new();
     let mut merged_eph: EphemeralPredicateMap = HashMap::new();
 
-    for (seg, cached) in &contributing {
+    for (seg, parts, cached) in &contributing {
         // Whole segments below `to_t` need no per-op filter; only a straddling
         // (compacted) segment does — but filtering every op is always correct.
         let needs_t_filter = seg.max_t > to_t;
-        for op in cached.ops.iter() {
+        for op in parts
+            .iter()
+            .flat_map(|&(start, end)| &cached.ops[start..end])
+        {
             if !needs_t_filter || op.t <= to_t {
                 merged_ops.push(*op);
             }
         }
-        for f in cached.untranslated.iter() {
+        let untranslated = match &window {
+            None => &cached.untranslated[..],
+            Some(w) => (w.untranslated)(&cached.untranslated),
+        };
+        for f in untranslated {
             if f.t <= to_t {
                 merged_untranslated.push(f.clone());
             }
@@ -6007,18 +6168,27 @@ mod bounded_overlay_walk_tests {
     }
 
     #[test]
-    fn reference_object_window_preserves_complete_fact_histories() {
+    fn exact_object_window_preserves_complete_fact_histories() {
+        for of in [
+            |name: &str| FlakeValue::Ref(sid(100, name)),
+            |name: &str| FlakeValue::String(name.into()),
+        ] {
+            exact_object_window_of(of);
+        }
+    }
+
+    fn exact_object_window_of(of: fn(&str) -> FlakeValue) {
         let mut novelty = Novelty::new(0);
         let graphs = HashMap::new();
-        let target = FlakeValue::Ref(sid(100, "target"));
+        let target = of("target");
         for t in 1..=6 {
             let mut flakes = Vec::new();
             for i in 0..30 {
-                // Adjacent reference values, repeated facts, different
+                // Adjacent values, repeated facts, different
                 // predicates and list positions all share the same window.
                 let object = match i % 3 {
                     0 => target.clone(),
-                    1 => FlakeValue::Ref(sid(100, "target-next")),
+                    1 => of("target-next"),
                     _ => FlakeValue::Long(i),
                 };
                 flakes.push(Flake::new(
@@ -6033,8 +6203,8 @@ mod bounded_overlay_walk_tests {
             }
             novelty.apply_commit(flakes, t, &graphs).expect("commit");
         }
-        let bound = BinaryScanOperator::bounded_object_walk(Some(&target), None)
-            .expect("reference bracket");
+        let bound =
+            BinaryScanOperator::bounded_object_walk(Some(&target), None).expect("exact bracket");
         assert_eq!(bound.index, IndexType::Opst);
         let events = |flakes: Vec<Flake>| {
             sorted(flakes)
@@ -6052,7 +6222,7 @@ mod bounded_overlay_walk_tests {
                 .collect();
             assert_eq!(events(walk(&novelty, Some(&bound), to_t)), events(expected));
         }
-        // A predicate+reference bracket uses POST, including its complete
+        // A predicate+object bracket uses POST, including its complete
         // datatype range. This must be the intersection, not either whole run.
         for predicate in [sid(102, "p0"), sid(102, "p3"), sid(102, "absent")] {
             let bound =
@@ -6066,8 +6236,7 @@ mod bounded_overlay_walk_tests {
                 assert_eq!(events(walk(&novelty, Some(&bound), to_t)), events(expected));
             }
         }
-        let missing = FlakeValue::Ref(sid(100, "absent"));
-        let bound = BinaryScanOperator::bounded_object_walk(Some(&missing), None).unwrap();
+        let bound = BinaryScanOperator::bounded_object_walk(Some(&of("absent")), None).unwrap();
         assert!(walk(&novelty, Some(&bound), i64::MAX).is_empty());
     }
 
@@ -6079,7 +6248,7 @@ mod bounded_overlay_walk_tests {
         let mut novelty = Novelty::new(0);
         let graphs = HashMap::new();
         let term = |s: &str, p: &str, o: i64| {
-            FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+            FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                 s: sid(100, s),
                 p: sid(100, p),
                 o: FlakeValue::Long(o),
@@ -6225,12 +6394,11 @@ mod bounded_overlay_walk_tests {
     }
 
     #[test]
-    fn object_window_does_not_narrow_literal_match_semantics() {
+    fn object_window_does_not_narrow_numeric_match_semantics() {
         for value in [
             FlakeValue::Long(5),
             FlakeValue::Double(5.0),
             FlakeValue::Double(f64::NAN),
-            FlakeValue::String("5".into()),
         ] {
             assert!(BinaryScanOperator::bounded_object_walk(Some(&value), None).is_none());
         }

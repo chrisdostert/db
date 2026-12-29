@@ -52,8 +52,7 @@ fn pattern_reads_default_graph(pattern: &Pattern) -> bool {
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
         | Pattern::ShortestPath(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_)
+        | Pattern::MapSearch(_)
         | Pattern::EdgeAnnotation { .. } => true,
         Pattern::DefaultGraphSource { patterns } => !patterns.is_empty(),
         Pattern::Optional(ps)

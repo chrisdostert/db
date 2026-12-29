@@ -76,7 +76,7 @@ pub enum IndexerError {
     #[error("Committed data cannot be indexed: {0}")]
     Unindexable(String),
 
-    /// General-purpose error for spatial index building and other auxiliary pipelines.
+    /// General-purpose error for auxiliary pipelines.
     #[error("{0}")]
     Other(String),
 

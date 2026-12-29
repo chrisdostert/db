@@ -433,7 +433,7 @@ fn shapes() -> Vec<Shape> {
             json!([{"@id": "?s", "ex:place": "?loc"},
                    ["bind", "?d", "(geof:distance ?loc \"POINT(2.3522 48.8566)\")"],
                    ["filter", "(< ?d 5000)"]]),
-            Some(Lane::Planned("geo_search")),
+            Some(Lane::Planned("map_search")),
         ),
         shape(
             "full-text score",

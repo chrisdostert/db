@@ -93,7 +93,7 @@ pub fn populate_dict_novelty_safe<'a>(
             // it: readers try the persisted dictionary first.
             // A nested term goes first: the outer term's key names its handle.
             FlakeValue::TripleTerm(term) => {
-                let mut chain = vec![&**term];
+                let mut chain = vec![term];
                 while let FlakeValue::TripleTerm(inner) = &chain[chain.len() - 1].o {
                     chain.push(inner);
                 }

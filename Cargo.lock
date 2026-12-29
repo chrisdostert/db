@@ -190,7 +190,7 @@ version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36fa98bc79671c7981272d91a8753a928ff6a1cd8e4f20a44c45bd5d313840bf"
 dependencies = [
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "bon",
  "digest",
  "log",
@@ -206,15 +206,6 @@ dependencies = [
  "strum_macros 0.27.2",
  "thiserror 2.0.18",
  "uuid",
-]
-
-[[package]]
-name = "approx"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f2a05fd1bd10b2527e20a2cd32d8873d115b8b39fe219ee25f42a8aca6ba278"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
@@ -1323,7 +1314,7 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls 0.26.4",
- "tower 0.5.3",
+ "tower",
  "tracing",
 ]
 
@@ -1475,7 +1466,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -1501,7 +1492,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
 ]
@@ -1614,18 +1605,6 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bigdecimal"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6773ddc0eafc0e509fb60e48dff7f450f8e674a0686ae8605e8d9901bd5eefa"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "serde",
-]
-
-[[package]]
-name = "bigdecimal"
 version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d6867f1565b3aad85681f1015055b087fcfd840d6aeee6eee7f2da317603695"
@@ -1728,7 +1707,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.3",
+ "tonic",
  "tower-service",
  "url",
  "winapi",
@@ -1740,9 +1719,9 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5c97450e79c7c565302dd92e86b08823b47550fcb4fc5ce910194d1b087a1a3"
 dependencies = [
- "prost 0.14.3",
+ "prost",
  "prost-types",
- "tonic 0.14.3",
+ "tonic",
  "tonic-prost",
 ]
 
@@ -1755,7 +1734,7 @@ dependencies = [
  "base64 0.22.1",
  "bollard-buildkit-proto",
  "bytes",
- "prost 0.14.3",
+ "prost",
  "serde",
  "serde_json",
  "serde_repr",
@@ -1961,16 +1940,6 @@ name = "cfg_aliases"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
-
-[[package]]
-name = "cgmath"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a98d30140e3296250832bbaaff83b27dcd6fa3cc70fb6f1f3e5c9c0023b5317"
-dependencies = [
- "approx 0.4.0",
- "num-traits",
-]
 
 [[package]]
 name = "chacha20"
@@ -3274,15 +3243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "float_extras"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b22b70f8649ea2315955f1a36d964b0e4da482dfaa5f0d04df0d1fb7c338ab7a"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "float_next_after"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3341,7 +3301,7 @@ dependencies = [
  "aws-sdk-s3tables",
  "aws-sdk-sts",
  "base64 0.22.1",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "bytes",
  "chrono",
  "criterion",
@@ -3372,7 +3332,6 @@ dependencies = [
  "fluree-db-redaction",
  "fluree-db-shacl",
  "fluree-db-sparql",
- "fluree-db-spatial",
  "fluree-db-sql",
  "fluree-db-stats",
  "fluree-db-storage-aws",
@@ -3428,7 +3387,7 @@ version = "5.0.3"
 dependencies = [
  "arc-swap",
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "chrono",
  "ciborium",
  "criterion",
@@ -3563,7 +3522,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "toml_edit 0.22.27",
- "tower 0.5.3",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.22",
@@ -3635,7 +3594,7 @@ name = "fluree-db-core"
 version = "5.0.3"
 dependencies = [
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "chrono",
  "ciborium",
  "cid",
@@ -3885,7 +3844,7 @@ name = "fluree-db-indexer"
 version = "5.0.3"
 dependencies = [
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "chrono",
  "fluree-db-binary-index",
  "fluree-db-core",
@@ -4037,6 +3996,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4125,7 +4085,7 @@ name = "fluree-db-query"
 version = "5.0.3"
 dependencies = [
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "bytemuck",
  "chrono",
  "criterion",
@@ -4145,7 +4105,6 @@ dependencies = [
  "fluree-vocab",
  "futures",
  "geo",
- "geo-types",
  "getrandom 0.2.17",
  "hashbrown 0.16.1",
  "indexmap 2.13.0",
@@ -4172,8 +4131,8 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
- "wkt",
  "xxhash-rust",
  "zstd",
 ]
@@ -4200,7 +4159,7 @@ name = "fluree-db-reasoner"
 version = "5.0.3"
 dependencies = [
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "fluree-db-core",
  "fluree-vocab",
  "hashbrown 0.16.1",
@@ -4288,7 +4247,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "tower 0.5.3",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-opentelemetry",
@@ -4319,7 +4278,7 @@ dependencies = [
 name = "fluree-db-sparql"
 version = "5.0.3"
 dependencies = [
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "fluree-db-core",
  "fluree-db-query",
  "fluree-graph-ir",
@@ -4338,33 +4297,11 @@ dependencies = [
 name = "fluree-db-spatial"
 version = "5.0.3"
 dependencies = [
- "async-trait",
- "crc32fast",
- "criterion",
- "fluree-bench-support",
  "fluree-db-core",
- "fluree-db-ledger",
- "fluree-db-nameservice",
- "fluree-db-novelty",
- "fluree-vocab",
- "futures",
  "geo",
  "geo-types",
- "hex",
- "memmap2",
- "moka",
- "prost 0.13.5",
- "rustc-hash",
- "s2",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 1.0.69",
- "tokio",
- "tonic 0.12.3",
- "tracing",
+ "rstar",
  "wkt",
- "zstd",
 ]
 
 [[package]]
@@ -4453,7 +4390,7 @@ name = "fluree-db-transact"
 version = "5.0.3"
 dependencies = [
  "async-trait",
- "bigdecimal 0.4.10",
+ "bigdecimal",
  "chrono",
  "fluree-db-binary-index",
  "fluree-db-core",
@@ -4743,7 +4680,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber 0.3.22",
@@ -5008,7 +4945,7 @@ version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "24f8647af4005fa11da47cd56252c6ef030be8fa97bdbf355e7dfb6348f0a82c"
 dependencies = [
- "approx 0.5.1",
+ "approx",
  "num-traits",
  "rayon",
  "rstar",
@@ -6948,11 +6885,11 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-proto",
  "opentelemetry_sdk",
- "prost 0.14.3",
+ "prost",
  "reqwest 0.13.5",
  "thiserror 2.0.18",
  "tokio",
- "tonic 0.14.3",
+ "tonic",
  "tonic-types",
 ]
 
@@ -6964,8 +6901,8 @@ checksum = "56d658ba1faf63f7b9c492cfbe6e0ec365440a16132d3270c1065f7b33f1b638"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
- "prost 0.14.3",
- "tonic 0.14.3",
+ "prost",
+ "tonic",
  "tonic-prost",
 ]
 
@@ -7528,35 +7465,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
-dependencies = [
- "bytes",
- "prost-derive 0.13.5",
-]
-
-[[package]]
-name = "prost"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2ea70524a2f82d518bce41317d0fae74151505651af45faf1ffbd6fd33f0568"
 dependencies = [
  "bytes",
- "prost-derive 0.14.3",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
-dependencies = [
- "anyhow",
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "prost-derive",
 ]
 
 [[package]]
@@ -7578,7 +7492,7 @@ version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8991c4cbdb8bc5b11f0b074ffe286c30e523de90fee5ba8132f1399f23cb3dd7"
 dependencies = [
- "prost 0.14.3",
+ "prost",
 ]
 
 [[package]]
@@ -8066,7 +7980,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tower-http",
  "tower-service",
  "url",
@@ -8111,7 +8025,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tower-http",
  "tower-service",
  "url",
@@ -8657,20 +8571,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "s2"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7fbc04bb52c40b5f48c9bb2d2961375301916e0c25d9f373750654d588cd5c"
-dependencies = [
- "bigdecimal 0.3.1",
- "cgmath",
- "float_extras",
- "lazy_static",
- "libm",
- "serde",
-]
 
 [[package]]
 name = "safe_arch"
@@ -9788,36 +9688,6 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tonic"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877c5b330756d856ffcc4553ab34a5684481ade925ecc54bcd1bf02b1d0d4d52"
-dependencies = [
- "async-stream",
- "async-trait",
- "axum 0.7.9",
- "base64 0.22.1",
- "bytes",
- "h2 0.4.20",
- "http 1.4.0",
- "http-body 1.0.1",
- "http-body-util",
- "hyper 1.8.1",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "prost 0.13.5",
- "socket2 0.5.10",
- "tokio",
- "tokio-stream",
- "tower 0.4.13",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "tonic"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a286e33f82f8a1ee2df63f4fa35c0becf4a85a0cb03091a15fd7bf0b402dc94a"
@@ -9839,7 +9709,7 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-stream",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -9852,8 +9722,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6c55a2d6a14174563de34409c9f92ff981d006f56da9c6ecd40d9d4a31500b0"
 dependencies = [
  "bytes",
- "prost 0.14.3",
- "tonic 0.14.3",
+ "prost",
+ "tonic",
 ]
 
 [[package]]
@@ -9862,29 +9732,9 @@ version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a875a902255423d34c1f20838ab374126db8eb41625b7947a1d54113b0b7399"
 dependencies = [
- "prost 0.14.3",
+ "prost",
  "prost-types",
- "tonic 0.14.3",
-]
-
-[[package]]
-name = "tower"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
-dependencies = [
- "futures-core",
- "futures-util",
- "indexmap 1.9.3",
- "pin-project",
- "pin-project-lite",
- "rand 0.8.8",
- "slab",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
- "tracing",
+ "tonic",
 ]
 
 [[package]]
@@ -9923,7 +9773,7 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",

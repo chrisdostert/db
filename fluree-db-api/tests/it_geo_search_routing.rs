@@ -1,7 +1,7 @@
 //! The geo rewrite turns `Triple + BIND(geof:distance) + FILTER(< r)` into an
-//! index-accelerated GeoSearch only when a binary index covers the query's
+//! index-accelerated MapSearch only when a binary index covers the query's
 //! `t`; otherwise the patterns run as written. Asserted through the
-//! `geo_search` routing stamp, which this binary captures with a
+//! `map_search` routing stamp, which this binary captures with a
 //! thread-local subscriber — its own process, so concurrently running tests
 //! cannot disturb the capture.
 
@@ -23,7 +23,7 @@ fn geo_search_context() -> JsonValue {
 
 /// A distance search over a ledger with no binary index yet — a fresh
 /// ledger, or a time before the index's base — is answered by evaluating the
-/// patterns as written, not rewritten into a GeoSearch that needs the index.
+/// patterns as written, not rewritten into a MapSearch that needs the index.
 /// Once indexed, the rewrite takes over and gives the same answers.
 #[tokio::test]
 async fn geof_distance_answers_before_and_after_indexing() {
@@ -32,7 +32,7 @@ async fn geof_distance_answers_before_and_after_indexing() {
         let events = stamps.find_events("fast-path outcome");
         let outcomes = events[from..]
             .iter()
-            .filter(|e| e.fields.get("site").map(String::as_str) == Some("geo_search"))
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some("map_search"))
             .filter_map(|e| e.fields.get("outcome").cloned())
             .collect();
         (events.len(), outcomes)

@@ -80,7 +80,7 @@ fn upsert_payload_id(txn_json: &JsonValue) -> u64 {
 ///    less the facts a later operation reversed (see [`Self::finish`]);
 /// 3. (when `advance`) the flakes overlay onto the state as committed novelty
 ///    (a commit-record-less "virtual commit",
-///    [`LedgerState::apply_staged_flakes_for_sequential_staging`]) so the next
+///    [`LedgerState::overlay_staged_flakes`]) so the next
 ///    operation — or a caller's probe query via [`Self::state`] — observes
 ///    them.
 ///
@@ -128,6 +128,12 @@ pub(crate) struct SequentialStager {
     /// The virtual state. `None` only after a `stage(…, advance: false)`
     /// consumed it (the caller declared no further reads).
     current: Option<LedgerState>,
+    /// The last operation of [`Self::stage_deferred`], not yet applied to the
+    /// state it staged against: what `current` is built from once something
+    /// needs it ([`Self::ready`], [`Self::read`]).
+    deferred: Option<Advance>,
+    /// `deferred` applied, for a reader that can't take it.
+    deferred_read: std::sync::OnceLock<LedgerState>,
     /// Every operation's scope merged; bounded only while all of them are.
     scope: WriteScope,
     /// What governs every operation: the state before the request.
@@ -138,7 +144,18 @@ pub(crate) struct SequentialStager {
     /// The planner stats every virtual state plans from: those of the state
     /// the request began on, estimates only. Built at the first operation
     /// that advances the state (`None` until then).
-    planner_stats: Option<Option<Arc<fluree_db_core::StatsView>>>,
+    planner_stats: std::sync::OnceLock<Option<Arc<fluree_db_core::StatsView>>>,
+}
+
+/// An operation's facts, and the state it staged them against, which has
+/// their terms but not yet the facts.
+#[derive(Clone)]
+struct Advance {
+    state: LedgerState,
+    flakes: Vec<fluree_db_core::Flake>,
+    /// The index the state's detached range provider read.
+    store: Option<Arc<fluree_db_binary_index::BinaryIndexStore>>,
+    graph_iris: Vec<String>,
 }
 
 /// Fact identity for the sequential fold: `(g, s, p)` and the object as
@@ -167,8 +184,10 @@ impl SequentialStager {
             governance: RequestGovernance::new(ledger.clone(), policy),
             nested: false,
             current: Some(ledger),
+            deferred: None,
+            deferred_read: std::sync::OnceLock::new(),
             scope: WriteScope::Subjects(FxHashSet::default()),
-            planner_stats: None,
+            planner_stats: std::sync::OnceLock::new(),
         }
     }
 
@@ -199,10 +218,44 @@ impl SequentialStager {
         &self.governance
     }
 
-    /// Whether the virtual state is built: false only after a
-    /// `stage(…, advance: false)`.
+    /// Whether there is a virtual state, built or deferred: false only after a
+    /// `stage(…, advance: false)`, or a stage that failed applying its result.
     pub(crate) fn has_state(&self) -> bool {
-        self.current.is_some()
+        self.current.is_some() || self.deferred.is_some()
+    }
+
+    /// The virtual state, built if it was deferred.
+    pub(crate) fn read(&self) -> Result<&LedgerState> {
+        let Some(deferred) = &self.deferred else {
+            return Ok(self.state());
+        };
+        if self.deferred_read.get().is_none() {
+            let state = self.advanced(deferred.clone())?;
+            let _ = self.deferred_read.set(state);
+        }
+        Ok(self.deferred_read.get().expect("set above"))
+    }
+
+    /// Build the deferred virtual state, for the next operation to stage on.
+    /// One that fails leaves the stager with no state.
+    pub(crate) fn ready(&mut self) -> Result<()> {
+        if let Some(deferred) = self.deferred.take() {
+            self.current = Some(match self.deferred_read.take() {
+                Some(state) => state,
+                None => self.advanced(deferred)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// The namespaces of the ledger as the operations staged so far leave it.
+    /// A deferred virtual state has them already: they come with the terms.
+    pub(crate) fn namespaces(&self) -> Arc<fluree_db_core::NamespaceTable> {
+        let deferred = self.deferred.as_ref().map(|next| &next.state);
+        deferred
+            .unwrap_or_else(|| self.state())
+            .snapshot
+            .shared_namespaces()
     }
 
     /// The current virtual state (base + every staged operation so far).
@@ -259,11 +312,40 @@ impl SequentialStager {
         F: FnOnce(LedgerState, RequestGovernance) -> Fut,
         Fut: std::future::Future<Output = Result<StageResult>>,
     {
+        let (staged_count, next) = self.stage_folding(stage).await?;
+        if advance {
+            self.current = Some(self.advanced(next)?);
+        }
+        Ok(staged_count)
+    }
+
+    /// [`Self::stage_with`], its virtual state built only when something needs
+    /// it: a commit does not, and building it sorts every fact staged into
+    /// each index order, which the commit then does again.
+    pub(crate) async fn stage_deferred<F, Fut>(&mut self, stage: F) -> Result<usize>
+    where
+        F: FnOnce(LedgerState, RequestGovernance) -> Fut,
+        Fut: std::future::Future<Output = Result<StageResult>>,
+    {
+        let (staged_count, next) = self.stage_folding(stage).await?;
+        self.deferred = Some(next);
+        Ok(staged_count)
+    }
+
+    /// Stage one operation and fold its flakes, leaving the stager without a
+    /// state: what it takes to build the next is returned.
+    async fn stage_folding<F, Fut>(&mut self, stage: F) -> Result<(usize, Advance)>
+    where
+        F: FnOnce(LedgerState, RequestGovernance) -> Fut,
+        Fut: std::future::Future<Output = Result<StageResult>>,
+    {
+        self.ready()?;
         let state = self
             .current
             .clone()
             .expect("virtual state consumed by a final non-advancing stage");
-        let result = stage(state, self.governance.clone()).await?;
+        // Boxed: a caller's future holds it by pointer, not by its whole type.
+        let result = Box::pin(stage(state, self.governance.clone())).await?;
         // Released before the apply below, which would otherwise copy the
         // novelty and snapshot this pre-operation state shares.
         self.current = None;
@@ -326,67 +408,91 @@ impl SequentialStager {
             }
         }
 
-        if advance {
-            // Detach the range provider around the in-place dictionary
-            // mutation: attached, it pins the dictionaries (so `make_mut`
-            // deep-clones them) and would keep reading the pre-op copies,
-            // leaving the next operation's WHERE unable to translate the
-            // subjects this one introduced.
-            let store = fluree_db_transact::detach_binary_provider(&mut state_i);
-            // Another state still holds the dictionary (the request's base,
-            // or the enclosing request's state): stage over a layer on it,
-            // as a staged view does, rather than copy every entry the
-            // unindexed commits hold. Its ids are view-local; the commit
-            // derives its own.
-            if Arc::strong_count(&state_i.dict_novelty) > 1 {
-                state_i.dict_novelty =
-                    Arc::new(fluree_db_core::dict_novelty::DictNovelty::layered_over(
-                        Arc::clone(&state_i.dict_novelty),
-                    ));
-            }
-            // The `t` this operation staged at, which its own drops took: the
-            // virtual state's next, past the request's commit `t` once earlier
-            // operations advanced it.
-            let op_t = state_i.t() + 1;
-            state_i.apply_staged_flakes_for_sequential_staging(
-                flakes_i,
-                &ns_delta,
-                graph_iris.iter().map(String::as_str),
-                // Against the index, as a commit registers them.
-                |dict, flakes| {
-                    fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
-                        dict,
-                        store.as_deref(),
-                        flakes.iter(),
-                    )
-                },
-            )?;
-            // A graph an earlier operation dropped exists again once this one
-            // writes it, as it will once the request commits.
-            state_i.revive_graphs(graph_iris.iter().map(String::as_str), op_t);
-            if let Some(store) = store {
-                fluree_db_transact::attach_binary_provider(&mut state_i, store);
-            }
-            // The next operation, and any probe of this state, plans from the
-            // base state's stats rather than assembling them over the whole
-            // novelty window again: the state differs from the base only by
-            // this request's own flakes. Estimates only, so a licence the
-            // stats grant the base (a property's objects all refs) can't be
-            // read for this state.
-            if staged_count > 0 {
-                let original = &self.original;
-                let pinned = self.planner_stats.get_or_insert_with(|| {
-                    let base = crate::view::GraphDb::from_ledger_state(original);
-                    fluree_db_query::planner_stats_view(base.as_graph_db_ref())
-                        .map(|view| Arc::new((*view).clone().estimates_only()))
-                });
-                if let Some(stats) = pinned {
-                    state_i.pin_planner_stats(Arc::clone(stats));
-                }
-            }
-            self.current = Some(state_i);
+        // Detach the range provider around the in-place dictionary
+        // mutation: attached, it pins the dictionaries (so `make_mut`
+        // deep-clones them) and would keep reading the pre-op copies,
+        // leaving the next operation's WHERE unable to translate the
+        // subjects this one introduced.
+        let store = fluree_db_transact::detach_binary_provider(&mut state_i);
+        // Another state still holds the dictionary (the request's base,
+        // or the enclosing request's state): stage over a layer on it,
+        // as a staged view does, rather than copy every entry the
+        // unindexed commits hold. Its ids are view-local; the commit
+        // derives its own.
+        if Arc::strong_count(&state_i.dict_novelty) > 1 {
+            state_i.dict_novelty =
+                Arc::new(fluree_db_core::dict_novelty::DictNovelty::layered_over(
+                    Arc::clone(&state_i.dict_novelty),
+                ));
         }
-        Ok(staged_count)
+        // Here, not when the state is built: an index that can't be read fails
+        // the operation, before anything of it is committed.
+        state_i.register_staged_flakes(
+            &flakes_i,
+            &ns_delta,
+            graph_iris.iter().map(String::as_str),
+            // Against the index, as a commit registers them.
+            |dict, flakes| {
+                fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+                    dict,
+                    store.as_deref(),
+                    flakes.iter(),
+                )
+            },
+        )?;
+        let next = Advance {
+            state: state_i,
+            flakes: flakes_i,
+            store,
+            graph_iris,
+        };
+        Ok((staged_count, next))
+    }
+
+    /// The virtual state an operation leaves.
+    fn advanced(&self, next: Advance) -> Result<LedgerState> {
+        let Advance {
+            state: mut state_i,
+            flakes: flakes_i,
+            store,
+            graph_iris,
+        } = next;
+        let staged_count = flakes_i.len();
+        // The `t` this operation staged at, which its own drops took: the
+        // virtual state's next, past the request's commit `t` once earlier
+        // operations advanced it.
+        let op_t = state_i.t() + 1;
+        state_i.overlay_staged_flakes(flakes_i, |dict, flakes| {
+            fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+                dict,
+                store.as_deref(),
+                flakes.iter(),
+            )
+        })?;
+        // A graph an earlier operation dropped exists again once this one
+        // writes it, as it will once the request commits.
+        state_i.revive_graphs(graph_iris.iter().map(String::as_str), op_t);
+        if let Some(store) = store {
+            fluree_db_transact::attach_binary_provider(&mut state_i, store);
+        }
+        // The next operation, and any probe of this state, plans from the
+        // base state's stats rather than assembling them over the whole
+        // novelty window again: the state differs from the base only by
+        // this request's own flakes. Estimates only, so a licence the
+        // stats grant the base (a property's objects all refs) can't be
+        // read for this state.
+        if staged_count > 0 {
+            let original = &self.original;
+            let pinned = self.planner_stats.get_or_init(|| {
+                let base = crate::view::GraphDb::from_ledger_state(original);
+                fluree_db_query::planner_stats_view(base.as_graph_db_ref())
+                    .map(|view| Arc::new((*view).clone().estimates_only()))
+            });
+            if let Some(stats) = pinned {
+                state_i.pin_planner_stats(Arc::clone(stats));
+            }
+        }
+        Ok(state_i)
     }
 
     /// An operation dropped `g_ids`: what earlier operations wrote to them is
@@ -4150,7 +4256,7 @@ impl crate::Fluree {
     ///    existing one, matching ordered application;
     /// 3. overlay them onto the state as committed novelty (a commit-
     ///    record-less "virtual commit",
-    ///    [`LedgerState::apply_staged_flakes_for_sequential_staging`]) so
+    ///    [`LedgerState::overlay_staged_flakes`]) so
     ///    the next operation's WHERE evaluates over them.
     ///
     /// The final [`StagedLedger`] layers the merged fold over the ORIGINAL

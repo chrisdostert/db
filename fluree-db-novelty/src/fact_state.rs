@@ -19,31 +19,31 @@
 //! ## Complexity
 //!
 //! `clone` is O(1), but `is_asserted` / `record` are **O(log novelty_facts)**
-//! (a balanced-tree probe plus `FactKey` cloning), *not* O(1). This is still far
-//! cheaper than the old O(total-novelty) index re-merge it replaced, and the
-//! `log` factor is dominated by the per-commit segment build. If a slope
-//! measurement ever shows residual growth attributable to dedup, the candidate
-//! is `imbl::HashMap` for amortized O(1) — but note that would switch key
-//! equality from `Ord` (matching `same_identity` / `IndexType::compare`) to
-//! `Hash`/`Eq`, and `FlakeValue`'s `Eq` treats cross-representation numerics
-//! (`Long(3) == Double(3.0) == BigInt(3)`) as equal where `Ord` may not. That is
-//! a semantic change the current equivalence harness (which only generates
-//! `Long`) would not catch, so it needs dedicated cross-type dedup tests first.
+//! (a balanced-tree probe). This is still far cheaper than the old
+//! O(total-novelty) index re-merge it replaced, and the `log` factor is
+//! dominated by the per-commit segment build.
 //!
 //! ## Identity & graph scoping
 //!
-//! The key is `(s, p, o, dt, m)`; its derived `Ord` matches `same_identity`
-//! ordering (s, p, then object value, datatype, then meta). Graph is **not** part
-//! of the key — `Flake` equality ignores `g`, so state is held in a separate map
-//! per `g_id`.
+//! The key is the 128-bit digest of `(s, p, o, dt, m)`, as [`Flake`]'s `Hash`
+//! gives them: equal exactly where `Flake`'s `Eq`, and so `same_identity`, is,
+//! across the forms one number takes too. The facts themselves are held by the
+//! novelty segments; keeping each here again, in full, made this map the
+//! largest thing a ledger being written held. The digest is seeded anew in
+//! each process and never leaves it, so nobody can write two facts it
+//! confuses, and among a billion the chance of one such pair is under 10⁻²⁰.
+//! Graph is **not** part of the key — `Flake` equality ignores `g`, so state is
+//! held in a separate map per `g_id`.
 
 use fluree_db_core::same_t::supersedes;
-use fluree_db_core::{Flake, FlakeMeta, FlakeValue, GraphId, Sid};
+use fluree_db_core::{Flake, GraphId};
 use imbl::OrdMap;
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::LazyLock;
+use xxhash_rust::xxh3::Xxh3;
 
-/// Fact identity within one graph: `(s, p, o, dt, m)`. Derived `Ord` is
-/// component-wise (s, p, o, dt, m), which equals `same_identity`'s ordering.
-type FactKey = (Sid, Sid, FlakeValue, Sid, Option<FlakeMeta>);
+/// Fact identity within one graph: the digest of `(s, p, o, dt, m)`.
+type FactKey = u128;
 
 #[cfg(test)]
 pub(crate) fn fact_state_key(f: &Flake) -> FactKey {
@@ -51,13 +51,10 @@ pub(crate) fn fact_state_key(f: &Flake) -> FactKey {
 }
 
 fn key_of(f: &Flake) -> FactKey {
-    (
-        f.s.clone(),
-        f.p.clone(),
-        f.o.clone(),
-        f.dt.clone(),
-        f.m.clone(),
-    )
+    static SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0u8));
+    let mut digest = Xxh3::with_seed(*SEED);
+    f.hash(&mut digest);
+    digest.digest128()
 }
 
 /// Per-graph "latest known op for an identity, within the current novelty
@@ -137,7 +134,7 @@ impl NoveltyFactState {
     pub(crate) fn sweep(&mut self, budget: usize) {
         let mut left = budget;
         while left > 0 {
-            let Some((g, start)) = self.sweep.iter().next().map(|(g, k)| (*g, k.clone())) else {
+            let Some((g, start)) = self.sweep.iter().next().map(|(g, k)| (*g, *k)) else {
                 return;
             };
             let Some(m) = self.graphs.get_mut(&g) else {
@@ -149,7 +146,7 @@ impl NoveltyFactState {
                 None => std::ops::Bound::Unbounded,
             };
             let mut stale: Vec<FactKey> = Vec::new();
-            let mut last: Option<&FactKey> = None;
+            let mut last: Option<FactKey> = None;
             let mut examined = 0usize;
             for (key, &(t, _)) in m.range((lower, std::ops::Bound::Unbounded)) {
                 if examined == left {
@@ -157,11 +154,10 @@ impl NoveltyFactState {
                 }
                 examined += 1;
                 if t <= self.cutoff {
-                    stale.push(key.clone());
+                    stale.push(*key);
                 }
-                last = Some(key);
+                last = Some(*key);
             }
-            let last = last.cloned();
             for key in &stale {
                 m.remove(key);
             }
@@ -201,6 +197,7 @@ impl NoveltyFactState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_core::{FlakeMeta, FlakeValue, Sid};
 
     fn mk(s: u16, t: i64, op: bool, lang: Option<&str>) -> Flake {
         Flake::new(
@@ -241,6 +238,44 @@ mod tests {
             50,
             "only stale entries removed"
         );
+    }
+
+    /// One fact is one key, whichever form its number takes, and any part of
+    /// its identity that differs is another.
+    #[test]
+    fn a_key_is_a_facts_identity() {
+        let of = |o: FlakeValue, dt: &str, m: Option<FlakeMeta>| {
+            Flake::new(
+                Sid::new(1, "s"),
+                Sid::new(1, "p"),
+                o,
+                Sid::new(2, dt),
+                1,
+                true,
+                m,
+            )
+        };
+        let text = |t: &str| FlakeValue::String(t.into());
+        let same = [
+            of(FlakeValue::Long(3), "integer", None),
+            of(FlakeValue::Double(3.0), "integer", None),
+            of(FlakeValue::BigInt(Box::new(3.into())), "integer", None),
+        ];
+        let distinct = [
+            same[0].clone(),
+            of(FlakeValue::Long(3), "long", None),
+            of(FlakeValue::Double(3.5), "integer", None),
+            of(text("3"), "string", None),
+            of(FlakeValue::Json("3".into()), "string", None),
+            of(text("3"), "langString", Some(FlakeMeta::with_lang("en"))),
+            of(text("3"), "langString", Some(FlakeMeta::with_lang("de"))),
+        ];
+        for (i, a) in same.iter().chain(&distinct).enumerate() {
+            for (j, b) in same.iter().chain(&distinct).enumerate() {
+                assert_eq!(key_of(a) == key_of(b), a == b, "{i} {j}");
+                assert_eq!(a == b, a.o.cmp(&b.o).is_eq() && a.dt == b.dt && a.m == b.m);
+            }
+        }
     }
 
     #[test]

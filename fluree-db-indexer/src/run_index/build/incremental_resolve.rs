@@ -13,17 +13,22 @@
 
 use crate::run_index::resolve::link_synth::SlotValue;
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
 use futures::stream::{StreamExt, TryStreamExt};
 
+use fluree_db_binary_index::arena::vector::{
+    read_vector_shard_from_bytes, VectorArena, VectorManifest,
+};
 use fluree_db_binary_index::dict::DictTreeReader;
+use fluree_db_binary_index::format::column_block::ColumnId;
 use fluree_db_binary_index::format::index_root::IndexRoot;
 use fluree_db_binary_index::format::run_record::{cmp_for_order, RunRecord, RunSortOrder};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use fluree_db_core::content_id::ContentId;
 use fluree_db_core::o_type_registry::OTypeRegistry;
 use fluree_db_core::same_t::op_order;
@@ -201,11 +206,9 @@ pub struct IncrementalNovelty {
     pub delta_asserts: u64,
     /// Total retractions.
     pub delta_retracts: u64,
-    /// Base vector arena counts per (g_id, p_id) for handle offsetting.
-    pub base_vector_counts: HashMap<(fluree_db_core::GraphId, u32), u32>,
     /// Base numbig arena counts per (g_id, p_id).
     pub base_numbig_counts: HashMap<(fluree_db_core::GraphId, u32), usize>,
-    /// String text bytes for fulltext assertion entries.
+    /// String text bytes for fulltext entries.
     pub fulltext_string_bytes: HashMap<u32, Vec<u8>>,
     /// Triple terms first interned by this window as `(p_id, seq, key bytes)`,
     /// ascending by `(p_id, seq)`; their handles continue above the base
@@ -213,6 +216,8 @@ pub struct IncrementalNovelty {
     pub new_terms: Vec<(u32, u32, Vec<u8>)>,
     /// Per-predicate term watermarks after this window (base merged with new).
     pub term_watermarks: Vec<(u32, u32)>,
+    /// The cells of every shape the window's events hold.
+    pub shapes: ShapeCells,
     /// The graphs a commit in the window dropped. `base_root` holds nothing
     /// of them, so they merge as graphs the base never indexed.
     pub purged_graphs: Vec<fluree_db_core::GraphId>,
@@ -300,8 +305,6 @@ pub async fn resolve_incremental_commits_v6(
         shared.link_synth.enable();
     }
 
-    // Enable spatial hook for non-POINT geometry detection.
-    shared.spatial_hook = Some(crate::spatial_hook::SpatialHook::new());
     // Enable fulltext hook.
     shared.fulltext_hook = Some(crate::fulltext_hook::FulltextHook::new());
 
@@ -318,14 +321,8 @@ pub async fn resolve_incremental_commits_v6(
     // 4a. Pre-seed numbig arenas + read vector manifests.
     //
     // Numbig arenas are loaded fully (cheap; needed regardless of chunk
-    // content). Vector manifests are read for `base_vector_counts` (also
-    // cheap; consumed by the result envelope and the chunk-vs-base sanity
-    // guard further down). Vector arena SHARDS — the expensive part — are
-    // deferred to the conditional load below: they're only worth fetching
-    // when the chunk actually touches vectors. Without this split, ledgers
-    // accumulating vector data pay the full shard-reload cost on every
-    // incremental publish even for non-vector-touching commits.
-    let (base_numbig_counts, base_vector_counts, vector_manifests, t_seed_arenas_ms) = {
+    // content). A vector arena's manifest is enough to add to it (step 4b).
+    let (base_numbig_counts, vector_manifests, t_seed_arenas_ms) = {
         let t0 = Instant::now();
 
         let mut base_numbig_counts: HashMap<(fluree_db_core::GraphId, u32), usize> = HashMap::new();
@@ -361,12 +358,7 @@ pub async fn resolve_incremental_commits_v6(
             }
         }
 
-        let mut base_vector_counts: HashMap<(fluree_db_core::GraphId, u32), u32> = HashMap::new();
-        let mut vector_manifests: Vec<(
-            fluree_db_core::GraphId,
-            u32,
-            fluree_db_binary_index::arena::vector::VectorManifest,
-        )> = Vec::new();
+        let mut vector_manifests: Vec<StoredVectors> = Vec::new();
         for ga in &root.graph_arenas {
             for vref in &ga.vectors {
                 let manifest_bytes = fetch_cached_or_get(
@@ -385,14 +377,12 @@ pub async fn resolve_incremental_commits_v6(
                                 "vector manifest decode: {e}"
                             ))
                         })?;
-                base_vector_counts.insert((ga.g_id, vref.p_id), manifest.total_count);
                 vector_manifests.push((ga.g_id, vref.p_id, manifest));
             }
         }
 
         (
             base_numbig_counts,
-            base_vector_counts,
             vector_manifests,
             t0.elapsed().as_millis() as u64,
         )
@@ -423,82 +413,37 @@ pub async fn resolve_incremental_commits_v6(
         None => None,
     };
 
-    // 4b/4c. Vector arena shard load + fact-handle seeding — gated on the
-    // chunk actually containing a vector op (assert or retract).
-    //
-    // 4b's purpose is to make chunk-side `arena.insert_f64` return globally
-    // correct handles by appending to the pre-loaded base arena. 4c's
-    // purpose is to let chunk-side retractions / re-assertions of base
-    // vectors find the matching base handle. Both are pure waste when the
-    // chunk doesn't touch vectors at all — and on a vector-heavy ledger the
-    // unnecessary cost is proportional to the entire base vector dataset
-    // (every shard reloaded, every base SPOT VECTOR row scanned), not the
-    // size of the new chunk.
-    // Tracking three distinct concepts here:
-    //   - `base_has_vectors`: any vector arenas in the base index.
-    //   - `chunk_has_vectors`: any commit in the chunk asserts/retracts a
-    //     vector. Pre-scan is skipped when base has none, since preload
-    //     wouldn't run regardless and the answer is irrelevant.
-    //   - `base_vector_preload_needed`: the actual gate for the expensive
-    //     work — true only when both flags are true.
-    let base_has_vectors = !vector_manifests.is_empty();
-    let chunk_has_vectors = if base_has_vectors {
-        chunk_has_vector_ops(&walked_commits)?
+    // 4b. Vectors. The window's new vectors take handles after the stored
+    // ones, which stay in their shards: an arena here holds only what the
+    // window adds. A vector the window retracts or asserts again keeps its
+    // stored handle, so the stored vectors of the subjects it writes vectors
+    // of are looked up, and of no others: the work and the memory follow the
+    // window, not the vectors stored.
+    let t_vector_load_ms = if vector_manifests.is_empty() {
+        0
     } else {
-        false
-    };
-    let base_vector_preload_needed = base_has_vectors && chunk_has_vectors;
-    let t_vector_load_ms = if base_vector_preload_needed {
         let t0 = Instant::now();
-        for (g_id, p_id, manifest) in &vector_manifests {
-            let mut shards = Vec::with_capacity(manifest.shards.len());
-            for shard_info in &manifest.shards {
-                let cid: ContentId = shard_info.cas.parse().map_err(|e| {
-                    IncrementalResolveError::RootLoad(format!(
-                        "vector shard CID parse for g_id={g_id}, p_id={p_id}: {e}"
-                    ))
-                })?;
-                let bytes = fetch_cached_or_get(
-                    cs.as_ref(),
-                    &cid,
-                    format!(
-                        "vector shard load for g_id={g_id}, p_id={p_id}, cid={}",
-                        shard_info.cas
-                    ),
-                )
-                .await?;
-                let shard =
-                    fluree_db_binary_index::arena::vector::read_vector_shard_from_bytes(&bytes)
-                        .map_err(|e| {
-                            IncrementalResolveError::RootLoad(format!(
-                                "vector shard decode for g_id={g_id}, p_id={p_id}: {e}"
-                            ))
-                        })?;
-                shards.push(shard);
+        let subjects = subjects_with_vector_ops(&walked_commits)?;
+        if !subjects.is_empty() {
+            for (g_id, p_id, manifest) in &vector_manifests {
+                shared
+                    .vectors
+                    .entry(*g_id)
+                    .or_default()
+                    .insert(*p_id, VectorArena::following(manifest));
             }
-            let arena =
-                fluree_db_binary_index::arena::vector::load_arena_from_shards(manifest, shards)
-                    .map_err(|e| {
-                        IncrementalResolveError::RootLoad(format!(
-                            "vector arena reassembly for g_id={g_id}, p_id={p_id}: {e}"
-                        ))
-                    })?;
-            shared
-                .vectors
-                .entry(*g_id)
-                .or_default()
-                .insert(*p_id, arena);
-        }
-        if !shared.vectors.is_empty() {
-            seed_vector_fact_handles(Arc::clone(&cs), &root, &mut shared)
-                .await
-                .map_err(|e| {
-                    IncrementalResolveError::RootLoad(format!("vector fact-handle seed: {e}"))
-                })?;
+            seed_vector_fact_handles(
+                &cs,
+                &root,
+                &subject_tree,
+                subjects,
+                &vector_manifests,
+                &mut shared,
+                &s3_budget,
+            )
+            .await?;
         }
         t0.elapsed().as_millis() as u64
-    } else {
-        0
     };
 
     tracing::debug!(
@@ -508,14 +453,6 @@ pub async fn resolve_incremental_commits_v6(
         dict_load_ms = t_dict_load_ms,
         seed_arenas_ms = t_seed_arenas_ms,
         walk_chain_ms = t_walk_chain_ms,
-        base_has_vectors,
-        chunk_has_vectors,
-        // The pre-scan is skipped when `base_has_vectors == false` (preload
-        // wouldn't run regardless), so `chunk_has_vectors` is hard-coded
-        // false in that branch. This flag disambiguates "chunk has no
-        // vector ops" from "we didn't check."
-        chunk_vector_prescan_skipped = !base_has_vectors,
-        base_vector_preload_needed,
         vector_load_ms = t_vector_load_ms,
         avg_walk_ms_per_commit = if walked_commits.is_empty() {
             0.0
@@ -692,11 +629,11 @@ pub async fn resolve_incremental_commits_v6(
             delta_commit_size,
             delta_asserts,
             delta_retracts,
-            base_vector_counts,
             base_numbig_counts,
             fulltext_string_bytes: HashMap::new(),
             new_terms: Vec::new(),
             term_watermarks: base_term_watermarks,
+            shapes: ShapeCells::default(),
             purged_graphs,
             purged_cids,
         });
@@ -754,10 +691,8 @@ pub async fn resolve_incremental_commits_v6(
                         continue;
                     }
                 };
-                if entry.is_assert {
-                    if let Some(bytes) = chunk_forward.get(local_id) {
-                        map.entry(global_id).or_insert_with(|| bytes.clone());
-                    }
+                if let Some(bytes) = chunk_forward.get(local_id) {
+                    map.entry(global_id).or_insert_with(|| bytes.clone());
                 }
                 entry.string_id = global_id;
             }
@@ -768,22 +703,33 @@ pub async fn resolve_incremental_commits_v6(
     };
     let t_remap_fulltext_ms = t0.elapsed().as_millis() as u64;
 
-    // 8b. Remap spatial hook entries' chunk-local subject ids.
-    if let Some(ref mut spatial) = shared.spatial_hook {
-        spatial.retain_mut(|entry| {
-            let local_s = entry.subject_id as usize;
-            match reconcile.subject_remap.get(local_s) {
-                Some(&global_s) => {
-                    entry.subject_id = global_s;
-                    true
-                }
-                None => {
-                    tracing::warn!(local_s, "spatial entry subject_id remap miss; skipping");
-                    false
-                }
-            }
-        });
-    }
+    // The registry knows every datatype the window wrote, as a full
+    // rebuild's does: one first written since the base index has an id past
+    // the root's list, and resolved against the root's list alone it read
+    // as a custom datatype (an `xsd:int` decoded as a string id).
+    let o_type_registry = {
+        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+        let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
+            .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
+            .collect();
+        OTypeRegistry::new(&custom)
+    };
+    // 8c. The cells of the window's shapes, for the map order's rows.
+    let mut shapes = ShapeCells::new(&o_type_registry);
+    crate::run_index::shapes::cover_shapes(
+        &mut shapes,
+        &o_type_registry,
+        &chunk.records,
+        chunk.strings.forward_entries(),
+        |local| {
+            reconcile
+                .string_remap
+                .get(local as usize)
+                .copied()
+                .ok_or_else(|| format!("shape string remap miss: {local}"))
+        },
+    )
+    .map_err(|e| IncrementalResolveError::Io(io::Error::other(e)))?;
 
     // 9. Remap all V1 records in-place, then convert to V2.
     let t0 = Instant::now();
@@ -833,17 +779,6 @@ pub async fn resolve_incremental_commits_v6(
         )
         .await
         .map_err(IncrementalResolveError::Io)?
-    };
-    // The registry knows every datatype the window wrote, as a full
-    // rebuild's does: one first written since the base index has an id past
-    // the root's list, and resolved against the root's list alone it read
-    // as a custom datatype (an `xsd:int` decoded as a string id).
-    let o_type_registry = {
-        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
-        let custom: Vec<String> = (reserved..shared.datatypes.len() as usize)
-            .filter_map(|i| shared.datatypes.resolve(i as u32).map(str::to_string))
-            .collect();
-        OTypeRegistry::new(&custom)
     };
     let (new_terms, term_watermarks) = {
         let base_refs = root.term_dict.as_ref();
@@ -972,34 +907,18 @@ pub async fn resolve_incremental_commits_v6(
         ));
     }
 
-    // VECTOR_ID handles are already globally-correct: chunk inserts
-    // appended to the pre-loaded base arena (step 4b) so they return
-    // `base_count..base_count+chunk_count` directly, and retractions /
-    // re-assertions resolve to base handles via the pre-populated
-    // `vector_fact_handles` (step 4c). No offset pass needed.
-    //
-    // Sanity guard: every VECTOR_ID record's o_key must be < total arena
-    // count (base + chunk). A regression here would mean a chunk emitted
-    // a handle that doesn't exist in the unified arena.
+    // VECTOR_ID handles are already global: an arena's go on from the stored
+    // ones (step 4b), so there is no offset pass.
     debug_assert!(
         v1_records.iter().all(|record| {
-            if ObjKind::from_u8(record.o_kind) != ObjKind::VECTOR_ID {
-                return true;
-            }
-            let base_count = base_vector_counts
-                .get(&(record.g_id, record.p_id))
-                .copied()
-                .unwrap_or(0) as u64;
-            let chunk_count = shared
-                .vectors
-                .get(&record.g_id)
-                .and_then(|m| m.get(&record.p_id))
-                .map(|a| a.len() as u64)
-                .unwrap_or(0);
-            // `chunk_count` is base + new (since base was pre-loaded).
-            record.o_key < chunk_count.max(base_count)
+            ObjKind::from_u8(record.o_kind) != ObjKind::VECTOR_ID
+                || shared
+                    .vectors
+                    .get(&record.g_id)
+                    .and_then(|m| m.get(&record.p_id))
+                    .is_some_and(|a| record.o_key < u64::from(a.len()))
         }),
-        "VECTOR_ID record has out-of-range o_key after pre-loaded incremental resolve"
+        "VECTOR_ID record has out-of-range o_key after incremental resolve"
     );
 
     // 10. Sort V1 records by (g_id, SPOT) — needed for the conversion step
@@ -1083,11 +1002,11 @@ pub async fn resolve_incremental_commits_v6(
         delta_commit_size,
         delta_asserts,
         delta_retracts,
-        base_vector_counts,
         base_numbig_counts,
         fulltext_string_bytes,
         new_terms,
         term_watermarks,
+        shapes,
         purged_graphs,
         purged_cids,
     })
@@ -1350,7 +1269,7 @@ pub(crate) fn apply_lifecycles(
 ///
 /// The root's drop records follow the window's drops and revivals. A graph
 /// whose latest drop is in the window keeps nothing from before that drop
-/// — not the base's routing, statistics or full-text and spatial arenas; the
+/// — not the base's routing, statistics or full-text arenas; the
 /// resolver already left out what the window wrote to it earlier
 /// ([`SharedResolverState::set_graph_floors`]) — so it merges as a graph the
 /// base never held. Its numeric and vector arenas stay: records address them
@@ -1391,14 +1310,10 @@ fn purge_dropped_graphs(
     for arenas in &mut root.graph_arenas {
         if purged.contains(&arenas.g_id) {
             arenas.fulltext.clear();
-            arenas.spatial.clear();
         }
     }
     root.graph_arenas.retain(|arenas| {
-        !(arenas.numbig.is_empty()
-            && arenas.vectors.is_empty()
-            && arenas.spatial.is_empty()
-            && arenas.fulltext.is_empty())
+        !(arenas.numbig.is_empty() && arenas.vectors.is_empty() && arenas.fulltext.is_empty())
     });
     if let Some(stats) = root.stats.as_mut() {
         if let Some(held) = stats.graph_classes.as_mut() {
@@ -1481,48 +1396,32 @@ async fn dropped_schema_holder(
 // Internal: Vector-op pre-scan
 // ============================================================================
 
-/// Detect whether any commit in the new chunk asserts or retracts a vector
-/// flake. Used to gate the expensive vector arena pre-load and SPOT-scan
-/// fact-handle seeding on incremental publish — when the chunk doesn't
-/// touch vectors, both are wasted work, scaling with base size rather
-/// than chunk size.
-///
-/// Stops scanning at the first commit that contains a vector op. Within a
-/// commit, `for_each_op` is a single linear pass over the ops buffer, so
-/// finishing one commit's iteration after the flag is set is essentially
-/// free relative to the work we save.
-fn chunk_has_vector_ops(walked_commits: &[WalkedCommit]) -> Result<bool, IncrementalResolveError> {
-    use fluree_db_core::commit::codec::load_commit_ops;
+/// The arena stored for a graph's predicate.
+type StoredVectors = (fluree_db_core::GraphId, u32, VectorManifest);
+
+/// The subjects, as `(ns_code, name)`, that the window asserts or retracts a
+/// vector of.
+fn subjects_with_vector_ops(
+    walked_commits: &[WalkedCommit],
+) -> Result<HashSet<(u16, Arc<str>)>, IncrementalResolveError> {
     use fluree_db_core::commit::codec::raw_reader::RawObject;
 
+    let mut subjects = HashSet::new();
     for walked in walked_commits {
-        let commit_ops = load_commit_ops(&walked.bytes).map_err(|e| {
-            IncrementalResolveError::RootLoad(format!(
-                "vector-op pre-scan: load_commit_ops for {}: {e}",
-                walked.cid
-            ))
-        })?;
-
-        let mut found = false;
-        commit_ops
-            .for_each_op(|raw_op| {
-                if matches!(raw_op.o, RawObject::Vector(_)) {
-                    found = true;
-                }
-                Ok(())
+        fluree_db_core::commit::codec::load_commit_ops(&walked.bytes)
+            .and_then(|ops| {
+                ops.for_each_op(|op| {
+                    if matches!(op.o, RawObject::Vector(_)) {
+                        subjects.insert((op.s_ns_code, Arc::from(op.s_name)));
+                    }
+                    Ok(())
+                })
             })
             .map_err(|e| {
-                IncrementalResolveError::RootLoad(format!(
-                    "vector-op pre-scan: for_each_op for {}: {e}",
-                    walked.cid
-                ))
+                IncrementalResolveError::RootLoad(format!("vector ops of {}: {e}", walked.cid))
             })?;
-
-        if found {
-            return Ok(true);
-        }
     }
-    Ok(false)
+    Ok(subjects)
 }
 
 // ============================================================================
@@ -1535,126 +1434,117 @@ struct WalkedCommit {
     bytes: Vec<u8>,
 }
 
-/// SPOT-scan the base index for every `o_kind = VECTOR_ID` row and
-/// pre-populate `shared.vector_fact_handles` with
-/// `(g_id, s_ns_code, s_name, p_id, o_i, f32_bits) → handle` so chunk
-/// retractions of base-asserted vectors find their handle (and chunk
-/// re-assertions dedup against the base entry).
+/// Give `shared.vector_fact_handles` the stored vectors of `subjects`, as
+/// `(s_ns_code, s_name, p_id, o_i, f32_bits) → handle`, so that the window's
+/// retraction of one finds its handle and its assertion again keeps it.
 ///
-/// Reuses the public `BinaryIndexStore::load_from_root_v6` for the SPOT
-/// cursor + dict decoding. The duplicate arena loading is bounded; if it
-/// becomes a hot path we can add a slimmer "scan-only" loader.
+/// Reads the rows of `subjects` alone, then the shards that hold their
+/// vectors, one at a time.
 async fn seed_vector_fact_handles(
-    cs: Arc<dyn ContentStore>,
-    root: &fluree_db_binary_index::format::index_root::IndexRoot,
+    cs: &Arc<dyn ContentStore>,
+    root: &IndexRoot,
+    subject_tree: &DictTreeReader,
+    subjects: HashSet<(u16, Arc<str>)>,
+    stored: &[StoredVectors],
     shared: &mut SharedResolverState,
-) -> io::Result<()> {
-    use fluree_db_binary_index::format::run_record::RunSortOrder;
-    use fluree_db_binary_index::read::binary_cursor::BinaryCursor;
+    s3_budget: &Arc<tokio::sync::Semaphore>,
+) -> Result<(), IncrementalResolveError> {
+    use fluree_db_binary_index::read::batched_lookup::{BatchedWildcardCursor, WildcardDirection};
     use fluree_db_binary_index::read::binary_index_store::BinaryIndexStore;
-    use fluree_db_binary_index::read::column_types::{BinaryFilter, ColumnProjection, ColumnSet};
+    use fluree_db_binary_index::read::column_types::{ColumnProjection, ColumnSet};
     use fluree_db_core::o_type::OType;
 
-    let store = Arc::new(BinaryIndexStore::load_from_root_v6(Arc::clone(&cs), root, None).await?);
+    let subjects: Vec<(u16, Arc<str>)> = subjects.into_iter().collect();
+    let keys: Vec<Vec<u8>> = subjects
+        .iter()
+        .map(|(ns_code, name)| subject_reverse_key(*ns_code, name.as_bytes()))
+        .collect();
+    let leaves = subject_tree.touched_leaf_addresses(keys.iter().map(Vec::as_slice));
+    prefetch_leaves(cs.as_ref(), leaves_of(subject_tree, leaves), s3_budget).await;
+    let held: HashMap<u64, (u16, Arc<str>)> = subject_tree
+        .reverse_lookup_many(keys.iter().map(Vec::as_slice))?
+        .into_iter()
+        .zip(subjects)
+        .filter_map(|(s_id, subject)| Some((s_id?, subject)))
+        .collect();
+    if held.is_empty() {
+        return Ok(());
+    }
 
-    // Walk every graph that has vector arenas; for each, scan SPOT for
-    // VECTOR_ID rows and decode (s_ns_code, s_name, p_id, o_i, value) →
-    // handle into the shared fact map.
-    let graphs_with_vectors: Vec<fluree_db_core::GraphId> =
-        shared.vectors.keys().copied().collect();
-    for g_id in graphs_with_vectors {
-        let Some(tree) = store.graph_tree(g_id, RunSortOrder::Spot) else {
-            continue;
-        };
-        let arena_map = match shared.vectors.get(&g_id) {
-            Some(m) => m,
-            None => continue,
-        };
-        let filter = BinaryFilter {
-            o_type: Some(OType::VECTOR.as_u16()),
-            g_id: tree.g_filter,
-            ..Default::default()
-        };
-        let projection = ColumnProjection::for_scan(ColumnSet::EMPTY, false, tree.order);
-        let mut cursor = match tree.g_filter {
-            // The graph's run of the pooled GSPO.
-            Some(g) => {
-                let bound =
-                    |low: bool| fluree_db_binary_index::format::run_record_v2::RunRecordV2 {
-                        s_id: fluree_db_core::subject_id::SubjectId(if low { 0 } else { u64::MAX }),
-                        o_key: if low { 0 } else { u64::MAX },
-                        p_id: if low { 0 } else { u32::MAX },
-                        t: if low { 0 } else { u32::MAX },
-                        o_i: if low { 0 } else { u64::MAX },
-                        o_type: if low { 0 } else { u16::MAX },
-                        g_id: g,
-                    };
-                BinaryCursor::new(
-                    Arc::clone(&store),
-                    tree.order,
-                    tree.branch,
-                    &bound(true),
-                    &bound(false),
-                    filter,
-                    projection,
-                )
-            }
-            None => BinaryCursor::scan_all(
-                Arc::clone(&store),
-                tree.order,
-                tree.branch,
-                filter,
-                projection,
-            ),
-        };
-        let fact_map = shared.vector_fact_handles.entry(g_id).or_default();
-        while let Some(batch) = cursor.next_batch()? {
-            for i in 0..batch.row_count {
+    let store = Arc::new(BinaryIndexStore::load_from_root_v6(Arc::clone(cs), root, None).await?);
+    let s_ids: Vec<u64> = held.keys().copied().collect();
+    let mut columns = ColumnSet::EMPTY;
+    for column in [
+        ColumnId::SId,
+        ColumnId::PId,
+        ColumnId::OType,
+        ColumnId::OKey,
+        ColumnId::OI,
+    ] {
+        columns.insert(column);
+    }
+    for of_graph in stored.chunk_by(|a, b| a.0 == b.0) {
+        let g_id = of_graph[0].0;
+        // The rows by where their vectors are: arena, shard, place in it.
+        let mut rows: Vec<(usize, usize, u32, u64, u64)> = Vec::new();
+        let mut cursor = BatchedWildcardCursor::new(
+            Arc::clone(&store),
+            g_id,
+            &s_ids,
+            root.index_t,
+            WildcardDirection::Outgoing,
+            ColumnProjection {
+                output: columns,
+                internal: ColumnSet::EMPTY,
+            },
+        );
+        while let Some(matches) = cursor.next_batch()? {
+            let batch = &matches.batch;
+            for (s_id, i) in matches.rows {
                 if batch.o_type.get_or(i, 0) != OType::VECTOR.as_u16() {
                     continue;
                 }
-                let s_id = batch.s_id.get(i);
-                let p_id = batch.p_id.get(i);
-                let handle = batch.o_key.get(i) as u32;
-                let o_i = batch.o_i.get_or(i, LIST_INDEX_NONE);
-                let (ns_code, name) = match store.resolve_subject_parts(s_id) {
-                    Ok(parts) => parts,
-                    Err(e) => {
-                        tracing::warn!(
-                            g_id,
-                            s_id,
-                            error = %e,
-                            "vector fact-handle seed: subject decode failed; skipping row"
-                        );
-                        continue;
-                    }
+                let (p_id, handle) = (batch.p_id.get_or(i, 0), batch.o_key.get(i) as u32);
+                let place = of_graph
+                    .iter()
+                    .position(|(_, p, _)| *p == p_id)
+                    .and_then(|arena| {
+                        let (shard, at) = of_graph[arena].2.shard_of(handle)?;
+                        Some((arena, shard, at))
+                    });
+                let Some((arena, shard, at)) = place else {
+                    return Err(IncrementalResolveError::RootLoad(format!(
+                        "g_id={g_id}, p_id={p_id}: no stored vector {handle}"
+                    )));
                 };
-                let arena = match arena_map.get(&p_id) {
-                    Some(a) => a,
-                    None => continue,
-                };
-                let f32_bits: Vec<u32> = match arena.get_f32(handle) {
-                    Some(slice) => slice.iter().map(|&x| x.to_bits()).collect(),
-                    None => {
-                        tracing::warn!(
-                            g_id,
-                            p_id,
-                            handle,
-                            "vector fact-handle seed: arena handle out of range; skipping"
-                        );
-                        continue;
-                    }
-                };
-                fact_map.insert(
-                    (
-                        ns_code,
-                        std::sync::Arc::<str>::from(name.as_str()),
-                        p_id,
-                        o_i,
-                        f32_bits,
-                    ),
-                    handle,
-                );
+                rows.push((arena, shard, at, s_id, batch.o_i.get_or(i, LIST_INDEX_NONE)));
+            }
+        }
+        rows.sort_unstable();
+        let facts = shared.vector_fact_handles.entry(g_id).or_default();
+        for of_shard in rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (_, p_id, manifest) = &of_graph[of_shard[0].0];
+            let shard = of_shard[0].1;
+            let bad = |e: String| {
+                IncrementalResolveError::RootLoad(format!(
+                    "vector shard {shard} of g_id={g_id}, p_id={p_id}: {e}"
+                ))
+            };
+            let cid: ContentId = manifest.shards[shard]
+                .cas
+                .parse()
+                .map_err(|e| bad(format!("{e}")))?;
+            let bytes =
+                fetch_cached_or_get(cs.as_ref(), &cid, format!("vector shard {cid}")).await?;
+            let vectors = read_vector_shard_from_bytes(&bytes).map_err(|e| bad(e.to_string()))?;
+            for &(_, _, at, s_id, o_i) in of_shard {
+                let vector = vectors
+                    .get_f32(at)
+                    .ok_or_else(|| bad(format!("no vector {at}")))?;
+                let (ns_code, name) = held[&s_id].clone();
+                let bits = vector.iter().map(|x| x.to_bits()).collect();
+                let handle = shard as u32 * manifest.shard_capacity + at;
+                facts.insert((ns_code, name, *p_id, o_i, bits), handle);
             }
         }
     }
@@ -1929,9 +1819,8 @@ async fn walk_commit_chain_since(
                             commits_so_far = commits.len(),
                             "V6 incremental resolve: commit-chain walk exceeded byte budget, aborting"
                         );
-                        return Err(IncrementalResolveError::CommitChain(format!(
-                            "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget}); \
-                             falling back to full rebuild"
+                        return Err(IncrementalResolveError::NeedsRebuild(format!(
+                            "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget})"
                         )));
                     }
                 }
@@ -1992,9 +1881,8 @@ async fn walk_commit_chain_since(
                     commits_so_far = commits.len(),
                     "V6 incremental resolve: commit-chain walk exceeded byte budget, aborting"
                 );
-                return Err(IncrementalResolveError::CommitChain(format!(
-                    "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget}); \
-                     falling back to full rebuild"
+                return Err(IncrementalResolveError::NeedsRebuild(format!(
+                    "commit chain bytes ({cumulative_bytes}) exceeded budget ({budget})"
                 )));
             }
         }
@@ -2107,26 +1995,33 @@ async fn prefetch_reconcile_leaves(
 ) {
     let subject_keys = derive_reconcile_keys(chunk);
 
-    let mut seen: std::collections::HashSet<ContentId> = std::collections::HashSet::new();
-    let mut targets: Vec<ContentId> = Vec::new();
-    let mut collect = |tree: &DictTreeReader, addresses: Vec<&str>| {
-        for address in addresses {
-            if let Some(cid) = tree.leaf_cid(address) {
-                if seen.insert(cid.clone()) {
-                    targets.push(cid.clone());
-                }
-            }
-        }
-    };
-    collect(
+    let mut targets = leaves_of(
         subject_tree,
         subject_tree.touched_leaf_addresses(subject_keys.iter().map(Vec::as_slice)),
     );
-    collect(
+    targets.extend(leaves_of(
         string_tree,
         string_tree.touched_leaf_addresses_keyed(string_lookup),
-    );
+    ));
+    prefetch_leaves(cs, targets, s3_budget).await;
+}
 
+/// The content ids of `tree`'s leaves at `addresses`.
+fn leaves_of(tree: &DictTreeReader, addresses: Vec<&str>) -> Vec<ContentId> {
+    addresses
+        .into_iter()
+        .filter_map(|address| tree.leaf_cid(address).cloned())
+        .collect()
+}
+
+/// Warm the store's local tier with `targets`, each once.
+async fn prefetch_leaves(
+    cs: &dyn ContentStore,
+    mut targets: Vec<ContentId>,
+    s3_budget: &Arc<tokio::sync::Semaphore>,
+) {
+    let mut seen = HashSet::new();
+    targets.retain(|cid| seen.insert(cid.clone()));
     if targets.is_empty() {
         return;
     }

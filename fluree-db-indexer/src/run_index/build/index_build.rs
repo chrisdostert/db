@@ -707,7 +707,7 @@ pub struct BuildAllConfig {
         Option<std::sync::Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
 }
 
-/// Build V2 indexes for all four orders from a base run directory.
+/// Build V2 indexes for every order from a base run directory.
 ///
 /// Expects per-order subdirectories: `base_run_dir/{spot,psot,post,opst}/`.
 /// Each subdirectory contains V2 run files sorted in that order.

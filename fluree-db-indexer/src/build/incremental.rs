@@ -25,6 +25,7 @@ use std::time::Instant;
 use fluree_db_binary_index::format::branch::LeafEntry;
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use fluree_db_binary_index::{BinaryPrevIndexRef, LeafletCache};
 use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -133,80 +134,6 @@ async fn fetch_noting_local(
         return Ok((bytes, true));
     }
     Ok((content_store.get(id).await?, false))
-}
-
-/// Append the geometries a spatial index holds as `SpatialEntry`s, one per
-/// distinct (subject, geometry, t, op). The cell index has one entry per
-/// covering cell, so re-adding per cell entry would multiply the index by its
-/// covering size on every rebuild.
-async fn load_prior_spatial_entries(
-    content_store: &dyn ContentStore,
-    g_id: fluree_db_core::GraphId,
-    sp_ref: &fluree_db_binary_index::SpatialArenaRef,
-    out: &mut Vec<crate::spatial_hook::SpatialEntry>,
-) -> Result<()> {
-    let p_id = sp_ref.p_id;
-    let root_bytes = fetch_cached_index_bytes(
-        content_store,
-        &sp_ref.root_cid,
-        format!("spatial root load for g{g_id}:p{p_id}"),
-    )
-    .await?;
-    let spatial_root: fluree_db_spatial::SpatialIndexRoot = serde_json::from_slice(&root_bytes)
-        .map_err(|e| {
-            IndexerError::StorageRead(format!("spatial root decode for g{g_id}:p{p_id}: {e}"))
-        })?;
-
-    // Pre-fetch all blobs for the sync load_from_cas closure.
-    let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
-    for cid in [&sp_ref.manifest, &sp_ref.arena]
-        .into_iter()
-        .chain(&sp_ref.leaflets)
-    {
-        let bytes = fetch_cached_index_bytes(content_store, cid, "spatial blob fetch").await?;
-        blob_cache.insert(cid.address_digest(), bytes);
-    }
-    let blob_cache = Arc::new(blob_cache);
-    let snapshot =
-        fluree_db_spatial::SpatialIndexSnapshot::load_from_cas(spatial_root, move |hash| {
-            blob_cache.get(hash).cloned().ok_or_else(|| {
-                fluree_db_spatial::error::SpatialError::ChunkNotFound(hash.to_string())
-            })
-        })
-        .map_err(|e| {
-            IndexerError::IncrementalAbort(format!(
-                "spatial snapshot load failed for g_id={g_id}, p_id={p_id}: {e}; \
-                 falling back to full rebuild for correctness"
-            ))
-        })?;
-
-    let cell_entries = snapshot.cell_index().scan_range(0, u64::MAX).map_err(|e| {
-        IndexerError::IncrementalAbort(format!(
-            "spatial cell scan failed for g_id={g_id}, p_id={p_id}: {e}; \
-                 falling back to full rebuild for correctness"
-        ))
-    })?;
-    let mut seen = std::collections::HashSet::new();
-    for ce in cell_entries {
-        if !seen.insert((ce.subject_id, ce.geo_handle, ce.t, ce.op)) {
-            continue;
-        }
-        let Some(arena_entry) = snapshot.arena().get(ce.geo_handle) else {
-            continue;
-        };
-        let Ok(wkt) = std::str::from_utf8(&arena_entry.wkt) else {
-            continue;
-        };
-        out.push(crate::spatial_hook::SpatialEntry {
-            g_id,
-            subject_id: ce.subject_id,
-            p_id,
-            wkt: wkt.to_string(),
-            t: ce.t,
-            is_assert: ce.is_assert(),
-        });
-    }
-    Ok(())
 }
 
 async fn upload_dict_blob_cached(
@@ -965,6 +892,129 @@ pub struct IndexErasure {
     pub current: Vec<RunRecordV2>,
 }
 
+/// What a window does to one graph.
+#[derive(Default)]
+struct GraphWindow {
+    /// Each fact's final event.
+    events: Events,
+    /// The earlier events those supersede.
+    superseded: Events,
+    /// Events (record, assertion) an erasure takes from history.
+    erased: Vec<(RunRecordV2, bool)>,
+    /// A graph leaving the pool: all its facts, this window's among them.
+    promoted: Option<Arc<Vec<FoldedFact>>>,
+}
+
+impl GraphWindow {
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+            && self.superseded.is_empty()
+            && self.erased.is_empty()
+            && self.promoted.as_ref().is_none_or(|facts| facts.is_empty())
+    }
+
+    fn all_events(&self) -> impl Iterator<Item = (RunRecordV2, u8)> + '_ {
+        self.events.iter().chain(&self.superseded).copied()
+    }
+
+    /// The same window as the map order holds it.
+    fn on_map(&self, shapes: &ShapeCells) -> Result<Self> {
+        let erased: Events = self
+            .erased
+            .iter()
+            .map(|&(rec, assert)| (rec, u8::from(assert)))
+            .collect();
+        Ok(Self {
+            events: shapes.events(&self.events).map_err(map_error)?,
+            superseded: shapes.events(&self.superseded).map_err(map_error)?,
+            erased: shapes
+                .events(&erased)
+                .map_err(map_error)?
+                .into_iter()
+                .map(|(rec, op)| (rec, op == 1))
+                .collect(),
+            promoted: match &self.promoted {
+                Some(facts) => Some(Arc::new(map_facts(facts, shapes)?)),
+                None => None,
+            },
+        })
+    }
+
+    fn sorted(&self, order: RunSortOrder, events: &Events) -> (Vec<RunRecordV2>, Vec<u8>) {
+        let cmp = cmp_v2_for_order(order);
+        let mut events = events.clone();
+        events.sort_unstable_by(|a, b| cmp(&a.0, &b.0));
+        events.into_iter().unzip()
+    }
+}
+
+/// A geometry whose map rows could not be derived.
+fn map_error(e: std::io::Error) -> IndexerError {
+    IndexerError::StorageWrite(format!("map order: {e}"))
+}
+
+/// Folded facts as the map order holds them: each cell of a geometry has the
+/// lifecycle of its fact.
+fn map_facts(facts: &[FoldedFact], shapes: &ShapeCells) -> Result<Vec<FoldedFact>> {
+    let mut out = Vec::new();
+    for fact in facts {
+        shapes
+            .rows(fact.key(), |cell| {
+                let on_cell = |rec: RunRecordV2| RunRecordV2 { t: rec.t, ..cell };
+                out.push(FoldedFact {
+                    row: fact.row.map(on_cell),
+                    transitions: fact
+                        .transitions
+                        .iter()
+                        .map(|&(rec, op)| (on_cell(rec), op))
+                        .collect(),
+                });
+                Ok(())
+            })
+            .map_err(map_error)?;
+    }
+    Ok(out)
+}
+
+/// The string ids of the shapes `facts` hold that `shapes` lacks.
+fn uncovered<'a>(
+    shapes: &ShapeCells,
+    facts: impl IntoIterator<Item = &'a RunRecordV2>,
+) -> std::collections::BTreeSet<u32> {
+    facts
+        .into_iter()
+        .filter_map(|fact| shapes.shape_of(fact.o_type, fact.o_key))
+        .filter(|&id| !shapes.contains(id))
+        .collect()
+}
+
+/// Insert the cells of the shapes whose texts the index at `root` holds under
+/// the string ids `missing`.
+async fn cover_base_shapes(
+    content_store: &Arc<dyn ContentStore>,
+    root: &fluree_db_binary_index::IndexRoot,
+    shapes: &mut ShapeCells,
+    missing: std::collections::BTreeSet<u32>,
+) -> Result<()> {
+    use fluree_db_binary_index::read::binary_index_store::BinaryIndexStore;
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let read = |e: std::io::Error| IndexerError::StorageRead(format!("a shape's text: {e}"));
+    let store = BinaryIndexStore::load_from_root_v6(Arc::clone(content_store), root, None)
+        .await
+        .map_err(read)?;
+    for id in missing {
+        let text = store.resolve_string_value(id).map_err(read)?;
+        shapes.insert(
+            id,
+            fluree_db_binary_index::format::shape_cells::cells_of(&text),
+        );
+    }
+    Ok(())
+}
+
 /// `base` with `events` (record, assertion) left out of history too.
 fn with_erased_events(
     base: Option<Arc<fluree_db_binary_index::format::history_sidecar::HistoryDrop>>,
@@ -1033,16 +1083,21 @@ pub async fn erase_index_events(
     for event in events {
         by_graph.entry(event.record.g_id).or_default().push(event);
     }
+    let mut shapes = ShapeCells::new(&base_root.o_type_registry());
+    let missing = uncovered(&shapes, events.iter().map(|e| &e.record));
+    cover_base_shapes(&content_store, &base_root, &mut shapes, missing).await?;
     let mut tasks = Vec::new();
     for (&g_id, events) in &by_graph {
-        let drop = with_erased_events(None, events.iter().map(|e| (e.record, e.assert)))
-            .expect("events to drop");
-        for order in [
-            RunSortOrder::Spot,
-            RunSortOrder::Psot,
-            RunSortOrder::Post,
-            RunSortOrder::Opst,
-        ] {
+        let facts = GraphWindow {
+            erased: events.iter().map(|e| (e.record, e.assert)).collect(),
+            ..Default::default()
+        };
+        let on_map = facts.on_map(&shapes)?;
+        for &order in RunSortOrder::all_build_orders() {
+            let window = if order.is_map() { &on_map } else { &facts };
+            let Some(drop) = with_erased_events(None, window.erased.iter().copied()) else {
+                continue;
+            };
             let kind = if g_id == 0 {
                 match base_root
                     .default_graph_orders
@@ -1067,7 +1122,7 @@ pub async fn erase_index_events(
                     None => continue,
                 }
             };
-            let mut keys: Vec<RunRecordV2> = events.iter().map(|e| e.record).collect();
+            let mut keys: Vec<RunRecordV2> = window.erased.iter().map(|(r, _)| *r).collect();
             keys.sort_unstable_by(cmp_v2_for_order(order));
             tasks.push(Phase2Task {
                 seq: tasks.len(),
@@ -1080,7 +1135,7 @@ pub async fn erase_index_events(
                 sorted_superseded_ops: Vec::new(),
                 sorted_erase: keys,
                 kind,
-                history_drop: Some(Arc::clone(&drop)),
+                history_drop: Some(drop),
             });
         }
     }
@@ -1365,12 +1420,7 @@ pub(crate) async fn index_novelty(
         &novelty.base_root.default_graph_orders,
         &novelty.base_root.named_graphs,
     )?;
-    let all_orders = [
-        RunSortOrder::Spot,
-        RunSortOrder::Psot,
-        RunSortOrder::Post,
-        RunSortOrder::Opst,
-    ];
+    let all_orders = RunSortOrder::all_build_orders();
 
     // Group records + ops by g_id.
     let mut by_graph: std::collections::BTreeMap<fluree_db_core::GraphId, Vec<usize>> =
@@ -1454,6 +1504,20 @@ pub(crate) async fn index_novelty(
     promote.sort_unstable();
     let promoted = read_pooled_graph_logs(&content_store, base_root, &promote).await?;
     let purged_logs = read_pooled_graph_logs(&content_store, base_root, &pool_purge).await?;
+    // A pooled graph moving out, or an erasure, names facts of the base index:
+    // their shapes' texts are in its dictionary, not the window.
+    let mut shapes = std::mem::take(&mut novelty.shapes);
+    let logs = promoted.values().chain(purged_logs.values());
+    let missing = uncovered(
+        &shapes,
+        logs.flat_map(|log| {
+            log.rows
+                .iter()
+                .chain(log.history.iter().map(|(rec, _)| rec))
+        })
+        .chain(erased_events.values().flatten().map(|(rec, _)| rec)),
+    );
+    cover_base_shapes(&content_store, &novelty.base_root, &mut shapes, missing).await?;
     // Every graph whose pooled rows and history this build drops.
     let mut leaving: Vec<fluree_db_core::GraphId> =
         promote.iter().chain(&pool_purge).copied().collect();
@@ -1497,61 +1561,41 @@ pub(crate) async fn index_novelty(
     let mut promoted_matched: Vec<RunRecordV2> = Vec::new();
     for g_id in graph_order.iter().copied() {
         let indices: &[usize] = by_graph.get(&g_id).map_or(&[], Vec::as_slice);
-        let graph_records: Vec<RunRecordV2> = indices.iter().map(|&i| novelty.records[i]).collect();
-        let graph_ops: Vec<u8> = indices.iter().map(|&i| novelty.ops[i]).collect();
-        let superseded_indices = superseded_by_graph.get(&g_id);
-        let graph_superseded: Vec<RunRecordV2> = superseded_indices
-            .map(|idxs| idxs.iter().map(|&i| novelty.superseded[i]).collect())
-            .unwrap_or_default();
-        let graph_superseded_ops: Vec<u8> = superseded_indices
-            .map(|idxs| idxs.iter().map(|&i| novelty.superseded_ops[i]).collect())
-            .unwrap_or_default();
-        let window = || {
-            graph_records
+        let superseded: &[usize] = superseded_by_graph.get(&g_id).map_or(&[], Vec::as_slice);
+        let mut facts = GraphWindow {
+            events: indices
                 .iter()
-                .copied()
-                .zip(graph_ops.iter().copied())
-                .chain(
-                    graph_superseded
-                        .iter()
-                        .copied()
-                        .zip(graph_superseded_ops.iter().copied()),
-                )
+                .map(|&i| (novelty.records[i], novelty.ops[i]))
+                .collect(),
+            superseded: superseded
+                .iter()
+                .map(|&i| (novelty.superseded[i], novelty.superseded_ops[i]))
+                .collect(),
+            erased: erased_events.get(&g_id).cloned().unwrap_or_default(),
+            promoted: None,
         };
-        let promoted_facts = promoted.get(&g_id).map(|log| {
-            let (facts, matched) = fold_graph_log(log, window());
+        if let Some(log) = promoted.get(&g_id) {
+            let (folded, matched) = fold_graph_log(log, facts.all_events());
             promoted_matched.extend(matched);
             root_builder.remove_from_pool(g_id);
-            Arc::new(facts)
-        });
-        // An order the base root lacks is written from this window alone.
-        let mut window_facts: Option<Arc<Vec<FoldedFact>>> = None;
-        let mut fold_window = || {
-            Arc::clone(window_facts.get_or_insert_with(|| {
-                Arc::new(fold_graph_log(&PooledGraphLog::default(), window()).0)
-            }))
-        };
+            facts.promoted = Some(Arc::new(folded));
+        }
+        let on_map = facts.on_map(&shapes)?;
+        let suppressed = novelty
+            .shared
+            .history_drop_for(&config.history_suppression, g_id);
 
-        for &order in &all_orders {
-            let cmp = cmp_v2_for_order(order);
-            let mut sorted_indices: Vec<usize> = (0..graph_records.len()).collect();
-            sorted_indices.sort_unstable_by(|&a, &b| cmp(&graph_records[a], &graph_records[b]));
-            let sorted_records: Vec<RunRecordV2> =
-                sorted_indices.iter().map(|&i| graph_records[i]).collect();
-            let sorted_ops: Vec<u8> = sorted_indices.iter().map(|&i| graph_ops[i]).collect();
-            let mut sorted_superseded_indices: Vec<usize> = (0..graph_superseded.len()).collect();
-            sorted_superseded_indices
-                .sort_unstable_by(|&a, &b| cmp(&graph_superseded[a], &graph_superseded[b]));
-            let sorted_superseded: Vec<RunRecordV2> = sorted_superseded_indices
-                .iter()
-                .map(|&i| graph_superseded[i])
-                .collect();
-            let sorted_superseded_ops: Vec<u8> = sorted_superseded_indices
-                .iter()
-                .map(|&i| graph_superseded_ops[i])
-                .collect();
-
-            let kind = if let Some(facts) = &promoted_facts {
+        for &order in all_orders {
+            let window = if order.is_map() { &on_map } else { &facts };
+            // A window without geometries leaves the map as it is.
+            if order.is_map() && window.is_empty() {
+                continue;
+            }
+            // An order the base root lacks is written from this window alone.
+            let fold_window = || Phase2TaskKind::Folded {
+                facts: Arc::new(fold_graph_log(&PooledGraphLog::default(), window.all_events()).0),
+            };
+            let kind = if let Some(facts) = &window.promoted {
                 Phase2TaskKind::Folded {
                     facts: Arc::clone(facts),
                 }
@@ -1563,9 +1607,7 @@ pub(crate) async fn index_novelty(
                     .map(|o| o.leaves.clone())
                 {
                     Some(leaves) => Phase2TaskKind::DefaultExisting { leaves },
-                    None => Phase2TaskKind::Folded {
-                        facts: fold_window(),
-                    },
+                    None => fold_window(),
                 }
             } else {
                 match base_root
@@ -1576,21 +1618,19 @@ pub(crate) async fn index_novelty(
                     .map(|(_, cid)| cid.clone())
                 {
                     Some(branch_cid) => Phase2TaskKind::NamedExisting { branch_cid },
-                    None => Phase2TaskKind::Folded {
-                        facts: fold_window(),
-                    },
+                    None => fold_window(),
                 }
             };
 
-            let erased = erased_events.get(&g_id).map(Vec::as_slice).unwrap_or(&[]);
-            let mut sorted_erase: Vec<RunRecordV2> = erased.iter().map(|(r, _)| *r).collect();
+            let (sorted_records, sorted_ops) = window.sorted(order, &window.events);
+            let (sorted_superseded, sorted_superseded_ops) =
+                window.sorted(order, &window.superseded);
+            let mut sorted_erase: Vec<RunRecordV2> =
+                window.erased.iter().map(|(r, _)| *r).collect();
             sorted_erase.sort_unstable_by(cmp_v2_for_order(order));
-            let suppressed = novelty
-                .shared
-                .history_drop_for(&config.history_suppression, g_id);
-            let history_drop = match erased.is_empty() {
-                true => suppressed,
-                false => with_erased_events(suppressed, erased.iter().copied()),
+            let history_drop = match window.erased.is_empty() {
+                true => suppressed.clone(),
+                false => with_erased_events(suppressed.clone(), window.erased.iter().copied()),
             };
             phase2_tasks.push(Phase2Task {
                 seq: phase2_tasks.len(),
@@ -1645,16 +1685,27 @@ pub(crate) async fn index_novelty(
             }
         }
         let purge = Arc::new(leaving.clone());
-        // No pool yet: write one from this window's pooled graphs alone.
-        let fresh_pool = base_pool.is_none().then(|| {
+        // The same events on the map, for its order.
+        let map_records = shapes.events(&records).map_err(map_error)?;
+        let map_superseded = shapes.events(&superseded).map_err(map_error)?;
+        let window_of = |order: RunSortOrder| match order.is_map() {
+            true => (&map_records, &map_superseded),
+            false => (&records, &superseded),
+        };
+        // An order with no tree yet (no pool, or none of its graphs held a
+        // geometry) is written from this window's pooled graphs alone.
+        let fresh = |order: RunSortOrder| {
+            let (records, superseded) = window_of(order);
+            let window = records.iter().chain(superseded).copied();
             Arc::new(
                 fold_graph_log(
                     &PooledGraphLog::default(),
-                    records.iter().chain(&superseded).copied(),
+                    window.filter(|&(_, op)| op != OP_PURGE),
                 )
                 .0,
             )
-        });
+        };
+        let fresh_pool = base_pool.is_none().then(|| fresh(RunSortOrder::Gspo));
         let base_rows: u64 =
             base_pool.map_or(0, |p| p.members.iter().map(|m| u64::from(m.rows)).sum());
         delta_window = records.iter().chain(&superseded).copied().collect();
@@ -1662,7 +1713,10 @@ pub(crate) async fn index_novelty(
         // have outgrown their bounds or a graph is leaving the pool: then the
         // runs and the window merge into its base at once. The runs of every
         // order that merges are read together.
-        let window_events = records.len() + superseded.len();
+        let window_events = |order| {
+            let (records, superseded) = window_of(order);
+            records.len() + superseded.len()
+        };
         let mut folding = match base_pool {
             Some(pool) => {
                 let folds: Vec<_> = RunSortOrder::pool_build_orders()
@@ -1671,7 +1725,7 @@ pub(crate) async fn index_novelty(
                         order != RunSortOrder::Gspo
                             && compact_delta(
                                 pool.delta(order),
-                                window_events,
+                                window_events(order),
                                 base_rows,
                                 !leaving.is_empty(),
                             )
@@ -1684,19 +1738,25 @@ pub(crate) async fn index_novelty(
         };
         for &order in RunSortOrder::pool_build_orders() {
             let cmp = cmp_v2_for_order(order);
+            let (records, superseded) = window_of(order);
+            if order.is_map() && records.is_empty() && superseded.is_empty() {
+                continue;
+            }
             let (mut sorted, mut sorted_superseded) = (records.clone(), superseded.clone());
+            let branch = base_pool.and_then(|pool| {
+                let (_, cid) = pool.orders.iter().find(|(o, _)| *o == order)?;
+                Some(cid.clone())
+            });
             let kind = match (base_pool, &fresh_pool) {
-                (Some(pool), _) => {
-                    let branch_cid = pool
-                        .orders
-                        .iter()
-                        .find(|(o, _)| *o == order)
-                        .map(|(_, cid)| cid.clone())
-                        .ok_or_else(|| {
-                            IndexerError::IncrementalAbort(format!(
-                                "pooled tree has no {order:?} branch"
-                            ))
-                        })?;
+                _ if order.is_map() && branch.is_none() => Phase2TaskKind::Folded {
+                    facts: fresh(order),
+                },
+                (Some(_), _) => {
+                    let branch_cid = branch.ok_or_else(|| {
+                        IndexerError::IncrementalAbort(format!(
+                            "pooled tree has no {order:?} branch"
+                        ))
+                    })?;
                     // GSPO merges every window.
                     let fold = folding.iter_mut().find(|(o, _)| *o == order);
                     if order == RunSortOrder::Gspo {
@@ -1707,7 +1767,7 @@ pub(crate) async fn index_novelty(
                         events.extend(with_replacements(
                             records
                                 .iter()
-                                .chain(&superseded)
+                                .chain(superseded)
                                 .filter(|&&(_, op)| op != OP_PURGE)
                                 .copied()
                                 .collect(),
@@ -1860,8 +1920,18 @@ pub(crate) async fn index_novelty(
         if let Some(drop) = &pool_drop {
             drop.retain_spans(&mut resolved, |&(rec, op)| hist_entry(rec, op));
         }
-        for &order in delta_orders.iter().filter(|_| !resolved.is_empty()) {
-            let run = write_delta_run(content_store.as_ref(), order, &resolved).await?;
+        for &order in &delta_orders {
+            let on_map;
+            let events = if order.is_map() {
+                on_map = shapes.events(&resolved).map_err(map_error)?;
+                &on_map
+            } else {
+                &resolved
+            };
+            if events.is_empty() {
+                continue;
+            }
+            let run = write_delta_run(content_store.as_ref(), order, events).await?;
             root_builder.append_pool_delta_run(order, run);
         }
     }
@@ -2044,11 +2114,11 @@ pub(crate) async fn index_novelty(
         novelty.updated_string_watermark,
     );
 
-    // ---- Phase 3a: Arena updates (numbig + vectors + spatial + fulltext) ----
+    // ---- Phase 3a: Arena updates (numbig + vectors + fulltext) ----
     //
     // Build updated graph_arenas by starting from the base root's arenas
     // and patching any (g_id, p_id) that have new/extended data.
-    // The resolver already populated shared.numbigs/vectors/spatial_hook/fulltext_hook.
+    // The resolver already populated shared.numbigs/vectors/fulltext_hook.
     {
         use fluree_db_binary_index::{FulltextArenaRef, GraphArenaRefs, VectorDictRef};
         use std::collections::BTreeMap;
@@ -2060,25 +2130,19 @@ pub(crate) async fn index_novelty(
 
         let has_new_numbigs = !novelty.shared.numbigs.is_empty();
         let has_new_vectors = !novelty.shared.vectors.is_empty();
-        let has_new_spatial = novelty
-            .shared
-            .spatial_hook
-            .as_ref()
-            .is_some_and(|h| !h.is_empty());
         let has_new_fulltext = novelty
             .shared
             .fulltext_hook
             .as_ref()
             .is_some_and(|h| !h.is_empty());
 
-        if has_new_numbigs || has_new_vectors || has_new_spatial || has_new_fulltext {
+        if has_new_numbigs || has_new_vectors || has_new_fulltext {
             // ---- NumBig arena upload ----
             for (&g_id, per_pred) in &novelty.shared.numbigs {
                 let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
                     g_id,
                     numbig: Vec::new(),
                     vectors: Vec::new(),
-                    spatial: Vec::new(),
                     fulltext: vec![],
                 });
 
@@ -2149,30 +2213,17 @@ pub(crate) async fn index_novelty(
                     g_id,
                     numbig: Vec::new(),
                     vectors: Vec::new(),
-                    spatial: Vec::new(),
                     fulltext: vec![],
                 });
 
                 for (&p_id, arena) in per_pred {
-                    if arena.is_empty() {
+                    // Nothing added (only retractions, or none): the stored
+                    // arena stays as it is, manifest and shards. Written
+                    // again, its manifest would come out the same and be
+                    // queued as garbage under the id the root still names.
+                    let new_count = arena.added();
+                    if new_count == 0 {
                         continue;
-                    }
-
-                    let base_count = novelty
-                        .base_vector_counts
-                        .get(&(g_id, p_id))
-                        .copied()
-                        .unwrap_or(0);
-                    // `arena` here is the unified base+chunk arena (see
-                    // `incremental_resolve` step 4b). `arena.len()` is the
-                    // total count after this round; it inherently fits in
-                    // u32 because the arena's append API caps at u32::MAX.
-                    if arena.len() < base_count {
-                        return Err(IndexerError::IncrementalAbort(format!(
-                            "vector arena shrunk for g_id={g_id}, p_id={p_id}: \
-                             base_count={base_count}, arena.len()={}",
-                            arena.len()
-                        )));
                     }
 
                     if let Some(pos) = ga.vectors.iter().position(|v| v.p_id == p_id) {
@@ -2222,28 +2273,20 @@ pub(crate) async fn index_novelty(
                             )));
                         }
 
+                        // The added vectors take handles from the stored
+                        // count on, so the arena must follow this manifest.
+                        if old_manifest.total_count != arena.len() - new_count {
+                            return Err(IndexerError::IncrementalAbort(format!(
+                                "vector count mismatch for g_id={g_id}, p_id={p_id}: \
+                                 stored={}, followed={}",
+                                old_manifest.total_count,
+                                arena.len() - new_count
+                            )));
+                        }
+
                         let shard_cap = old_manifest.shard_capacity;
                         let dims_usize = arena.dims() as usize;
-                        // `arena.raw_values()` holds base + chunk-new values
-                        // because step 4b pre-loaded the base arena before
-                        // the resolver appended chunk inserts. Everything
-                        // below operates on the chunk-new portion only;
-                        // base entries are already persisted in existing
-                        // shards and must not be re-read or re-written.
-                        let new_count = arena.len() - base_count;
-                        // Retraction-only chunk for this predicate: the base
-                        // arena is unchanged. Re-uploading the manifest (a)
-                        // re-CASes identical bytes, and (b) queues the still-
-                        // live `existing.manifest` for GC release — which
-                        // would delete the manifest the current root still
-                        // references, since `release` deletes by CID with no
-                        // live-reference check. Leave `ga.vectors[pos]`
-                        // pointing at the existing manifest and shards.
-                        if new_count == 0 {
-                            continue;
-                        }
-                        let new_raw_offset = base_count as usize * dims_usize;
-                        let new_raw = &arena.raw_values()[new_raw_offset..];
+                        let new_raw = arena.raw_values();
                         let mut combined_shards = existing.shards.clone();
                         let mut combined_shard_infos = old_manifest.shards.clone();
 
@@ -2338,9 +2381,7 @@ pub(crate) async fn index_novelty(
                                 dtype: "f32".to_string(),
                                 normalized: old_manifest.normalized,
                                 shard_capacity: old_manifest.shard_capacity,
-                                // `arena.len()` already includes base + new
-                                // (step 4b pre-loaded base into the arena);
-                                // adding base_count here would double-count.
+                                // The stored vectors and the added ones.
                                 total_count: arena.len(),
                                 shards: combined_shard_infos,
                             };
@@ -2481,186 +2522,55 @@ pub(crate) async fn index_novelty(
                     let language = Language::from_bcp47(&lang_tag);
                     let analyzer = Analyzer::for_language(language);
 
-                    let ga_ref = arenas_by_gid.get(&g_id);
-                    let existing_ref = ga_ref.and_then(|a| {
-                        a.fulltext
-                            .iter()
-                            .find(|f| f.p_id == p_id && f.lang_id == lang_id)
-                    });
-
-                    // Fetch + decode the prior arena for this bucket. Any
-                    // failure here MUST propagate — silently "starting fresh"
-                    // would drop every previously-indexed doc in the bucket,
-                    // leaving the on-disk arena reflecting only the novelty
-                    // window. The incremental pipeline's error-handling
-                    // contract covers this: `build_index_for_ledger` falls
-                    // back to a full rebuild on incremental failure, which is
-                    // the correct recovery for a bad prior-arena blob.
-                    let prior_arena = if let Some(ft_ref) = existing_ref {
-                        let blob = fetch_cached_index_bytes(
-                            content_store.as_ref(),
-                            &ft_ref.arena_cid,
-                            format!(
-                                "fulltext incremental: prior arena fetch for (g_id={g_id}, p_id={p_id}, lang_id={lang_id}) cid={}",
-                                ft_ref.arena_cid
-                            ),
-                        )
-                        .await?;
-                        fluree_db_binary_index::arena::fulltext::FulltextArena::decode(&blob)
-                            .map_err(|e| {
-                                IndexerError::Other(format!(
-                                    "fulltext incremental: prior arena decode for (g_id={g_id}, p_id={p_id}, lang_id={lang_id}) cid={}: {e}",
-                                    ft_ref.arena_cid
-                                ))
-                            })?
-                    } else {
-                        fluree_db_binary_index::arena::fulltext::FulltextArena::new()
-                    };
-
-                    let arena = super::fulltext::build_incremental_fulltext_arena(
-                        &prior_arena,
-                        &group_entries,
-                        &novelty.fulltext_string_bytes,
-                        &analyzer,
-                    );
-
-                    if arena.is_empty() {
-                        if let Some(ga) = arenas_by_gid.get_mut(&g_id) {
-                            if let Some(pos) = ga
-                                .fulltext
-                                .iter()
-                                .position(|f| f.p_id == p_id && f.lang_id == lang_id)
-                            {
-                                let old = &ga.fulltext[pos];
-                                root_builder.add_replaced_cids(vec![old.arena_cid.clone()]);
-                                ga.fulltext.remove(pos);
-                            }
-                        }
-                        continue;
-                    }
-
-                    let blob = arena.encode();
-                    let arena_cid = content_store
-                        .put(ContentKind::IndexLeaf, &blob)
-                        .await
-                        .map_err(|e| {
-                            IndexerError::StorageWrite(format!("fulltext CAS write: {e}"))
-                        })?;
-                    cache_artifact_bytes(&*content_store, &arena_cid, &blob, "fulltext_arena");
-
-                    let new_ref = FulltextArenaRef {
-                        p_id,
-                        lang_id,
-                        arena_cid,
-                    };
-
                     let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
                         g_id,
                         numbig: Vec::new(),
                         vectors: Vec::new(),
-                        spatial: Vec::new(),
                         fulltext: vec![],
                     });
-
-                    if let Some(pos) = ga
-                        .fulltext
-                        .iter()
-                        .position(|f| f.p_id == p_id && f.lang_id == lang_id)
-                    {
-                        let old = &ga.fulltext[pos];
-                        root_builder.add_replaced_cids(vec![old.arena_cid.clone()]);
-                        ga.fulltext[pos] = new_ref;
-                    } else {
-                        ga.fulltext.push(new_ref);
-                        ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
-                    }
-
+                    let of = |f: &FulltextArenaRef| f.p_id == p_id && f.lang_id == lang_id;
+                    let held = ga.fulltext.iter().filter(|f| of(f));
+                    let held = held.map(|f| f.segment_cid.clone()).collect();
+                    // A segment that cannot be read fails the build, which
+                    // falls back to a full one: going on without it would
+                    // lose the texts it holds.
+                    let added = super::fulltext::add_texts(
+                        content_store.as_ref(),
+                        held,
+                        &group_entries,
+                        &novelty.fulltext_string_bytes,
+                        &analyzer,
+                    )
+                    .await?;
                     tracing::debug!(
                         g_id,
                         p_id,
                         lang_id,
                         language = ?language,
-                        docs = arena.doc_count(),
-                        terms = arena.terms().len(),
-                        "incremental V6: fulltext arena rebuilt"
+                        segments = added.segments.len(),
+                        merged = added.merged.len(),
+                        "incremental V6: fulltext arena added to"
                     );
-                }
-            }
-
-            // ---- Spatial arena rebuild (per affected predicate) ----
-            //
-            // Each (g_id, p_id) with novelty spatial entries is rebuilt from its
-            // prior entries plus novelty, by the builder the full rebuild uses.
-            // Unchanged spatial arenas carry forward by CID.
-            if has_new_spatial {
-                let novelty_entries = novelty
-                    .shared
-                    .spatial_hook
-                    .as_ref()
-                    .map(super::super::spatial_hook::SpatialHook::entries)
-                    .unwrap_or(&[]);
-                let touched: std::collections::BTreeSet<(fluree_db_core::GraphId, u32)> =
-                    novelty_entries.iter().map(|e| (e.g_id, e.p_id)).collect();
-
-                let mut entries = Vec::new();
-                for &(g_id, p_id) in &touched {
-                    let prior = arenas_by_gid
-                        .get(&g_id)
-                        .and_then(|ga| ga.spatial.iter().find(|s| s.p_id == p_id));
-                    if let Some(sp_ref) = prior {
-                        load_prior_spatial_entries(
-                            content_store.as_ref(),
-                            g_id,
-                            sp_ref,
-                            &mut entries,
-                        )
-                        .await?;
-                    }
-                }
-                entries.extend(novelty_entries.iter().cloned());
-
-                let built = super::spatial::build_and_upload_spatial_indexes(
-                    &entries,
-                    &novelty.shared.predicates,
-                    ledger_id,
-                    content_store.as_ref(),
-                    |cid, bytes| {
-                        cache_artifact_bytes(content_store.as_ref(), cid, bytes, "spatial");
-                    },
-                )
-                .await?;
-
-                for (g_id, refs) in built {
-                    let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
-                        g_id,
-                        numbig: Vec::new(),
-                        vectors: Vec::new(),
-                        spatial: Vec::new(),
-                        fulltext: vec![],
-                    });
-                    for new_ref in refs {
-                        if let Some(pos) = ga.spatial.iter().position(|s| s.p_id == new_ref.p_id) {
-                            let old = std::mem::replace(&mut ga.spatial[pos], new_ref);
-                            root_builder.add_replaced_cids(vec![
-                                old.root_cid,
-                                old.manifest,
-                                old.arena,
-                            ]);
-                            root_builder.add_replaced_cids(old.leaflets);
-                        } else {
-                            ga.spatial.push(new_ref);
-                            ga.spatial.sort_by_key(|s| s.p_id);
-                        }
-                    }
+                    root_builder.add_replaced_cids(added.merged);
+                    ga.fulltext.retain(|f| !of(f));
+                    let refs = added
+                        .segments
+                        .into_iter()
+                        .map(|segment_cid| FulltextArenaRef {
+                            p_id,
+                            lang_id,
+                            segment_cid,
+                        });
+                    ga.fulltext.extend(refs);
+                    // Stable: an arena's segments stay oldest first.
+                    ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
                 }
             }
 
             let updated_arenas: Vec<GraphArenaRefs> = arenas_by_gid.into_values().collect();
             root_builder.set_graph_arenas(updated_arenas);
 
-            tracing::debug!(
-                "Phase 3a complete: arena updates (numbig + vectors + fulltext + spatial)"
-            );
+            tracing::debug!("Phase 3a complete: arena updates (numbig + vectors + fulltext)");
         }
     }
 
@@ -6648,7 +6558,8 @@ fn finish_fresh_branch(
 }
 
 /// Refuse a base root in which a graph has base facts in some of the four
-/// orders but not all of them.
+/// orders but not all of them. The map order is no part of this: only a graph
+/// with geometries has one.
 ///
 /// A graph's four orders hold one fact set, so they have facts in all of them
 /// or none. An order without them takes the fresh path and is built from this
@@ -6676,9 +6587,12 @@ fn check_order_sets(
     named_graphs: &[fluree_db_binary_index::format::index_root::NamedGraphRouting],
 ) -> Result<()> {
     use fluree_db_binary_index::format::branch::build_branch_bytes;
+    // The map order holds geometries, not every fact.
     let mut all = RunSortOrder::all_build_orders().to_vec();
+    all.retain(|order| !order.is_map());
     all.sort_unstable();
     let complete = |mut orders: Vec<RunSortOrder>| {
+        orders.retain(|order| !order.is_map());
         orders.sort_unstable();
         orders.dedup();
         orders.is_empty() || orders == all
@@ -6739,6 +6653,10 @@ fn check_base_facts_agree(outputs: &[Phase2TaskOutput]) -> Result<()> {
         let TreeTarget::Graph(g_id) = output.target else {
             continue;
         };
+        // Nor need the map have held a geometry before.
+        if output.order.is_map() {
+            continue;
+        }
         if *base_facts.entry(g_id).or_insert(output.base_facts) != output.base_facts {
             return Err(IndexerError::IncrementalAbort(format!(
                 "base root has facts in some but not all sort orders for graph {g_id}"

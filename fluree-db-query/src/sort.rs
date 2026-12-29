@@ -1078,7 +1078,7 @@ mod kept_string_tests {
             op: None,
             p_id: None,
         };
-        let triple = FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+        let triple = FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
             s: Sid::new(9, "s"),
             p: Sid::new(9, "p"),
             o: FlakeValue::Ref(Sid::new(9, "o")),

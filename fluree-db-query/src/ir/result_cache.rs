@@ -81,8 +81,7 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
         | Pattern::ListView(_)
         | Pattern::PropertyPath(_)
         | Pattern::Values { .. }
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => None,
+        | Pattern::MapSearch(_) => None,
     }
 }
 
@@ -153,6 +152,7 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::Substr
         | Function::Ucase
         | Function::Lcase
+        | Function::NormalizeUnicode
         | Function::Contains
         | Function::StrStarts
         | Function::StrEnds
@@ -208,6 +208,12 @@ fn volatile(func: &Function) -> Option<&'static str> {
         | Function::CosineSimilarity
         | Function::EuclideanDistance
         | Function::GeofDistance
+        | Function::GeofSfContains
+        | Function::GeofSfWithin
+        | Function::GeofSfIntersects
+        | Function::GeofIntersection
+        | Function::GeofMetricArea
+        | Function::GeofMetricLength
         | Function::Fulltext
         | Function::Bound
         | Function::If

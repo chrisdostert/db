@@ -46,7 +46,7 @@ fluree-db/
 │   └── fluree-db-reasoner/        # OWL2-RL reasoning engine
 │
 ├── Indexing (specialized)
-│   └── fluree-db-spatial/         # S2 cell-based spatial indexing
+│   └── fluree-db-spatial/         # Map cells of geometries
 │
 ├── Graph Sources
 │   ├── fluree-db-tabular/         # Tabular column batch types
@@ -396,19 +396,16 @@ Behind the `ipfs` feature on `fluree-db-api`.
 
 ### fluree-db-spatial
 
-**Purpose:** S2 cell-based spatial indexing
+**Purpose:** Map cells, the keys geometries are indexed by place under
 
 **Responsibilities:**
-- Index complex geometries (polygons, linestrings) via Google S2 cells
-- Content-addressed, chunked snapshots for CAS storage
-- Novelty overlay and `to_t` time-travel semantics, as the main index has
-- Embedded and remote deployment modes
+- The cells of points and shapes, and those near a point
+- Parsing WKT
+
+The index order that holds the cells is in fluree-db-binary-index, and its search in fluree-db-query.
 
 **Dependencies:**
-- fluree-db-core, fluree-db-novelty, fluree-db-ledger
-- fluree-db-nameservice, fluree-vocab
-
-## Security & Validation Crates
+- fluree-db-core
 
 ### fluree-db-policy
 

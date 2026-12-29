@@ -212,11 +212,6 @@
       "reverse_leaf": {
         "small": 5.0
       }
-    },
-    "fluree-db-spatial": {
-      "spatial_bench": {
-        "small": 5.0
-      }
     }
   }
 }

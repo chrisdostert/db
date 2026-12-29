@@ -570,7 +570,7 @@ pub fn coerce_string_value(s: &str, datatype_iri: &str) -> CoercionResult<FlakeV
                     None => Ok(FlakeValue::String(s.to_string())), // fallback on encode fail
                 }
             } else {
-                // Non-point WKT: store as string for sidecar spatial index
+                // Any other shape is its text; the map order holds its cells.
                 Ok(FlakeValue::String(s.to_string()))
             }
         }

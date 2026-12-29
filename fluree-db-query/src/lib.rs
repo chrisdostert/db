@@ -68,8 +68,6 @@ pub(crate) mod fast_whole_graph_agg;
 pub mod filter;
 pub(crate) mod filter_fold;
 pub(crate) mod frontier;
-pub mod geo_rewrite;
-pub mod geo_search;
 pub mod graph;
 pub mod group_aggregate;
 pub mod groupby;
@@ -82,6 +80,8 @@ pub mod lang_support;
 pub mod limit;
 pub mod list_entries;
 pub mod list_view;
+pub mod map_rewrite;
+pub mod map_search;
 pub mod materializer;
 pub(crate) mod membership_join;
 pub mod merged_cursor;
@@ -107,8 +107,6 @@ pub mod reasoning_ops;
 pub mod remote_service;
 pub mod rewrite;
 pub mod rewrite_owl_ql;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod s2_search;
 pub mod schema_bundle;
 pub mod search_readability;
 pub mod seed;
@@ -159,7 +157,6 @@ pub use explain::{
     FallbackReason, OptimizationStatus, PatternDisplay, SelectivityInputs,
 };
 pub use filter::FilterOperator;
-pub use geo_rewrite::rewrite_geo_patterns;
 pub use graph::GraphOperator;
 pub use group_aggregate::{GroupAggregateOperator, StreamingAggSpec};
 pub use groupby::GroupByOperator;

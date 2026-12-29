@@ -2055,7 +2055,6 @@ fn content_path_from_prefixes(
         ContentKind::GraphSourceSnapshot => {
             format!("{GRAPH_SOURCES_PATH_SEGMENT}/{prefix}/snapshots/{hash_hex}.gssnap")
         }
-        ContentKind::SpatialIndex => format!("{prefix}/index/spatial/{hash_hex}.bin"),
         ContentKind::HistorySidecar => {
             format!("{prefix}/index/objects/history/{hash_hex}.fhs1")
         }

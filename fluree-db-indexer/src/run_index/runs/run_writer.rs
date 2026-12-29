@@ -7,8 +7,10 @@ use super::run_file::{write_run_file, write_run_file_with_op, RunFileInfo};
 use crate::run_index::resolve::global_dict::LanguageTagDict;
 use fluree_db_binary_index::format::run_record::{RunRecord, RunSortOrder};
 use fluree_db_binary_index::format::run_record_v2::{cmp_v2_for_order, RunRecordV2};
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // ============================================================================
 // RecordSink trait (V1 RunRecord receiver, used by commit resolver)
@@ -195,11 +197,14 @@ pub struct MultiOrderConfig {
     pub orders: Vec<RunSortOrder>,
     /// Base directory; per-order subdirs created automatically.
     pub base_run_dir: PathBuf,
+    /// The cells of every shape the records hold, for the map order's rows.
+    pub shapes: Arc<ShapeCells>,
 }
 
 /// Fans out `RunRecordV2` records to per-order `RunWriter` instances.
 pub struct MultiOrderRunWriter {
     writers: Vec<(RunSortOrder, RunWriter)>,
+    shapes: Arc<ShapeCells>,
 }
 
 impl MultiOrderRunWriter {
@@ -218,13 +223,20 @@ impl MultiOrderRunWriter {
             writers.push((order, w));
         }
 
-        Ok(Self { writers })
+        Ok(Self {
+            writers,
+            shapes: config.shapes,
+        })
     }
 
     /// Push a record to all order writers.
     pub fn push(&mut self, record: RunRecordV2) -> io::Result<()> {
-        for (_, writer) in &mut self.writers {
-            writer.push(record)?;
+        for (order, writer) in &mut self.writers {
+            if order.is_map() {
+                self.shapes.rows(&record, |row| writer.push(row))?;
+            } else {
+                writer.push(record)?;
+            }
         }
         Ok(())
     }
@@ -412,6 +424,7 @@ impl RunWriterWithOp {
 /// Fans out `(RunRecordV2, op)` pairs to per-order `RunWriterWithOp` instances.
 pub(crate) struct MultiOrderRunWriterWithOp {
     writers: Vec<(RunSortOrder, RunWriterWithOp)>,
+    shapes: Arc<ShapeCells>,
 }
 
 impl MultiOrderRunWriterWithOp {
@@ -430,13 +443,20 @@ impl MultiOrderRunWriterWithOp {
             writers.push((order, w));
         }
 
-        Ok(Self { writers })
+        Ok(Self {
+            writers,
+            shapes: config.shapes,
+        })
     }
 
     /// Push a record with its op byte to all order writers.
     pub(crate) fn push(&mut self, record: RunRecordV2, op: u8) -> io::Result<()> {
-        for (_, writer) in &mut self.writers {
-            writer.push(record, op)?;
+        for (order, writer) in &mut self.writers {
+            if order.is_map() {
+                self.shapes.rows(&record, |row| writer.push(row, op))?;
+            } else {
+                writer.push(record, op)?;
+            }
         }
         Ok(())
     }
@@ -518,6 +538,7 @@ mod tests {
             total_budget_bytes: 256 * 1024,
             orders: vec![RunSortOrder::Spot, RunSortOrder::Post, RunSortOrder::Opst],
             base_run_dir: dir.clone(),
+            shapes: Default::default(),
         })
         .unwrap();
 
@@ -588,6 +609,7 @@ mod tests {
             total_budget_bytes: 256 * 1024,
             orders: vec![RunSortOrder::Spot, RunSortOrder::Post],
             base_run_dir: dir.clone(),
+            shapes: Default::default(),
         })
         .unwrap();
 

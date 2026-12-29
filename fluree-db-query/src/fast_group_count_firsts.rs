@@ -1,9 +1,10 @@
 use crate::binding::Binding;
 use crate::context::{ExecutionContext, WellKnownDatatypes};
+use crate::dataset::{ActiveGraphs, DataSet};
 use crate::error::{QueryError, Result};
 use crate::fast_path_common::{
-    allow_cursor_fast_path, build_psot_cursor_for_predicate, normalize_pred_sid,
-    subject_ref_to_s_id,
+    allow_cursor_fast_path, build_psot_cursor_for_predicate, cached_overlay_ops,
+    normalize_pred_sid, subject_ref_to_s_id,
 };
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::index_scope::{IndexScope, MemberSet};
@@ -19,6 +20,7 @@ use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::format::run_record_v2::{
     cmp_v2_for_order, read_ordered_key_v2, RunRecordV2,
 };
+use fluree_db_binary_index::read::batched_lookup::batched_lookup_predicate_refs;
 use fluree_db_binary_index::read::column_loader::load_columns_cached_via_handle;
 use fluree_db_binary_index::read::leaf_access::LeafHandle;
 use fluree_db_binary_index::{
@@ -43,6 +45,13 @@ fn check_cancelled(cancellation: &QueryCancellation) -> Result<()> {
         None => Ok(()),
     }
 }
+
+/// The count of each class's instances beside novelty, or in another ledger's
+/// graph.
+pub(crate) const INSTANCES_BY_CLASS_SITE: &str = "instances_by_class";
+
+/// Novelty's class facts looked up in the index at once.
+const CLASS_OPS_AT_ONCE: usize = 65_536;
 
 // ---------------------------------------------------------------------------
 // Operator 1: PredicateGroupCountFirstsOperator
@@ -74,6 +83,8 @@ pub struct PredicateGroupCountFirstsOperator {
     fallback: Option<BoxedOperator>,
     /// V6 results: (o_type, o_key, count).
     results_v6: Option<Vec<(u16, u64, i64)>>,
+    /// The answer of [`Self::instances_by_class`], decoded.
+    by_class: Option<crate::binding::Batch>,
     /// Next result to emit
     pos: usize,
     /// The graph whose view decodes the results.
@@ -104,11 +115,123 @@ impl PredicateGroupCountFirstsOperator {
             state: OperatorState::Created,
             fallback: None,
             results_v6: None,
+            by_class: None,
             pos: 0,
             emit_g_id: 0,
             decode_refs: false,
             mode,
         }
+    }
+
+    /// The instances of each class, `?s rdf:type ?o`, of the one graph `ctx`
+    /// reads: the index's count, and what novelty asserts or retracts beside
+    /// it. The graph may be another ledger's of the dataset, whose classes are
+    /// then told by their IRI. `None` to fall back.
+    fn instances_by_class(
+        &self,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Option<crate::binding::Batch>> {
+        if !self.predicate.is_rdf_type() {
+            return Ok(None);
+        }
+        let foreign = match ctx.active_graphs() {
+            ActiveGraphs::Many(graphs)
+                if ctx.dataset.is_some_and(DataSet::spans_multiple_ledgers) =>
+            {
+                match graphs[..] {
+                    [graph] => Some((ctx.with_graph_ref(graph), Arc::clone(&graph.ledger_id))),
+                    _ => return Ok(None),
+                }
+            }
+            _ => None,
+        };
+        let read = foreign.as_ref().map_or(ctx, |(member, _)| member);
+        let Some(IndexScope::One(member)) = read.index_scope() else {
+            return Ok(None);
+        };
+        let (store, g_id) = (member.store(), member.g_id());
+        // An index past the `t` asked for counts what came later.
+        if store.is_pooled(g_id) || member.to_t() < store.max_t() {
+            return Ok(None);
+        }
+        let Some(indexed) = crate::fast_path_common::answer_or_decline(group_count_v6(
+            store,
+            g_id,
+            &self.predicate,
+            usize::MAX,
+            &ctx.cancellation,
+            &ctx.tracker,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let iri_ref = OType::IRI_REF.as_u16();
+        if indexed.iter().any(|(o_type, ..)| *o_type != iri_ref) {
+            return Ok(None);
+        }
+        let mut counts: FxHashMap<u64, i64> = indexed
+            .into_iter()
+            .map(|(_, class, n)| (class, n))
+            .collect();
+        if !member.index_is_current() {
+            let rdf_type = normalize_pred_sid(store, &self.predicate)?;
+            let ops = cached_overlay_ops(read, store, g_id, RunSortOrder::Psot, &rdf_type)?;
+            let Some(ops) = ops.filter(|ops| {
+                ops.iter()
+                    .all(|op| op.o_type == iri_ref && op.o_i == LIST_INDEX_NONE)
+            }) else {
+                return Ok(None);
+            };
+            let p_id = resolve_predicate_id_v6(&self.predicate, store)?;
+            // What an op changes is told by whether the index holds its fact:
+            // novelty may assert one again, or retract one it asserted.
+            for ops in ops.chunks(CLASS_OPS_AT_ONCE) {
+                check_cancelled(&ctx.cancellation)?;
+                let subjects: Vec<u64> = ops.iter().map(|op| op.s_id).collect();
+                let held = batched_lookup_predicate_refs(
+                    store,
+                    g_id,
+                    p_id,
+                    &subjects,
+                    store.max_t(),
+                    &ctx.tracker,
+                )
+                .map_err(|e| QueryError::from_io("classes held by the index", e))?;
+                for op in ops {
+                    let holds = held
+                        .get(&op.s_id)
+                        .is_some_and(|classes| classes.contains(&op.o_key));
+                    if op.op != holds {
+                        *counts.entry(op.o_key).or_default() += if op.op { 1 } else { -1 };
+                    }
+                }
+            }
+        }
+        let mut counts: Vec<(u64, i64)> = counts.into_iter().filter(|(_, n)| *n > 0).collect();
+        counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        counts.truncate(self.limit);
+        let view = read.terms().graph_view_in(store, g_id);
+        let mut classes = Vec::with_capacity(counts.len());
+        for (class, _) in &counts {
+            let sid = view
+                .resolve_subject_sid(*class)
+                .map_err(|e| QueryError::from_io("class", e))?;
+            classes.push(match &foreign {
+                Some((member, ledger)) => match member.active_snapshot.decode_sid(&sid) {
+                    Some(iri) => Binding::iri_match(iri, sid, Arc::clone(ledger)),
+                    None => return Ok(None),
+                },
+                None => Binding::sid(sid),
+            });
+        }
+        let counts = counts
+            .into_iter()
+            .map(|(_, n)| Binding::lit(FlakeValue::Long(n), Sid::xsd_integer()))
+            .collect();
+        Ok(Some(crate::binding::Batch::new(
+            self.schema.clone(),
+            vec![classes, counts],
+        )?))
     }
 
     /// The grouped count over a default graph of several graphs, stamped at its
@@ -279,11 +402,22 @@ impl Operator for PredicateGroupCountFirstsOperator {
                 FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
             );
         }
+        if grouped.is_none() {
+            self.by_class = self.instances_by_class(ctx)?;
+            stamp_fast_path(
+                INSTANCES_BY_CLASS_SITE,
+                match self.by_class {
+                    Some(_) => FastPathOutcome::Proceed,
+                    None => FastPathOutcome::Fallback(FastPathFallback::GateDeclined),
+                },
+            );
+        }
         match grouped {
             Some(rows) => {
                 self.results_v6 = Some(rows);
                 Ok(())
             }
+            None if self.by_class.is_some() => Ok(()),
             None => self.open_fallback(ctx).await,
         }
     }
@@ -292,6 +426,10 @@ impl Operator for PredicateGroupCountFirstsOperator {
         &mut self,
         ctx: &ExecutionContext<'_>,
     ) -> Result<Option<crate::binding::Batch>> {
+        if let Some(batch) = self.by_class.take() {
+            self.state = OperatorState::Exhausted;
+            return Ok(Some(batch));
+        }
         if let Some(op) = self.fallback.as_mut() {
             let batch = op.next_batch(ctx).await?;
             if batch.is_none() {
@@ -373,11 +511,13 @@ impl Operator for PredicateGroupCountFirstsOperator {
             op.close();
         }
         self.results_v6 = None;
+        self.by_class = None;
         self.pos = 0;
     }
 
     fn estimated_rows(&self) -> Option<usize> {
-        Some(self.limit)
+        // No limit says nothing of how many there are.
+        (self.limit < usize::MAX).then_some(self.limit)
     }
 }
 

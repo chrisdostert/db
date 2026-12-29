@@ -1,5 +1,5 @@
 //! Shared view-policy readability check for index-search operators
-//! (BM25, vector, geo, S2).
+//! (BM25, vector, map).
 //!
 //! A search hit is a matched *subject*, not a flake, so search operators bypass
 //! the per-flake policy filtering that scan operators apply. To keep search
@@ -17,9 +17,8 @@
 //! - no-op (visible) for root / no policy.
 //!
 //! Two entry points are provided: [`search_hit_readable`] for operators that
-//! carry the subject/predicate as IRIs (BM25, vector, S2), and
-//! [`search_hit_readable_sids`] for operators that already hold them as `Sid`s in
-//! the active graph's space (geo). Both fold into the active graph's per-graph
+//! carry the subject/predicate as IRIs (BM25, vector), and [`fact_readable`] for
+//! the map search, which holds the very fact it found. Both fold into the active graph's per-graph
 //! context first, because in dataset mode the policy enforcer lives on the
 //! `GraphRef`, not the top-level context that search operators run in.
 
@@ -28,7 +27,7 @@ use crate::context::ExecutionContext;
 use crate::dataset::ActiveGraphs;
 use crate::error::Result;
 use fluree_db_core::range::range_with_overlay_tracked;
-use fluree_db_core::{IndexType, RangeMatch, RangeOptions, RangeTest, Sid};
+use fluree_db_core::{FlakeValue, IndexType, RangeMatch, RangeOptions, RangeTest, Sid};
 
 /// Readability for a hit identified by IRIs. See module docs.
 pub(crate) async fn search_hit_readable(
@@ -49,24 +48,37 @@ pub(crate) async fn search_hit_readable(
     }
 }
 
-/// Readability for a hit whose subject and searched predicates are already
-/// `Sid`s in the active graph's namespace (e.g. geo, which resolves them while
-/// scanning). See module docs.
-pub(crate) async fn search_hit_readable_sids(
+/// Readability of the one fact a map search found: `value` of `subject_sid`'s
+/// `pred_sid`, both `Sid`s in the active graph's namespace. The fact itself
+/// decides, not another the subject has on the property.
+pub(crate) async fn fact_readable(
     ctx: &ExecutionContext<'_>,
     subject_sid: &Sid,
-    searched_pred_sids: &[Sid],
+    pred_sid: &Sid,
+    value: &FlakeValue,
 ) -> Result<bool> {
+    let preds = std::slice::from_ref(pred_sid);
     match ctx.active_graphs() {
-        ActiveGraphs::Single => visible_sids(ctx, subject_sid, searched_pred_sids).await,
+        ActiveGraphs::Single => any_visible_flake(ctx, subject_sid, preds, Some(value)).await,
         ActiveGraphs::Many(graphs) => {
             if graphs.len() == 1 {
                 let graph_ctx = ctx.with_graph_ref(graphs[0]);
-                visible_sids(&graph_ctx, subject_sid, searched_pred_sids).await
+                any_visible_flake(&graph_ctx, subject_sid, preds, Some(value)).await
             } else {
                 conservative_multi_graph(ctx, &graphs)
             }
         }
+    }
+}
+
+/// Whether every fact of the active graph is readable, so none needs a check.
+pub(crate) fn all_facts_readable(ctx: &ExecutionContext<'_>) -> bool {
+    match ctx.active_graphs() {
+        ActiveGraphs::Single => ctx.allow_unfiltered(),
+        ActiveGraphs::Many(graphs) => match graphs.as_slice() {
+            [graph] => ctx.with_graph_ref(graph).allow_unfiltered(),
+            _ => false,
+        },
     }
 }
 
@@ -100,28 +112,22 @@ async fn visible_iris(
         .iter()
         .filter_map(|iri| ctx.encode_iri(iri))
         .collect();
-    any_visible_flake(ctx, &subject_sid, &pred_sids).await
-}
-
-async fn visible_sids(
-    ctx: &ExecutionContext<'_>,
-    subject_sid: &Sid,
-    searched_pred_sids: &[Sid],
-) -> Result<bool> {
-    if ctx.allow_unfiltered() {
-        return Ok(true);
-    }
-    any_visible_flake(ctx, subject_sid, searched_pred_sids).await
+    any_visible_flake(ctx, &subject_sid, &pred_sids, None).await
 }
 
 /// Reads the subject's flakes on each searched predicate (against a single-graph
 /// `ctx` already carrying the graph's enforcer) and runs them through the
-/// standard per-flake filter; true on the first viewable one.
+/// standard per-flake filter; true on the first viewable one, of those whose
+/// object is `value` when it is given.
 async fn any_visible_flake(
     ctx: &ExecutionContext<'_>,
     subject_sid: &Sid,
     searched_pred_sids: &[Sid],
+    value: Option<&FlakeValue>,
 ) -> Result<bool> {
+    if ctx.allow_unfiltered() {
+        return Ok(true);
+    }
     let snapshot = ctx.active_snapshot;
     let overlay = ctx.overlay();
     let to_t = ctx.to_t;
@@ -129,7 +135,7 @@ async fn any_visible_flake(
         let range_match = RangeMatch::new()
             .with_subject(subject_sid.clone())
             .with_predicate(pred_sid.clone());
-        let flakes = range_with_overlay_tracked(
+        let mut flakes = range_with_overlay_tracked(
             snapshot,
             ctx.binary_g_id,
             overlay,
@@ -140,6 +146,9 @@ async fn any_visible_flake(
             Some(&ctx.tracker),
         )
         .await?;
+        if let Some(value) = value {
+            flakes.retain(|flake| flake.o == *value);
+        }
         let visible = BinaryScanOperator::filter_flakes_by_policy(
             ctx,
             snapshot,

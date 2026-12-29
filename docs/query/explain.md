@@ -61,7 +61,7 @@ Every pattern is classified into one of three categories:
 
 | Category     | Meaning                                       | Patterns                                                                          |
 | ------------ | --------------------------------------------- | --------------------------------------------------------------------------------- |
-| **Source**   | Produces rows (estimated row count)           | Triple, VALUES, UNION, Subquery, IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath, R2rml, Service |
+| **Source**   | Produces rows (estimated row count)           | Triple, VALUES, UNION, Subquery, IndexSearch, VectorSearch, MapSearch, Graph, PropertyPath, R2rml, Service |
 | **Expander** | Grows the stream (multiplier >= 1.0)          | OPTIONAL                                                                          |
 | **Deferred** | Placed once the variables it reads are bound  | FILTER, BIND, MINUS, EXISTS, NOT EXISTS, correlated subqueries                    |
 
@@ -166,7 +166,7 @@ Without statistics, the planner falls back to heuristic constants:
 
 ### Search and Graph Source Estimates
 
-Search patterns (IndexSearch, VectorSearch, GeoSearch, S2Search) use their
+Search patterns (IndexSearch, VectorSearch, MapSearch) use their
 `limit` field when present. Without an explicit limit, the planner assumes a
 default of 100 rows. Graph patterns recursively estimate their inner
 patterns. Service patterns use a very high estimate (1e12) so they are placed
@@ -602,8 +602,7 @@ Filters are automatically optimized by the query engine in three ways:
 3. **Check for high row counts early in the plan**: A source with a very high
    row count placed first can indicate a missing join variable or an overly
    broad pattern.
-4. **Use LIMIT on search patterns**: IndexSearch, VectorSearch, GeoSearch, and
-   S2Search patterns use their `limit` field for cost estimation. Providing an
+4. **Use LIMIT on search patterns**: IndexSearch and VectorSearch patterns use their `limit` field for cost estimation. Providing an
    explicit limit helps the planner place them more accurately.
 
 ## Related Documentation

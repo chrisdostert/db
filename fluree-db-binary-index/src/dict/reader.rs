@@ -520,14 +520,18 @@ impl DictTreeReader {
     }
 
     fn lookup_key(&self, key: &[u8]) -> io::Result<Option<u64>> {
+        for leaf_idx in self.branch.find_leaves(key) {
+            if let Some(id) = self.lookup_leaf_key(leaf_idx, key)? {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup_leaf_key(&self, leaf_idx: usize, key: &[u8]) -> io::Result<Option<u64>> {
         const SLOW_LOOKUP_WARN_MS: u64 = 250;
 
         let mut clock = DebugClock::start();
-        let leaf_idx = match self.branch.find_leaf(key) {
-            Some(idx) => idx,
-            None => return Ok(None),
-        };
-        let find_leaf = clock.lap();
         #[cfg(feature = "test-counters")]
         self.leaf_lookups.fetch_add(1, Ordering::Relaxed);
 
@@ -546,8 +550,8 @@ impl DictTreeReader {
         let decode_leaf = clock.lap();
         let result = leaf.lookup(key);
         let lookup_leaf = clock.lap();
-        let total_ms = millis(find_leaf + load_leaf + decode_leaf + lookup_leaf);
-        let (find_leaf_ms, load_leaf_ms) = (millis(find_leaf), millis(load_leaf));
+        let total_ms = millis(load_leaf + decode_leaf + lookup_leaf);
+        let load_leaf_ms = millis(load_leaf);
         let (decode_leaf_ms, lookup_leaf_ms) = (millis(decode_leaf), millis(lookup_leaf));
 
         if total_ms >= SLOW_LOOKUP_WARN_MS || load_leaf_ms >= SLOW_LOOKUP_WARN_MS {
@@ -557,7 +561,6 @@ impl DictTreeReader {
                 address,
                 source = self.source_kind(),
                 total_ms,
-                find_leaf_ms,
                 load_leaf_ms,
                 decode_leaf_ms,
                 lookup_leaf_ms,
@@ -600,7 +603,7 @@ impl DictTreeReader {
         for keys in keys {
             let then = keys.then();
             for key in std::iter::once(keys.first.as_ref()).chain(then.as_deref()) {
-                if let Some(leaf_idx) = self.branch.find_leaf(key) {
+                for leaf_idx in self.branch.find_leaves(key) {
                     if !seen[leaf_idx] {
                         seen[leaf_idx] = true;
                         addresses.push(self.branch.leaves[leaf_idx].address.as_str());
@@ -670,30 +673,35 @@ impl DictTreeReader {
         }
 
         let mut results = vec![None; key_refs.len()];
-        let mut key_indices_by_leaf = vec![Vec::<usize>::new(); self.branch.leaves.len()];
-
-        for (idx, key) in key_refs.iter().enumerate() {
-            if let Some(leaf_idx) = self.branch.find_leaf(key) {
-                key_indices_by_leaf[leaf_idx].push(idx);
-            }
-        }
-        let find_leaf = clock.lap();
-
+        let mut find_leaf = std::time::Duration::ZERO;
+        let mut load_and_decode = std::time::Duration::ZERO;
         let mut touched_leaves = 0usize;
-        for (leaf_idx, key_indices) in key_indices_by_leaf.iter().enumerate() {
-            if key_indices.is_empty() {
-                continue;
+        // Layer by layer, the keys none before held.
+        for layer in self.branch.layers() {
+            let mut key_indices_by_leaf = vec![Vec::<usize>::new(); layer.len()];
+            for (idx, key) in key_refs.iter().enumerate() {
+                if results[idx].is_none() {
+                    if let Some(leaf_idx) = self.branch.find_leaf_in(layer.clone(), key) {
+                        key_indices_by_leaf[leaf_idx - layer.start].push(idx);
+                    }
+                }
             }
+            find_leaf += clock.lap();
 
-            touched_leaves += 1;
-            let address = &self.branch.leaves[leaf_idx].address;
-            let leaf_data = self.load_leaf(address)?;
-            let leaf = ReverseLeaf::from_bytes(&leaf_data)?;
-            for &key_idx in key_indices {
-                results[key_idx] = leaf.lookup(key_refs[key_idx]);
+            for (leaf_idx, key_indices) in layer.zip(&key_indices_by_leaf) {
+                if key_indices.is_empty() {
+                    continue;
+                }
+                touched_leaves += 1;
+                let address = &self.branch.leaves[leaf_idx].address;
+                let leaf_data = self.load_leaf(address)?;
+                let leaf = ReverseLeaf::from_bytes(&leaf_data)?;
+                for &key_idx in key_indices {
+                    results[key_idx] = leaf.lookup(key_refs[key_idx]);
+                }
             }
+            load_and_decode += clock.lap();
         }
-        let load_and_decode = clock.lap();
         let total_ms = millis(find_leaf + load_and_decode);
         let (find_leaf_ms, load_and_decode_ms) = (millis(find_leaf), millis(load_and_decode));
 
@@ -732,11 +740,14 @@ impl DictTreeReader {
                 results.push((key.into_owned(), id));
             }
         })?;
+        if !self.branch.layer_starts.is_empty() {
+            results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
         Ok(results)
     }
 
-    /// IDs whose keys are in `[start_key, end_key)`, in key order, without
-    /// retaining the keys. Prefix lookups need only these IDs; hashed keys
+    /// IDs whose keys are in `[start_key, end_key)`, in key order within each
+    /// layer of the tree, without retaining the keys. Prefix lookups need only these IDs; hashed keys
     /// need not order them by value or by ID.
     pub fn reverse_range_scan_ids(&self, start_key: &[u8], end_key: &[u8]) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
@@ -753,26 +764,9 @@ impl DictTreeReader {
         end_key: &[u8],
         mut visit: impl FnMut(&ReverseLeaf<'_>),
     ) -> io::Result<()> {
-        if self.branch.leaves.is_empty() {
-            return Ok(());
-        }
-
-        // The first leaf that can hold a key >= start_key: leaves are sorted
-        // and disjoint, so it is the first whose last key is not below it. A
-        // start key in the gap between two leaves begins at the later one.
-        let start_leaf = self
-            .branch
-            .leaves
-            .partition_point(|leaf| leaf.last_key.as_slice() < start_key);
-
-        for leaf_idx in start_leaf..self.branch.leaves.len() {
+        // A start key in the gap between two leaves begins at the later one.
+        for leaf_idx in self.branch.leaves_overlapping(start_key, Some(end_key)) {
             let leaf_entry = &self.branch.leaves[leaf_idx];
-
-            // If this leaf's first_key >= end_key, no more matches possible.
-            if leaf_entry.first_key.as_slice() >= end_key {
-                break;
-            }
-
             let leaf_data = self.load_leaf(&leaf_entry.address)?;
             let leaf = ReverseLeaf::from_bytes(&leaf_data)?;
 

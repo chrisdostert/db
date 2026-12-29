@@ -2900,15 +2900,15 @@ async fn geo_search_reads_one_graph() {
             rows(&[&["paris"]]),
             "one graph: the default graph alone",
         );
-        let fired = stamps(&store, before, "geo_search")
+        let fired = stamps(&store, before, "map_search")
             .iter()
             .any(|o| o == "proceed");
-        failures.eq(fired, true, "one graph: `geo_search` ran");
+        failures.eq(fired, true, "one graph: `map_search` ran");
     }
     check_lane_jsonld(
         &fluree,
         ledger_id,
-        "geo_search",
+        "map_search",
         JsonLaneCase {
             label: "union",
             query: nearby(
@@ -2924,7 +2924,7 @@ async fn geo_search_reads_one_graph() {
     check_lane_jsonld(
         &fluree,
         ledger_id,
-        "geo_search",
+        "map_search",
         JsonLaneCase {
             label: "FROM g2 + g3",
             query: nearby(
@@ -4100,7 +4100,7 @@ async fn geo_search_over_a_default_graph_of_none() {
         ),
     ];
     let mut failures = Failures::default();
-    check_lane_cases(&fluree, &handle, "geo_search", cases, &mut failures).await;
+    check_lane_cases(&fluree, &handle, "map_search", cases, &mut failures).await;
     let from_named = json!({
         "@context": {"ex": EX},
         "fromNamed": [{"@id": ledger_id, "graph": "urn:g2"}],
@@ -4114,7 +4114,7 @@ async fn geo_search_over_a_default_graph_of_none() {
     check_lane_jsonld(
         &fluree,
         ledger_id,
-        "geo_search",
+        "map_search",
         JsonLaneCase {
             label: "JSON-LD fromNamed g2 alone",
             query: from_named,
@@ -4890,7 +4890,7 @@ async fn geo_filter_before_and_after_the_first_index() {
     check_lane_cases(
         &fluree,
         &handle,
-        "geo_search",
+        "map_search",
         vec![(
             "before the first index",
             query.clone(),
@@ -4908,7 +4908,7 @@ async fn geo_filter_before_and_after_the_first_index() {
     check_lane_cases(
         &fluree,
         &handle,
-        "geo_search",
+        "map_search",
         vec![("after the first index", query, place, near, true)],
         &mut failures,
     )

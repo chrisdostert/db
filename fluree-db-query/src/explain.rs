@@ -653,8 +653,7 @@ pub fn format_general_pattern(pattern: &Pattern) -> String {
         Pattern::R2rml(r2rml) => {
             format!("R2RML SCAN {}", r2rml.graph_source_id)
         }
-        Pattern::GeoSearch(_) => "GEO SEARCH".to_string(),
-        Pattern::S2Search(_) => "S2 SEARCH".to_string(),
+        Pattern::MapSearch(_) => "MAP SEARCH".to_string(),
         Pattern::Graph { name, patterns } => {
             format!("GRAPH {:?} {{ {} patterns }}", name, patterns.len())
         }

@@ -234,15 +234,15 @@ impl TransportValue {
             }
             TransportValue::Vector(v) => Ok(FlakeValue::Vector(v.as_slice().into())),
             TransportValue::Json(s) => Ok(FlakeValue::Json(s.clone())),
-            TransportValue::TripleTerm(t) => {
-                Ok(FlakeValue::TripleTerm(Box::new(TripleTermValue {
+            TransportValue::TripleTerm(t) => Ok(FlakeValue::TripleTerm(std::sync::Arc::new(
+                TripleTermValue {
                     s: t.s.to_sid(interner),
                     p: t.p.to_sid(interner),
                     o: t.o.to_flake_value(interner)?,
                     dt: t.dt.to_sid(interner),
                     lang: t.lang.clone(),
-                })))
-            }
+                },
+            ))),
             TransportValue::Null => Ok(FlakeValue::Null),
         }
     }

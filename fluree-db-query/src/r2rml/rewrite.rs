@@ -212,8 +212,7 @@ fn collect_unsupported_outside_graph_scopes(
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_)
+            | Pattern::MapSearch(_)
             | Pattern::Graph { .. }
             | Pattern::Service(_)
             | Pattern::EdgeAnnotation { .. }
@@ -307,8 +306,7 @@ fn for_each_own_expression(pattern: &Pattern, f: &mut dyn FnMut(&Expression)) {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_)
+        | Pattern::MapSearch(_)
         // Their expressions belong to the patterns nested in them.
         | Pattern::Optional(_)
         | Pattern::Union(_)
@@ -357,8 +355,7 @@ fn for_each_own_expression_mut(pattern: &mut Pattern, f: &mut dyn FnMut(&mut Exp
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_)
+        | Pattern::MapSearch(_)
         // Their expressions belong to the patterns nested in them.
         | Pattern::Optional(_)
         | Pattern::Union(_)
@@ -604,7 +601,7 @@ pub fn rewrite_patterns_for_r2rml(
             }
             // Preserve the rest as-is. These do NOT hydrate this graph's index:
             // Values binds constants;
-            // IndexSearch/VectorSearch/GeoSearch/S2Search carry their own
+            // IndexSearch/VectorSearch/MapSearch carry their own
             // `graph_source_id` and route independently; `R2rml` is already
             // converted; nested `Graph`/`DefaultGraphSource` re-enter routing
             // for their own target; the RDF-star `EdgeAnnotation` is expanded
@@ -622,8 +619,7 @@ pub fn rewrite_patterns_for_r2rml(
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_)
+            | Pattern::MapSearch(_)
             | Pattern::Graph { .. }
             | Pattern::EdgeAnnotation { .. }
             | Pattern::TermComponents(_)

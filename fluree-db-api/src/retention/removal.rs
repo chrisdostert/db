@@ -1319,7 +1319,7 @@ mod tests {
             dt: Sid::new(fluree_vocab::namespaces::RDF, "langString"),
             lang: Some("en".into()),
         };
-        let term = |value: TripleTermValue| FlakeValue::TripleTerm(Box::new(value));
+        let term = |value: TripleTermValue| FlakeValue::TripleTerm(std::sync::Arc::new(value));
         let values = vec![
             FlakeValue::String("secret".into()),
             term(selected.clone()),

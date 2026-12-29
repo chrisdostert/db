@@ -384,8 +384,7 @@ pub struct DatasetOperator {
     /// True when members span multiple distinct ledger IDs, requiring
     /// `Binding::Sid` → `Binding::IriMatch` conversion.
     needs_provenance: bool,
-    /// True when members are several graphs of one ledger, whose rows must
-    /// leave decoded; see [`Self::member_ctx`].
+    /// True when members' rows must leave decoded; see [`Self::member_ctx`].
     decode_members: bool,
     /// Temporal mode captured at planner-time. Set-deduplication of the default
     /// union is only sound in current mode (history rows carry per-event
@@ -789,10 +788,9 @@ impl Operator for DatasetOperator {
                 });
             }
             ActiveGraphs::Many(graphs) => {
-                // Pre-scan: determine whether graphs span multiple ledgers
-                // *before* opening any operators so we can consistently
-                // disable binary stores for all graphs when provenance
-                // stamping is needed.
+                // Determine whether graphs span multiple ledgers *before*
+                // opening any operators, so all members' scans decode alike
+                // when provenance stamping is needed.
                 // A single active graph can still belong to a multi-ledger
                 // dataset (a default graph alongside named graphs from other
                 // ledgers); its bindings may cross a boundary and be stamped, so
@@ -840,12 +838,14 @@ impl Operator for DatasetOperator {
                     None
                 };
 
-                self.decode_members = !multi_ledger
-                    && graphs.len() >= 2
-                    && !matches!(
-                        ctx.index_scope_policy_cleared(),
-                        Some(crate::index_scope::IndexScope::Union(_))
-                    );
+                // Rows stamped with where they come from leave as terms, not
+                // as ids only the member's own store reads.
+                self.decode_members = multi_ledger
+                    || graphs.len() >= 2
+                        && !matches!(
+                            ctx.index_scope_policy_cleared(),
+                            Some(crate::index_scope::IndexScope::Union(_))
+                        );
 
                 for graph in &graphs {
                     let mut inner = self.builder.build()?;
@@ -859,19 +859,7 @@ impl Operator for DatasetOperator {
                                 .to_string(),
                         ));
                     }
-                    let mut per_graph_ctx = self.member_ctx(ctx, graph);
-
-                    // When provenance stamping is needed (multi-ledger),
-                    // force the range fallback path so inner scans produce
-                    // `Binding::Sid` rather than `Binding::EncodedSid`.
-                    // EncodedSid is a late-materialized binary-cursor ID
-                    // that cannot be decoded to an IRI without the store,
-                    // which is not available at stamp_provenance time.
-                    if multi_ledger {
-                        per_graph_ctx.drop_binary_store();
-                        per_graph_ctx.runtime_small_dicts = None;
-                    }
-
+                    let per_graph_ctx = self.member_ctx(ctx, graph);
                     inner.open(&per_graph_ctx).await?;
 
                     self.members.push(DatasetMember {

@@ -528,6 +528,12 @@ pub(crate) fn function_supported_for_bool_cache(func: &Function) -> bool {
             | Function::CosineSimilarity
             | Function::EuclideanDistance
             | Function::GeofDistance
+            | Function::GeofSfContains
+            | Function::GeofSfWithin
+            | Function::GeofSfIntersects
+            | Function::GeofIntersection
+            | Function::GeofMetricArea
+            | Function::GeofMetricLength
             | Function::T
             | Function::Op
             | Function::Custom(_)
@@ -626,6 +632,7 @@ fn function_may_materialize_encoded_value(func: &Function) -> bool {
             | Function::Str
             | Function::Lang { .. }
             | Function::Lcase
+            | Function::NormalizeUnicode
             | Function::Ucase
             | Function::Strlen
             | Function::Concat

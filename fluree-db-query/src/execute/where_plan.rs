@@ -42,7 +42,7 @@ use crate::union::UnionOperator;
 use crate::values::ValuesOperator;
 use crate::var_registry::VarId;
 use fluree_db_core::{IndexType, ObjectBounds, StatsView};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::pushdown::extract_bounds_from_filters;
@@ -119,8 +119,7 @@ pub(crate) fn pattern_tree_has_edge_annotation(patterns: &[Pattern]) -> bool {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => false,
+        | Pattern::MapSearch(_) => false,
     })
 }
 
@@ -1175,18 +1174,19 @@ fn split_values_seeding_star(
         .partition(|vp| vp.vars.contains(&subject))
 }
 
-/// Keep large/unknown object sets on the star's scan path. A small, fully bound
-/// resource table can instead drive object probes when measured NDV predicts a
-/// substantial reduction. Seed ONE table: multiplying independent VALUES first
-/// would turn two selective sets into a potentially large cartesian product.
-const OBJECT_VALUES_SEED_MAX_ROWS: usize = 64;
+/// Keep unselective/unknown object sets on the star's scan path. A fully bound
+/// resource table, of any length, can instead drive object probes when measured
+/// NDV predicts a substantial reduction: a batch of a hundred against a large
+/// predicate would otherwise read all of it, every batch. Seed ONE table:
+/// multiplying independent VALUES first would turn two selective sets into a
+/// potentially large cartesian product.
 const OBJECT_VALUES_SEED_MIN_GAIN: f64 = 16.0;
 
 fn object_values_var(values: &ValuesPattern) -> Option<VarId> {
     let [var] = values.vars.as_slice() else {
         return None;
     };
-    if values.rows.is_empty() || values.rows.len() > OBJECT_VALUES_SEED_MAX_ROWS {
+    if values.rows.is_empty() {
         return None;
     }
     values
@@ -1364,11 +1364,13 @@ fn apply_eligible_binds(
     pending_binds: Vec<BindPattern>,
     mut pending_filters: Vec<FilterPattern>,
     filter_idxs_consumed: &[usize],
+    downstream: Option<&[VarId]>,
     planning: &PlanningContext,
 ) -> (BoxedOperator, Vec<BindPattern>, Vec<FilterPattern>) {
-    let mut remaining_binds = Vec::new();
+    let mut remaining_binds: Vec<BindPattern> = Vec::new();
 
-    for pending in pending_binds {
+    let mut pending_binds = VecDeque::from(pending_binds);
+    while let Some(pending) = pending_binds.pop_front() {
         if settled.admits(&pending.required_vars) {
             settled.bound.insert(pending.var);
 
@@ -1376,9 +1378,20 @@ fn apply_eligible_binds(
                 partition_eligible_filters(pending_filters, settled, filter_idxs_consumed);
             pending_filters = still_pending;
 
+            let read = downstream.map(|downstream| {
+                let mut read = downstream.to_vec();
+                for bind in remaining_binds.iter().chain(&pending_binds) {
+                    read.extend(bind.read_vars());
+                }
+                for filter in &pending_filters {
+                    read.extend(filter.expr.referenced_vars());
+                }
+                read
+            });
             child = Box::new(
                 BindOperator::new(child, pending.var, pending.expr, bind_filters)
-                    .with_planning(*planning),
+                    .with_planning(*planning)
+                    .with_out_schema(read.as_deref()),
             );
         } else {
             remaining_binds.push(pending);
@@ -1405,6 +1418,7 @@ fn apply_deferred_patterns(
         pending_binds,
         pending_filters,
         filter_idxs_consumed,
+        None,
         planning,
     );
 
@@ -1425,11 +1439,15 @@ fn apply_deferred_patterns(
 /// Filters are fused into each BindOperator when the BIND's variable is the
 /// last dependency the filter was waiting on.  Any filters still remaining
 /// after all BINDs are applied as standalone FilterOperators.
+///
+/// What only these read ends here: each passes on what `downstream` and the
+/// BINDs and FILTERs after it read, so a join above does not hold the rest.
 fn apply_all_remaining(
     child: BoxedOperator,
     pending_binds: Vec<BindPattern>,
     pending_filters: Vec<FilterPattern>,
     filter_idxs_consumed: &[usize],
+    downstream: Option<&[VarId]>,
     planning: &PlanningContext,
 ) -> BoxedOperator {
     let mut settled = Settled::all(child.schema().iter().copied().collect());
@@ -1440,16 +1458,22 @@ fn apply_all_remaining(
         pending_binds,
         pending_filters,
         filter_idxs_consumed,
+        downstream,
         planning,
     );
-    for pending in remaining_filters {
-        if !filter_idxs_consumed.contains(&pending.original_idx) {
-            child = Box::new(FilterOperator::new_with_planning(
-                child,
-                pending.expr,
-                *planning,
-            ));
-        }
+    let mut remaining: VecDeque<_> = remaining_filters
+        .into_iter()
+        .filter(|pending| !filter_idxs_consumed.contains(&pending.original_idx))
+        .collect();
+    while let Some(pending) = remaining.pop_front() {
+        let read = downstream.map(|downstream| {
+            let later = remaining.iter().flat_map(|f| f.expr.referenced_vars());
+            downstream.iter().copied().chain(later).collect::<Vec<_>>()
+        });
+        child = Box::new(
+            FilterOperator::new_with_planning(child, pending.expr, *planning)
+                .with_out_schema(read.as_deref()),
+        );
     }
     child
 }
@@ -1458,9 +1482,11 @@ fn apply_all_remaining(
 ///
 /// Used when `collect_inner_join_block` consumes zero patterns because the
 /// current pattern is not safe to hoist. Processes one pattern and returns.
+/// A BIND passes on what is read `downstream` alone.
 fn build_single_pattern(
     operator: Option<BoxedOperator>,
     pattern: &Pattern,
+    downstream: Option<&[VarId]>,
     var_counts: &HashMap<VarId, usize>,
     protected_vars: &HashSet<VarId>,
     group_by: &[VarId],
@@ -1470,7 +1496,9 @@ fn build_single_pattern(
         Pattern::Bind { var, expr } => {
             let child = get_or_empty_seed(operator);
             Some(Box::new(
-                BindOperator::new(child, *var, expr.clone(), vec![]).with_planning(*planning),
+                BindOperator::new(child, *var, expr.clone(), vec![])
+                    .with_planning(*planning)
+                    .with_out_schema(downstream),
             ))
         }
         Pattern::Values { vars, rows } => {
@@ -1626,6 +1654,7 @@ fn build_property_join_block(
             pending_binds,
             pending_filters,
             &pushdown.consumed_indices,
+            required_where_vars,
             planning,
         ));
     }
@@ -2004,6 +2033,7 @@ fn build_sequential_join_block(
             pending_binds,
             pending_filters,
             &pushdown.consumed_indices,
+            ctx.required_where_vars,
             ctx.planning,
         ));
     }
@@ -2799,6 +2829,7 @@ pub fn build_where_operators_seeded_with_needed(
                     operator = build_single_pattern(
                         operator.take(),
                         &patterns[start],
+                        augmented_at(start + 1).as_deref(),
                         &var_counts,
                         &protected_vars,
                         group_by,
@@ -3127,11 +3158,10 @@ pub fn build_where_operators_seeded_with_needed(
                 // Wrap current operator with filter; FILTER EXISTS subplans
                 // inherit the captured planning context.
                 let child = require_child(operator, "Filter pattern")?;
-                operator = Some(Box::new(FilterOperator::new_with_planning(
-                    child,
-                    expr.clone(),
-                    *planning,
-                )));
+                operator = Some(Box::new(
+                    FilterOperator::new_with_planning(child, expr.clone(), *planning)
+                        .with_out_schema(augmented_at(i + 1).as_deref()),
+                ));
                 i += 1;
             }
 
@@ -3244,7 +3274,8 @@ pub fn build_where_operators_seeded_with_needed(
                         inner_patterns.clone(),
                         stats.clone(),
                         inner_planning,
-                    );
+                    )
+                    .with_downstream(augmented_ref);
                     operator = Some(Box::new(
                         OptionalOperator::with_builder(child, required_schema, Box::new(builder))
                             .with_out_schema(augmented_ref),
@@ -3409,38 +3440,27 @@ pub fn build_where_operators_seeded_with_needed(
                 i += 1;
             }
 
-            Pattern::GeoSearch(gsp) => {
-                // Geographic proximity search against binary index
+            Pattern::MapSearch(search) => {
                 let child = get_or_empty_seed(operator.take());
                 let augmented_rwv = augmented_at(i + 1);
-                let augmented_ref = augmented_rwv.as_deref();
-
-                operator = Some(Box::new(
-                    crate::geo_search::GeoSearchOperator::new(child, gsp.clone())
-                        .with_out_schema(augmented_ref),
-                ));
+                // A subject already bound has a geometry or two to read and
+                // test: reading them beats reading all that lies in the place.
+                operator = Some(if child.schema().contains(&search.subject_var) {
+                    build_where_operators_seeded(
+                        Some(child),
+                        &search.as_written(),
+                        stats.clone(),
+                        augmented_rwv.as_deref(),
+                        planning,
+                    )?
+                } else {
+                    Box::new(crate::map_search::MapSearchOperator::new(
+                        child,
+                        search.clone(),
+                        augmented_rwv.as_deref(),
+                    ))
+                });
                 i += 1;
-            }
-
-            #[cfg(not(target_arch = "wasm32"))]
-            Pattern::S2Search(s2p) => {
-                // S2 spatial search against spatial index sidecar
-                let child = get_or_empty_seed(operator.take());
-                let augmented_rwv = augmented_at(i + 1);
-                let augmented_ref = augmented_rwv.as_deref();
-
-                operator = Some(Box::new(
-                    crate::s2_search::S2SearchOperator::new(child, s2p.clone())
-                        .with_out_schema(augmented_ref),
-                ));
-                i += 1;
-            }
-            // Spatial search is unsupported on wasm32 (s2 stack is native-only).
-            #[cfg(target_arch = "wasm32")]
-            Pattern::S2Search(_) => {
-                return Err(crate::error::QueryError::UnsupportedFeature(
-                    "spatial (S2) search is unsupported on wasm32".into(),
-                ));
             }
 
             Pattern::Graph {
@@ -4436,6 +4456,37 @@ mod tests {
         )
     }
 
+    /// What only a BIND reads ends at it: a join above holds many rows, and a
+    /// value may be megabytes.
+    #[test]
+    fn a_bind_passes_on_only_what_is_read_after_it() {
+        let [s, o, x, y, z] = [0, 1, 2, 3, 4].map(VarId);
+        let patterns = [
+            Pattern::Triple(make_pattern(s, "p", o)),
+            Pattern::Optional(vec![Pattern::Triple(make_pattern(s, "q", x))]),
+            Pattern::Bind {
+                var: y,
+                expr: Expression::Var(x),
+            },
+            Pattern::Triple(make_pattern(s, "r", z)),
+        ];
+        let mut plan = super::build_where_operators_with_needed(
+            &patterns,
+            None,
+            &HashSet::from([s, y, z]),
+            &[],
+            false,
+            Some(&[s, y, z]),
+            &crate::temporal_mode::PlanningContext::current(),
+        )
+        .unwrap();
+        let mut op = &mut plan;
+        while op.op_name() != "BindOperator" {
+            op = op.children_mut().swap_remove(0);
+        }
+        assert!(op.schema().contains(&y) && !op.schema().contains(&x));
+    }
+
     // --- redundant rdf:type elision ---------------------------------------
 
     const EX: &str = "http://example.org/";
@@ -4832,7 +4883,6 @@ mod tests {
                 FlakeValue::Long(1),
                 Sid::new(2, "integer"),
             )]],
-            vec![vec![Binding::iri("ex:a")]; OBJECT_VALUES_SEED_MAX_ROWS + 1],
         ] {
             let candidate = [ValuesPattern::new(vec![VarId(1)], rows)];
             assert!(selective_object_values_seed(&candidate, &triples, Some(&stats)).is_none());
@@ -4914,7 +4964,8 @@ mod tests {
         use crate::binding::Binding;
         let (mut values, triples, mut stats) = object_seed_fixture();
         values.truncate(1);
-        for (rows, admitted) in [(64, true), (65, false)] {
+        // Baseline 100_000 / 16 = 6_250; each row charges a seek and a row.
+        for (rows, admitted) in [(96, true), (3_124, true), (3_125, false)] {
             let candidate = [ValuesPattern::new(
                 vec![VarId(1)],
                 vec![vec![Binding::iri("ex:a")]; rows],
@@ -4925,7 +4976,7 @@ mod tests {
                 "{rows} rows"
             );
         }
-        // Baseline 100_000 / 16 = 6_250; two rows charge 2 × (1 + count/ndv).
+        // Two rows charge 2 × (1 + count/ndv).
         let left = stats.properties.get_mut(&Sid::new(100, "left")).unwrap();
         left.ndv_values = 100;
         for (count, admitted) in [(312_300, true), (312_400, false)] {

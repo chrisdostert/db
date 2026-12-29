@@ -6990,7 +6990,7 @@ where
     // assembles an FIR6 root, and returns early.
     {
         let lang_remaps = input.lang_remaps;
-        // V3 path: remap → V2 run files → k-way merge → FLI3/FBR3 for all 4 orders.
+        // V3 path: remap → V2 run files → k-way merge → FLI3/FBR3 for every order.
         let v3_index_dir = input.index_dir.to_path_buf();
         let v3_run_dir = input.run_dir.to_path_buf();
         let v3_leaflet_target_rows = config.leaflet_rows;
@@ -7038,6 +7038,7 @@ where
                     lang_remap: v3_lang_remaps.get(i).cloned().unwrap_or_default(),
                     types_map_path: info.types_map_path.clone(),
                     term_table: info.term_table.clone(),
+                    shapes: info.shapes.clone(),
                 }
             })
             .collect();
@@ -7981,7 +7982,6 @@ pub(crate) fn graph_arena_refs(
                 g_id,
                 numbig,
                 vectors,
-                spatial: Vec::new(),
                 fulltext: vec![],
             }
         })

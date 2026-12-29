@@ -119,7 +119,7 @@ impl ValueCounts {
                 | DecodeKind::JsonArena
                 | DecodeKind::VectorArena
                 | DecodeKind::NumBigArena
-                | DecodeKind::SpatialArena
+                | DecodeKind::MapCell
         )
     }
 

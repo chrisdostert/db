@@ -131,8 +131,7 @@ fn negation_safety(
             | Pattern::IndexSearch(_)
             | Pattern::VectorSearch(_)
             | Pattern::R2rml(_)
-            | Pattern::GeoSearch(_)
-            | Pattern::S2Search(_) => {}
+            | Pattern::MapSearch(_) => {}
         }
         if negated.is_empty() {
             continue;
@@ -272,8 +271,7 @@ fn walk_patterns(
             }
             Pattern::IndexSearch(_) => return Err(non_local(rule, "a full-text index search")),
             Pattern::VectorSearch(_) => return Err(non_local(rule, "a vector search")),
-            Pattern::GeoSearch(_) => return Err(non_local(rule, "a geo search")),
-            Pattern::S2Search(_) => return Err(non_local(rule, "an S2 cell search")),
+            Pattern::MapSearch(_) => return Err(non_local(rule, "a map search")),
             Pattern::Subquery(sub) => {
                 // A subquery carries its own modifiers. GROUP BY / aggregates
                 // are allowed: their reads count as aggregated, and

@@ -729,10 +729,33 @@ fn detect_predicate_group_by_object_count_topk(
     if matches!(query.output, QueryOutput::Construct(_) | QueryOutput::Ask) {
         return None;
     }
-    if query.patterns.len() != 1 {
+    let (pred, s_var, o_var, count_var) =
+        group_by_object_count(&query.patterns, query.grouping.as_ref())?;
+    // ORDER BY DESC(?count) and LIMIT k required so we can do top-k directly.
+    let limit = query.limit?;
+    if query.ordering.len() != 1 {
         return None;
     }
-    let Pattern::Triple(tp) = &query.patterns[0] else {
+    let ob = &query.ordering[0];
+    if ob.var != count_var || ob.direction != crate::sort::SortDirection::Descending {
+        return None;
+    }
+    // The operator outputs the key and the count only: a projection of
+    // anything else (a JSON-LD per-group list of the subjects) declines.
+    let select_vars = query.output.projected_vars()?;
+    if select_vars.iter().any(|v| *v != o_var && *v != count_var) {
+        return None;
+    }
+    Some((pred, s_var, o_var, count_var, limit))
+}
+
+/// `?s <p> ?o` grouped by `?o` alone, its rows or subjects counted and nothing
+/// else: the predicate, `?s`, `?o` and the count.
+fn group_by_object_count(
+    patterns: &[Pattern],
+    grouping: Option<&Grouping>,
+) -> Option<(Ref, VarId, VarId, VarId)> {
+    let [Pattern::Triple(tp)] = patterns else {
         return None;
     };
     let (s_var, pred, o_var) = validate_simple_triple(tp)?;
@@ -743,14 +766,11 @@ fn detect_predicate_group_by_object_count_topk(
         aggregation: Some(Aggregation { aggregates }),
         having: None,
         binds,
-    }) = &query.grouping
+    }) = grouping
     else {
         return None;
     };
-    if group_by.len() != 1 || *group_by.first() != o_var {
-        return None;
-    }
-    if aggregates.len() != 1 {
+    if group_by.len() != 1 || *group_by.first() != o_var || aggregates.len() != 1 {
         return None;
     }
     let agg = aggregates.first();
@@ -759,28 +779,41 @@ fn detect_predicate_group_by_object_count_topk(
         AggregateFn::Count(v) if *v == s_var => {}
         _ => return None,
     }
-    if !binds.is_empty() {
-        return None;
-    }
-    // ORDER BY DESC(?count) and LIMIT k required so we can do top-k directly.
-    let limit = query.limit?;
-    if query.ordering.len() != 1 {
-        return None;
-    }
-    let ob = &query.ordering[0];
-    if ob.var != agg.output_var || ob.direction != crate::sort::SortDirection::Descending {
-        return None;
-    }
-    // The operator outputs the key and the count only: a projection of
-    // anything else (a JSON-LD per-group list of the subjects) declines.
-    let select_vars = query.output.projected_vars()?;
-    if select_vars
-        .iter()
-        .any(|v| *v != o_var && *v != agg.output_var)
-    {
-        return None;
-    }
-    Some((pred, s_var, o_var, agg.output_var, limit))
+    binds
+        .is_empty()
+        .then_some((pred, s_var, o_var, agg.output_var))
+}
+
+/// The operator of a sub-select that counts the instances of every class,
+/// `?s rdf:type ?o` grouped by `?o`, run on its own; `None` for any other.
+/// Classes are few, however many instances they have, so all are held.
+pub(crate) fn instances_by_class_operator(
+    subquery: &crate::ir::SubqueryPattern,
+    planning: &PlanningContext,
+) -> Option<BoxedOperator> {
+    let (pred, s_var, o_var, count_var) =
+        group_by_object_count(&subquery.patterns, subquery.grouping.as_ref())?;
+    (pred.is_rdf_type()
+        && !planning.is_history()
+        && !fast_paths_disabled()
+        && subquery.limit.is_none()
+        && subquery.offset.is_none()
+        && subquery.order_binds.is_empty()
+        && subquery.ordering.is_empty()
+        && subquery
+            .select
+            .iter()
+            .all(|v| *v == o_var || *v == count_var))
+    .then(|| {
+        Box::new(PredicateGroupCountFirstsOperator::new(
+            s_var,
+            o_var,
+            count_var,
+            pred,
+            usize::MAX,
+            planning.mode(),
+        )) as BoxedOperator
+    })
 }
 
 /// Detect `GROUP BY ?o` top-k where WHERE is a same-subject star join:
@@ -2444,8 +2477,7 @@ fn patterns_have_slice(patterns: &[Pattern]) -> bool {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => false,
+        | Pattern::MapSearch(_) => false,
     })
 }
 

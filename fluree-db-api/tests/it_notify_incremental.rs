@@ -337,7 +337,7 @@ async fn notify_small_gap_uses_incremental_path() {
 }
 
 #[tokio::test]
-async fn notify_large_gap_falls_back_to_reload() {
+async fn notify_large_gap_the_index_covers_none_of_catches_up() {
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger_id = "it/notify-reload:main";
     let manager = peer_manager(&fluree);
@@ -352,32 +352,28 @@ async fn notify_large_gap_falls_back_to_reload() {
         .await
         .expect("load");
 
-    // Transact 6 more commits (exceeds MAX_INCREMENTAL_COMMITS = 5)
-    for i in 1..=6 {
+    // Many more than are caught up whatever the index covers
+    for i in 1..=40 {
         ledger = insert_data(&fluree, ledger, &format!("item{i}")).await;
     }
 
-    // Notify — gap is 6, should fall back to full reload
+    // Notify — a reload would read these and the one held
     let result = manager
         .notify(NsNotify {
             ledger_id: fluree_db_api::LedgerId::parse(ledger_id).unwrap(),
             record: None,
         })
         .await
-        .expect("notify after 6 inserts");
+        .expect("notify after 40 inserts");
 
-    assert_eq!(
-        result,
-        NotifyResult::Reloaded,
-        "expected Reloaded for gap > 5"
-    );
+    assert_eq!(result, NotifyResult::CommitsApplied { count: 40 });
 }
 
 /// A reader whose cached handle is behind the head this node applied (a
 /// Raft member applying a replicated commit reports it with
 /// `note_head_advance`, and nothing else has told the cache) reads the same
 /// handle brought up by `commits` commits, rather than a fresh load of the
-/// ledger. Past the incremental limit the handle is reloaded in place.
+/// ledger.
 async fn a_reader_behind_the_head_brings_its_handle_up(ledger_id: &str, commits: usize) {
     let fluree = FlureeBuilder::memory().build_memory();
     let alias = fluree_db_api::LedgerId::parse(ledger_id).unwrap();
@@ -426,7 +422,7 @@ async fn a_reader_a_few_commits_behind_the_head_applies_them() {
 }
 
 #[tokio::test]
-async fn a_reader_far_behind_the_head_reloads_its_handle_in_place() {
+async fn a_reader_far_behind_the_head_applies_them_too() {
     a_reader_behind_the_head_brings_its_handle_up("it/read-catch-up-far:main", 7).await;
 }
 

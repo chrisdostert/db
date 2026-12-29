@@ -30,7 +30,7 @@ Fluree already solves "N ordered operations, each observing the previous, one
 atomic commit" for SPARQL 1.1 `;`-separated updates (roadmap D-10,
 `Fluree::stage_transaction_from_txns`): each operation stages against a
 *virtual state* (base + prior operations' flakes applied as a commit-record-less
-overlay via `LedgerState::apply_staged_flakes_for_sequential_staging`), flakes
+overlay via `LedgerState::overlay_staged_flakes`), flakes
 fold last-wins per fact identity re-stamped to the single final `t+1` (a fact a
 later operation reversed back to how the base had it is dropped), and one
 commit publishes.

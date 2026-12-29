@@ -411,3 +411,58 @@ async fn novelty_ids_do_not_cross_between_two_times_of_one_ledger() {
         ]))
     );
 }
+
+/// Each string of a `VALUES` is looked up among the unindexed values equal to
+/// it alone, and finds what it finds once they are indexed: added and
+/// removed since, in a language, and text a number was written as, which is
+/// not the number.
+#[tokio::test]
+async fn a_string_probe_reads_novelty_as_the_index() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "it/novelty-string-probe:main";
+    fluree.create_ledger(id).await.expect("create");
+    let handle = fluree.ledger_cached(id).await.expect("cache");
+    let head =
+        "@prefix ex: <http://example.org/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+    let base = "ex:s1 ex:code \"a\" . ex:s2 ex:code \"b\" . ex:s3 ex:code \"a\"@en . ex:s4 ex:code \"5\"^^xsd:float . ex:s5 ex:code \"5\" .";
+    upsert(&fluree, &handle, &format!("{head}{base}")).await;
+    fluree
+        .reindex(id, ReindexOptions::default())
+        .await
+        .expect("index");
+    fluree.disconnect_ledger(id).await;
+    let handle = fluree.ledger_cached(id).await.expect("reload");
+    // `ex:s1` leaves "a" and `ex:s2` "b", which `ex:n1` and `ex:n2` take.
+    let tail = "ex:s1 ex:code \"c\" . ex:s2 ex:code \"a\" . ex:n1 ex:code \"a\", \"b\" . ex:n2 ex:code \"b\"@en, \"ab\" . ex:n3 ex:code \"5\"^^xsd:float . ex:n4 ex:code \"5\" .";
+    upsert(&fluree, &handle, &format!("{head}{tail}")).await;
+
+    let probe = |values: &str| {
+        format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s ?v WHERE {{ VALUES ?v {{ {values} }} ?s ex:code ?v }}")
+    };
+    let cases = [
+        (probe("\"a\" \"b\" \"none\""), 3),
+        (probe("\"a\"@en \"b\"@en"), 2),
+        (probe("\"5\""), 2),
+        (probe("\"5\"^^xsd:float"), 2),
+        ("SELECT ?s WHERE { ?s ex:code \"a\" }".to_string(), 2),
+    ];
+    let mut novel = Vec::new();
+    for (sparql, n) in &cases {
+        let got = rows(&fluree, &view(&handle).await, sparql).await;
+        assert_eq!(got.len(), *n, "{sparql}: {got:?}");
+        novel.push(got);
+    }
+    fluree
+        .reindex(id, ReindexOptions::default())
+        .await
+        .expect("index");
+    fluree.disconnect_ledger(id).await;
+    let handle = fluree.ledger_cached(id).await.expect("reload");
+    for ((sparql, _), novel) in cases.iter().zip(novel) {
+        assert_eq!(
+            rows(&fluree, &view(&handle).await, sparql).await,
+            novel,
+            "{sparql}"
+        );
+    }
+}

@@ -1,8 +1,8 @@
 //! Integration tests for geo proximity search via geof:distance patterns.
 //!
 //! These tests use the unified Triple + Bind(geof:distance) + Filter pattern
-//! that works identically in both JSON-LD and SPARQL. The `geo_rewrite` pass in
-//! `prepare_execution` rewrites this pattern into `Pattern::GeoSearch` when a
+//! that works identically in both JSON-LD and SPARQL. The `map_rewrite` pass in
+//! `prepare_execution` rewrites this pattern into `Pattern::MapSearch` when a
 //! binary index covers the query's `t`, so each test indexes a file-backed
 //! ledger and checks the index is loaded before it queries.
 //!
@@ -38,7 +38,7 @@ const PARIS: (f64, f64) = (2.3522, 48.8566);
 
 /// A file-backed connection that indexes on request; an in-memory one with
 /// no indexing mode never loads the index it builds, so its queries never
-/// reach `GeoSearch`. Run the test body inside `local.run_until`.
+/// reach `MapSearch`. Run the test body inside `local.run_until`.
 fn indexed_fluree(tmp: &tempfile::TempDir) -> (Fluree, LocalSet, IndexerHandle) {
     let mut fluree = FlureeBuilder::file(tmp.path().to_string_lossy().to_string())
         .build()
@@ -118,7 +118,7 @@ async fn retract_location(
 
 /// The places within `radius_meters` of `center` with their distances,
 /// nearest first. The Triple + Bind(geof:distance) + Filter shape is what
-/// `geo_rewrite` turns into `Pattern::GeoSearch`.
+/// `map_rewrite` turns into `Pattern::MapSearch`.
 async fn nearby(
     fluree: &Fluree,
     db: &GraphDb,
@@ -162,7 +162,7 @@ fn names(rows: &[(String, f64)]) -> Vec<&str> {
 // Time-travel and novelty tests
 // =============================================================================
 
-/// GeoSearch reads the index as of the query's `t` and overlays the novelty
+/// MapSearch reads the index as of the query's `t` and overlays the novelty
 /// past the index's base: a city inserted after the index is found at head
 /// and not as of the base.
 #[tokio::test]
@@ -240,7 +240,7 @@ async fn geo_search_retraction_removes_point_from_results() {
 /// A subject with several points within the radius matches once per point,
 /// each with that point's own distance and the point bound — exactly what the
 /// triple + bind + filter evaluated as written gives, before the ledger is
-/// indexed. The rewrite into GeoSearch must not change the answer.
+/// indexed. The rewrite into MapSearch must not change the answer.
 #[tokio::test]
 async fn geo_search_matches_once_per_point_like_the_patterns_it_replaces() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -754,7 +754,7 @@ async fn sparql_geof_distance_uses_geo_index() {
 // =============================================================================
 
 /// A dataset spanning two ledgers runs without a binary index, so the shape
-/// is left as written rather than rewritten into a `GeoSearch` that cannot
+/// is left as written rather than rewritten into a `MapSearch` that cannot
 /// run, whether the second ledger joins the default graph or is named.
 #[tokio::test]
 async fn geof_distance_across_two_indexed_ledgers() {
@@ -825,7 +825,7 @@ async fn geof_distance_across_two_indexed_ledgers() {
 }
 
 /// View policy must drop geo search hits whose location flake the identity
-/// cannot view. Regression for the geo leak: `GeoSearchOperator` reads location
+/// cannot view. Regression for the geo leak: `MapSearchOperator` reads location
 /// flakes directly from the index with no per-flake policy filtering.
 #[tokio::test]
 async fn geo_search_enforces_view_policy_on_location_flake() {

@@ -108,7 +108,7 @@ pub(crate) fn indexes_nothing(store: &BinaryIndexStore, g_id: GraphId) -> bool {
 pub(crate) fn is_graph_scoped_arena(o_type: u16) -> bool {
     matches!(
         OType::from_u16(o_type).decode_kind(),
-        DecodeKind::NumBigArena | DecodeKind::VectorArena | DecodeKind::SpatialArena
+        DecodeKind::NumBigArena | DecodeKind::VectorArena | DecodeKind::MapCell
     )
 }
 
@@ -1321,7 +1321,7 @@ mod tests {
     fn arena_types_decline_in_every_order() {
         let numbig = OType::NUM_BIG_OVERFLOW.as_u16();
         let vector = OType::VECTOR.as_u16();
-        let spatial = OType::SPATIAL_COMPLEX.as_u16();
+        let spatial = OType::MAP_CELL.as_u16();
         let plain: Vec<Row> = vec![(1, 5, STR, 10, NO_LIST)];
         for order in ORDERS {
             for arena in [numbig, vector, spatial] {

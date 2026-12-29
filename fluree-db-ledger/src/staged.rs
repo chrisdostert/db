@@ -12,7 +12,7 @@ use crate::LedgerState;
 use fluree_db_core::{Flake, GraphDbRef, GraphId, IndexType, OverlayProvider, Sid};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Index into [`StagedStore`]'s own contiguous arena.
 ///
@@ -53,10 +53,10 @@ struct StagedOverlay {
     staged_len: usize,
     /// Pre-computed GraphId per flake (parallel to store.flakes, same indices)
     flake_graph_ids: Vec<GraphId>,
-    spot: Vec<FlakeId>,
-    psot: Vec<FlakeId>,
-    post: Vec<FlakeId>,
-    opst: Vec<FlakeId>,
+    spot: OnceLock<Vec<FlakeId>>,
+    psot: OnceLock<Vec<FlakeId>>,
+    post: OnceLock<Vec<FlakeId>>,
+    opst: OnceLock<Vec<FlakeId>>,
 }
 
 impl StagedOverlay {
@@ -109,40 +109,32 @@ impl StagedOverlay {
     fn indexed(flakes: Vec<Flake>, flake_graph_ids: Vec<GraphId>) -> Self {
         let staged_len = flakes.len();
         let store = StagedStore::new(flakes);
-        let ids: Vec<FlakeId> = (0..store.len() as FlakeId).collect();
-
-        // Build sorted indexes
-        let mut spot = ids.clone();
-        spot.sort_by(|&a, &b| IndexType::Spot.compare(store.get(a), store.get(b)));
-
-        let mut psot = ids.clone();
-        psot.sort_by(|&a, &b| IndexType::Psot.compare(store.get(a), store.get(b)));
-
-        let mut post = ids.clone();
-        post.sort_by(|&a, &b| IndexType::Post.compare(store.get(a), store.get(b)));
-
-        // OPST includes all flakes (matching Novelty and DerivedFactsOverlay behavior)
-        let mut opst = ids;
-        opst.sort_by(|&a, &b| IndexType::Opst.compare(store.get(a), store.get(b)));
-
         Self {
             store,
             staged_len,
             flake_graph_ids,
-            spot,
-            psot,
-            post,
-            opst,
+            spot: OnceLock::new(),
+            psot: OnceLock::new(),
+            post: OnceLock::new(),
+            opst: OnceLock::new(),
         }
     }
 
+    /// The flakes in `index`'s order, sorted when first asked for: most writes
+    /// are checked by one order or none.
     fn get_index(&self, index: IndexType) -> &[FlakeId] {
-        match index {
+        let order = match index {
             IndexType::Spot => &self.spot,
             IndexType::Psot => &self.psot,
             IndexType::Post => &self.post,
+            // All flakes, as Novelty and DerivedFactsOverlay hold them.
             IndexType::Opst => &self.opst,
-        }
+        };
+        order.get_or_init(|| {
+            let mut ids: Vec<FlakeId> = (0..self.store.len() as FlakeId).collect();
+            ids.sort_by(|&a, &b| index.compare(self.store.get(a), self.store.get(b)));
+            ids
+        })
     }
 
     fn slice_for_range(
@@ -359,7 +351,10 @@ impl StagedLedger {
     /// The staged flakes in SPOT order. Every staged flake carries one `t`
     /// (see [`Self::new`]).
     pub fn staged_flakes_spot(&self) -> impl Iterator<Item = &Flake> {
-        self.staged.spot.iter().map(|&id| self.staged.store.get(id))
+        self.staged
+            .get_index(IndexType::Spot)
+            .iter()
+            .map(|&id| self.staged.store.get(id))
     }
 
     /// Each staged flake with the ledger graph id staging routed it to.
@@ -607,7 +602,7 @@ mod tests {
 
         // SPOT should be sorted by subject
         let spot_subjects: Vec<u16> = staged
-            .spot
+            .get_index(IndexType::Spot)
             .iter()
             .map(|&id| staged.store.get(id).s.namespace_code)
             .collect();

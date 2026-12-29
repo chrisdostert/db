@@ -819,7 +819,6 @@ fn is_allowed_object_kind(kind: ContentKind) -> bool {
             | ContentKind::IndexLeaf
             | ContentKind::DictBlob { .. }
             | ContentKind::StatsSketch
-            | ContentKind::SpatialIndex
             | ContentKind::HistorySidecar
     )
 }
@@ -857,7 +856,6 @@ fn verify_object_integrity(id: &ContentId, bytes: &[u8]) -> bool {
 /// - `IndexLeaf` — index leaf files
 /// - `DictBlob` — dictionary artifacts (predicates, subjects, strings, etc.)
 /// - `StatsSketch` — query-planner statistics (HLL/NDV)
-/// - `SpatialIndex` — spatial index artifacts
 /// - `HistorySidecar` — time-travel / history sidecars
 ///
 /// `GarbageRecord`, the edge-annotation arenas, and the graph-source kinds
@@ -1089,7 +1087,6 @@ mod tests {
                 dict: DictKind::Graphs,
             },
             ContentKind::StatsSketch,
-            ContentKind::SpatialIndex,
             ContentKind::HistorySidecar,
         ] {
             assert!(is_audit_kind(kind), "{kind:?}");
@@ -1115,7 +1112,6 @@ mod tests {
                 dict: DictKind::Graphs,
             },
             ContentKind::StatsSketch,
-            ContentKind::SpatialIndex,
             ContentKind::HistorySidecar,
         ] {
             assert!(is_allowed_object_kind(kind), "{kind:?} must be served");

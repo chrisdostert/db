@@ -179,4 +179,52 @@ mod tests {
             began.elapsed()
         );
     }
+
+    /// A thread that blocks on a read has a turn, though its own task's other
+    /// reads, not polled until it is free again, hold every turn there is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocked_thread_reads_though_its_task_holds_every_turn() {
+        use fluree_db_core::blocked::blocked_on;
+        use fluree_db_core::StorageRead;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let s3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut asked, _) = s3.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    while asked.read(&mut request).await.is_ok_and(|n| n > 0) {
+                        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nblob";
+                        asked.write_all(answer).await.unwrap();
+                    }
+                });
+            }
+        });
+        let sdk = in_region(sdk_config().await)
+            .into_builder()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(
+                Credentials::new("id", "secret", None, None, "test"),
+            ))
+            .build();
+        let config = crate::S3Config {
+            bucket: "b".into(),
+            endpoint: Some(endpoint),
+            force_path_style: Some(true),
+            max_concurrent_requests: Some(1),
+            ..Default::default()
+        };
+        let store = crate::S3Storage::new(&sdk, config).await.unwrap();
+        let mut polled = std::pin::pin!(store.read_bytes("fluree:s3://a"));
+        let begun = tokio::time::timeout(Duration::ZERO, polled.as_mut()).await;
+        assert!(begun.is_err(), "it holds the one turn");
+        let blocked = tokio::task::block_in_place(|| {
+            let read =
+                tokio::time::timeout(Duration::from_secs(10), store.read_bytes("fluree:s3://b"));
+            blocked_on(|| Handle::current().block_on(read))
+        });
+        assert_eq!(blocked.expect("no turn").unwrap(), b"blob");
+        assert_eq!(polled.await.unwrap(), b"blob");
+    }
 }

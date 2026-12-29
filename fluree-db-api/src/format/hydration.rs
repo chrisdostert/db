@@ -1986,7 +1986,7 @@ impl<'a> HydrationFormatter<'a> {
         if flake.m.as_ref().is_some_and(|m| m.i.is_some()) {
             return Ok(Vec::new());
         }
-        let term = FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+        let term = FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
             s: flake.s.clone(),
             p: flake.p.clone(),
             o: flake.o.clone(),

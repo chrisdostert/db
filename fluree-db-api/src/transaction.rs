@@ -243,13 +243,25 @@ impl Transaction {
     /// to stage — a parse error, a policy denial, a SHACL violation — is
     /// not added, and the transaction stays as it was.
     pub async fn stage(&mut self, operation: TxnOperation) -> Result<()> {
+        self.push_operation(operation).await.map(drop)
+    }
+
+    /// [`Self::stage`], and how many facts the operation staged: none when it
+    /// changes nothing. The answer is read from the staged state, so it makes
+    /// the commit conditional as [`Self::db`] does, but builds no view of it.
+    pub async fn stage_counted(&mut self, operation: TxnOperation) -> Result<usize> {
+        self.read.store(true, Ordering::Relaxed);
+        self.push_operation(operation).await
+    }
+
+    async fn push_operation(&mut self, operation: TxnOperation) -> Result<usize> {
         let skolem_txn_id = operation.pinned_skolem_txn_id();
         self.push(Staged::Operation {
             operation,
             skolem_txn_id,
         })
         .await
-        .map(drop)
+        .map(|(staged, _)| staged)
     }
 
     /// Apply a Cypher write statement (`CREATE`, `MERGE`, `SET`, `DELETE`,
@@ -267,7 +279,7 @@ impl Transaction {
             params,
             skolem_txn_id: cypher_write::fresh_skolem_txn_id(),
         };
-        let rows = self.push(staged).await?;
+        let (_, rows) = self.push(staged).await?;
         if rows.is_some() {
             self.read.store(true, Ordering::Relaxed);
         }
@@ -320,7 +332,9 @@ impl Transaction {
         Ok(())
     }
 
-    async fn push(&mut self, staged: Staged) -> Result<Option<CypherReturn>> {
+    /// Stage an operation and record it: how many facts it staged (not counted
+    /// for a Cypher statement), and the rows its `RETURN` answers.
+    async fn push(&mut self, staged: Staged) -> Result<(usize, Option<CypherReturn>)> {
         self.settle().await?;
         // A stage can fail after the stager let go of its state (a dictionary
         // read of the index failing as it registers the operation's terms),
@@ -329,7 +343,7 @@ impl Transaction {
         self.stale = true;
         let pending = stage_one(&self.fluree, &mut self.stager, &staged, &self.context).await;
         self.stale = !self.stager.has_state();
-        let pending = pending?;
+        let (count, pending) = pending?;
         let rows = match pending {
             None => None,
             Some(PendingReturn::Rows(table)) => Some(table),
@@ -355,7 +369,7 @@ impl Transaction {
             staged,
         });
         self.next_id += 1;
-        Ok(rows)
+        Ok((count, rows))
     }
 
     /// Stage the recorded operations again if an interrupted call left the
@@ -391,9 +405,9 @@ impl Transaction {
                 Some(self.stager.governance().clone()),
             )
             .await?;
-            GraphDb::from_ledger_state(stager.state())
+            GraphDb::from_ledger_state(stager.read()?)
         } else {
-            GraphDb::from_ledger_state(self.stager.state())
+            GraphDb::from_ledger_state(self.stager.read()?)
         };
         self.fluree.resolve_and_attach_config(view).await
     }
@@ -407,8 +421,7 @@ impl Transaction {
     pub async fn touched(&mut self, of: impl Fn(&str) -> bool) -> Result<Vec<TouchedTriple>> {
         self.read.store(true, Ordering::Relaxed);
         self.settle().await?;
-        let namespaces = self.stager.state().snapshot.shared_namespaces();
-        touched_triples(self.stager.folded(), namespaces, of)
+        touched_triples(self.stager.folded(), self.stager.namespaces(), of)
     }
 
     /// Commit every staged operation as one commit. Commits nothing — and
@@ -540,7 +553,7 @@ async fn stage_one(
     stager: &mut SequentialStager,
     staged: &Staged,
     context: &StageContext,
-) -> Result<Option<PendingReturn>> {
+) -> Result<(usize, Option<PendingReturn>)> {
     match staged {
         Staged::Operation {
             operation,
@@ -551,8 +564,8 @@ async fn stage_one(
                 skolem_txn_id: skolem_txn_id.clone(),
                 ..TxnOpts::default()
             };
-            stager
-                .stage_with(true, |state, request| async move {
+            let count = stager
+                .stage_deferred(|state, request| async move {
                     let (stage, _, _) = fluree
                         .stage_plan(
                             &plan,
@@ -568,23 +581,22 @@ async fn stage_one(
                     Ok(stage)
                 })
                 .await?;
-            Ok(None)
+            Ok((count, None))
         }
         Staged::Cypher {
             query,
             params,
             skolem_txn_id,
-        } => {
-            stage_cypher(
-                fluree,
-                stager,
-                query,
-                params.as_ref(),
-                skolem_txn_id,
-                context,
-            )
-            .await
-        }
+        } => stage_cypher(
+            fluree,
+            stager,
+            query,
+            params.as_ref(),
+            skolem_txn_id,
+            context,
+        )
+        .await
+        .map(|pending| (0, pending)),
     }
 }
 
@@ -790,7 +802,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                layered_on(&txn.stager.state().dict_novelty, &base),
+                layered_on(&txn.stager.read().unwrap().dict_novelty, &base),
                 "staging copied the dictionary"
             );
         }

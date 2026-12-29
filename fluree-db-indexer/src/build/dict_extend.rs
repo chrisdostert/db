@@ -475,6 +475,12 @@ async fn extend_reverse_tree(
     target_leaf_bytes: usize,
 ) -> Result<UpdatedReverseTree> {
     let kind = ContentKind::DictBlob { dict };
+    // The merge walks one layer's leaves in key order.
+    let flat = super::dicts::flatten_reverse_tree(content_store, dict, existing).await?;
+    let (existing, flattened) = match &flat {
+        Some(flat) => (&flat.tree_refs, flat.replaced_cids.as_slice()),
+        None => (existing, &[][..]),
+    };
     let branch_bytes = content_store
         .get(&existing.branch)
         .await
@@ -540,7 +546,8 @@ async fn extend_reverse_tree(
         leaves: Vec::with_capacity(branch.leaves.len()),
         leaf_cids: Vec::with_capacity(branch.leaves.len()),
     };
-    let mut replaced_cids = vec![existing.branch.clone()];
+    let mut replaced_cids = flattened.to_vec();
+    replaced_cids.push(existing.branch.clone());
 
     if branch.leaves.is_empty() {
         while cursor.peek().is_some() {
@@ -644,6 +651,7 @@ async fn extend_reverse_tree(
         leaves: writer.leaves,
         key_scheme: scheme,
         raw_groups,
+        layer_starts: Vec::new(),
     };
     let branch_cid = content_store
         .put(kind, &new_branch.encode())
@@ -654,7 +662,7 @@ async fn extend_reverse_tree(
         ?dict,
         new_terms = terms.count,
         base_leaves = branch.leaves.len(),
-        rewritten = replaced_cids.len() - 1,
+        rewritten = replaced_cids.len() - 1 - flattened.len(),
         leaves = new_branch.leaves.len(),
         "reverse dictionary extended"
     );
@@ -904,7 +912,7 @@ mod tests {
             assert_eq!(leaf_entries.first().unwrap().0, leaf_entry.first_key);
             assert_eq!(leaf_entries.last().unwrap().0, leaf_entry.last_key);
             for (key, id) in &leaf_entries {
-                assert_eq!(branch.find_leaf(key), Some(i));
+                assert!(branch.find_leaves(key).any(|leaf| leaf == i));
                 assert_eq!(leaf.lookup(key), Some(*id));
             }
             sizes.push(bytes.len());
@@ -977,6 +985,87 @@ mod tests {
         assert!(updated.replaced_cids[1..]
             .iter()
             .all(|cid| !updated.tree_refs.leaves.contains(cid)));
+    }
+
+    /// A tree of several layers takes new keys as one of a single layer does,
+    /// and is one again; what it was written over is told, for collection.
+    #[tokio::test]
+    async fn new_keys_land_in_a_tree_of_several_layers() {
+        use fluree_db_binary_index::dict::builder::finalize_branch;
+        use fluree_db_binary_index::dict::incremental::update_reverse_tree;
+        use fluree_db_binary_index::dict::reverse_leaf::LeafFormat;
+        let cs = MemoryContentStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let kind = ContentKind::DictBlob {
+            dict: DictKind::StringReverse,
+        };
+        let base: Vec<(Vec<u8>, u64)> = (0..1200u32)
+            .step_by(2)
+            .map(|n| (key(n), u64::from(n)))
+            .collect();
+        let base_refs = upload_tree(&cs, &base).await;
+
+        // Keys all over it, too few to write every leaf again for.
+        let over: Vec<(Vec<u8>, u64)> = (1..1200u32)
+            .step_by(60)
+            .map(|n| (key(n), u64::from(n)))
+            .collect();
+        let entries: Vec<ReverseEntry> = over
+            .iter()
+            .map(|(key, id)| ReverseEntry {
+                key: key.clone(),
+                id: *id,
+            })
+            .collect();
+        let branch = DictBranch::decode(&cs.get(&base_refs.branch).await.unwrap()).unwrap();
+        let mut held = Vec::new();
+        for cid in &base_refs.leaves {
+            held.push(cs.get(cid).await.unwrap());
+        }
+        let layered = update_reverse_tree(&branch, &entries, LEAF, LeafFormat::Plain, &mut |i| {
+            Ok(held[i].to_vec())
+        })
+        .unwrap();
+        let mut addresses = std::collections::HashMap::new();
+        let mut leaves = base_refs.leaves.clone();
+        for leaf in &layered.new_leaves {
+            let cid = cs.put(kind, &leaf.bytes).await.unwrap();
+            addresses.insert(leaf.hash.clone(), cid.to_string());
+            leaves.push(cid);
+        }
+        let (branch, bytes, _) = finalize_branch(layered.branch, &addresses).unwrap();
+        assert_eq!(branch.layers().count(), 2);
+        let refs = DictTreeRefs {
+            branch: cs.put(kind, &bytes).await.unwrap(),
+            leaves,
+        };
+
+        let new: Vec<(u64, Vec<u8>)> = (303..321u32)
+            .step_by(2)
+            .map(|n| (5000 + u64::from(n), key(n)))
+            .collect();
+        let updated = extend_reverse_tree(
+            &cs,
+            DictKind::StringReverse,
+            &refs,
+            &terms(dir.path(), "strings.new", &new),
+            string_key,
+            LEAF,
+        )
+        .await
+        .unwrap();
+
+        let (entries, _) = read_tree(&cs, &updated.tree_refs).await;
+        let mut expected = [base, over].concat();
+        expected.extend(new.iter().map(|(id, k)| (k.clone(), *id)));
+        expected.sort();
+        assert_eq!(entries, expected);
+        let replaced = |cid: &ContentId| updated.replaced_cids.contains(cid);
+        assert!(replaced(&refs.branch));
+        assert!(refs
+            .leaves
+            .iter()
+            .all(|cid| replaced(cid) != updated.tree_refs.leaves.contains(cid)));
     }
 
     /// A subject tree's rewritten leaves come out front-coded; the leaves no

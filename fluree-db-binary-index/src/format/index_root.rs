@@ -24,7 +24,7 @@ use super::wire_helpers::{
     write_class_store_refs, write_dict_pack_refs, write_dict_tree_refs, write_stats_store_refs,
     write_str, write_string_array, write_term_dict_refs, BinaryGarbageRef, BinaryPrevIndexRef,
     ClassStoreRefs, DictRefs, FulltextArenaRef, GraphArenaRefs, NumBigArenaRef, NumBigChunkRef,
-    SpatialArenaRef, StatsStoreRefs, TermDictRefs, VectorDictRef,
+    StatsStoreRefs, TermDictRefs, VectorDictRef,
 };
 use fluree_db_core::index_schema::IndexSchema;
 use fluree_db_core::index_stats::{ClassPlacement, IndexStats};
@@ -67,8 +67,8 @@ pub enum DictFamily {
     VectorArena = 3,
     /// NumBig arena (per-predicate)
     NumBigArena = 4,
-    /// Spatial arena (per-predicate)
-    SpatialArena = 5,
+    /// Map cells, whose key is no dictionary's
+    MapCell = 5,
     /// Triple-term dictionary (ledger-global, partitioned by inner predicate)
     TermDict = 6,
 }
@@ -81,7 +81,7 @@ impl DictFamily {
             2 => Some(Self::JsonArena),
             3 => Some(Self::VectorArena),
             4 => Some(Self::NumBigArena),
-            5 => Some(Self::SpatialArena),
+            5 => Some(Self::MapCell),
             6 => Some(Self::TermDict),
             _ => None,
         }
@@ -205,11 +205,11 @@ pub const ROOT_V6_VERSION: u8 = 2;
 
 /// The v5 (`next`) root format, `next`'s one version bump over `main`: inline
 /// `xsd:decimal` encoding, the triple-term dictionary, the pooled tree, the
-/// compressed body, graph-carrying history, 32-bit graph ids and 64-bit list
-/// places all ride on it. Every root this build writes is v5, and `main`
+/// compressed body, graph-carrying history, 32-bit graph ids, 64-bit list
+/// places and the map order all ride on it. Every root this build writes is v5, and `main`
 /// refuses v5 outright rather than misreading it. The decimal policy is an
 /// extended flag, so an arena-only ledger stays arena-only until a reindex.
-pub const ROOT_V6_VERSION_V5: u8 = 4;
+pub const ROOT_V6_VERSION_V5: u8 = 5;
 
 /// Whether `bytes` is a root of the format this build writes.
 ///
@@ -694,10 +694,10 @@ impl IndexRoot {
                 DictFamily::NumBigArena,
             ),
             (
-                OType::SPATIAL_COMPLEX.as_u16(),
-                DecodeKind::SpatialArena,
+                OType::MAP_CELL.as_u16(),
+                DecodeKind::MapCell,
                 None,
-                DictFamily::SpatialArena,
+                DictFamily::MapCell,
             ),
             (
                 OType::TRIPLE_TERM.as_u16(),
@@ -805,6 +805,14 @@ impl IndexRoot {
     /// Root ends with `import_ordered_string_ids`.
     const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
 
+    /// The registry this root's rows were typed with.
+    pub fn o_type_registry(&self) -> fluree_db_core::o_type_registry::OTypeRegistry {
+        let reserved = fluree_db_core::DatatypeDictId::RESERVED_COUNT as usize;
+        fluree_db_core::o_type_registry::OTypeRegistry::new(
+            self.datatype_iris.get(reserved..).unwrap_or(&[]),
+        )
+    }
+
     /// How many string ids, from 0, are in the UTF-8 byte order of their
     /// strings.
     pub fn ordered_string_ids(&self) -> u32 {
@@ -865,7 +873,6 @@ impl IndexRoot {
             && self.graph_arenas.iter().all(|ga| {
                 ga.numbig.is_sorted_by_key(|nb| nb.p_id)
                     && ga.vectors.is_sorted_by_key(|v| v.p_id)
-                    && ga.spatial.is_sorted_by_key(|s| s.p_id)
                     && ga.fulltext.is_sorted_by_key(|f| (f.p_id, f.lang_id))
             })
             && self
@@ -898,7 +905,6 @@ impl IndexRoot {
         for ga in &mut self.graph_arenas {
             ga.numbig.sort_by_key(|nb| nb.p_id);
             ga.vectors.sort_by_key(|v| v.p_id);
-            ga.spatial.sort_by_key(|s| s.p_id);
             ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
         }
         self.default_graph_orders
@@ -1725,7 +1731,7 @@ impl IndexRoot {
     /// Returns CIDs that the root references inline — without reading any
     /// branch manifests from storage. Specifically:
     /// - Dict pack + dict tree CIDs (forward + reverse).
-    /// - Per-graph arena CIDs (numbig, vectors, spatial, fulltext).
+    /// - Per-graph arena CIDs (numbig, vectors, fulltext).
     /// - Default-graph inline leaf CIDs and their sidecar CIDs.
     /// - Named-graph **branch** CIDs (the leaves they route to are NOT included).
     /// - A legacy annotation arena's two **branch** CIDs (the leaves behind
@@ -1789,7 +1795,7 @@ impl IndexRoot {
             ids.extend(tree.leaves.iter().cloned());
         }
 
-        // Per-graph arenas (numbig, vectors, spatial, fulltext)
+        // Per-graph arenas (numbig, vectors, fulltext)
         for ga in &self.graph_arenas {
             for nb in &ga.numbig {
                 ids.extend(nb.cids().cloned());
@@ -1798,14 +1804,8 @@ impl IndexRoot {
                 ids.push(vdr.manifest.clone());
                 ids.extend(vdr.shards.iter().cloned());
             }
-            for sar in &ga.spatial {
-                ids.push(sar.root_cid.clone());
-                ids.push(sar.manifest.clone());
-                ids.push(sar.arena.clone());
-                ids.extend(sar.leaflets.iter().cloned());
-            }
             for ftr in &ga.fulltext {
-                ids.push(ftr.arena_cid.clone());
+                ids.push(ftr.segment_cid.clone());
             }
         }
 
@@ -1887,24 +1887,15 @@ fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs, wide: bool) {
             write_cid(buf, shard_cid);
         }
     }
-    // spatial
-    buf.extend_from_slice(&(ga.spatial.len() as u16).to_le_bytes());
-    for sar in &ga.spatial {
-        buf.extend_from_slice(&sar.p_id.to_le_bytes());
-        write_cid(buf, &sar.root_cid);
-        write_cid(buf, &sar.manifest);
-        write_cid(buf, &sar.arena);
-        buf.extend_from_slice(&(sar.leaflets.len() as u16).to_le_bytes());
-        for leaf_cid in &sar.leaflets {
-            write_cid(buf, leaf_cid);
-        }
+    if !wide {
+        buf.extend_from_slice(&0u16.to_le_bytes()); // `main`'s spatial stores
     }
     // fulltext (v6 v2: adds lang_id per entry, sorted by (p_id, lang_id))
     buf.extend_from_slice(&(ga.fulltext.len() as u16).to_le_bytes());
     for ftr in &ga.fulltext {
         buf.extend_from_slice(&ftr.p_id.to_le_bytes());
         buf.extend_from_slice(&ftr.lang_id.to_le_bytes());
-        write_cid(buf, &ftr.arena_cid);
+        write_cid(buf, &ftr.segment_cid);
     }
 }
 
@@ -1958,26 +1949,9 @@ fn read_graph_arenas_v5(data: &[u8], pos: &mut usize, wide: bool) -> io::Result<
             shards,
         });
     }
-    // spatial
-    let sp_count = read_u16_at(data, pos)? as usize;
-    let mut spatial = Vec::with_capacity(sp_count);
-    for _ in 0..sp_count {
-        let p_id = read_u32_at(data, pos)?;
-        let root_cid = read_cid(data, pos)?;
-        let manifest = read_cid(data, pos)?;
-        let arena = read_cid(data, pos)?;
-        let leaf_count = read_u16_at(data, pos)? as usize;
-        let mut leaflets = Vec::with_capacity(leaf_count);
-        for _ in 0..leaf_count {
-            leaflets.push(read_cid(data, pos)?);
-        }
-        spatial.push(SpatialArenaRef {
-            p_id,
-            root_cid,
-            manifest,
-            arena,
-            leaflets,
-        });
+    // `main`'s spatial stores: the map order replaced them.
+    if !wide && read_u16_at(data, pos)? != 0 {
+        return Err(io_err("root v6: a spatial store of `main`: reindex"));
     }
     // fulltext (v6 v2: includes lang_id)
     let ft_count = read_u16_at(data, pos)? as usize;
@@ -1985,18 +1959,17 @@ fn read_graph_arenas_v5(data: &[u8], pos: &mut usize, wide: bool) -> io::Result<
     for _ in 0..ft_count {
         let p_id = read_u32_at(data, pos)?;
         let lang_id = read_u16_at(data, pos)?;
-        let arena_cid = read_cid(data, pos)?;
+        let segment_cid = read_cid(data, pos)?;
         fulltext.push(FulltextArenaRef {
             p_id,
             lang_id,
-            arena_cid,
+            segment_cid,
         });
     }
     Ok(GraphArenaRefs {
         g_id,
         numbig,
         vectors,
-        spatial,
         fulltext,
     })
 }
@@ -3005,7 +2978,7 @@ mod tests {
         let fulltext = |p_id, lang_id| FulltextArenaRef {
             p_id,
             lang_id,
-            arena_cid: cid(&format!("ft-{p_id}-{lang_id}")),
+            segment_cid: cid(&format!("ft-{p_id}-{lang_id}")),
         };
         let numbig = |p_id| NumBigArenaRef {
             p_id,
@@ -3022,7 +2995,6 @@ mod tests {
                 g_id,
                 numbig: vec![numbig(9), numbig(4)],
                 vectors: Vec::new(),
-                spatial: Vec::new(),
                 fulltext: vec![fulltext(5, 2), fulltext(5, 1), fulltext(3, 9)],
             })
             .collect();

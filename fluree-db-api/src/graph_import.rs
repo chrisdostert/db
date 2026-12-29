@@ -7,7 +7,7 @@
 //! - its dictionaries extend the ledger's: a term the ledger already holds
 //!   keeps its id, and new ones are numbered above the watermarks;
 //! - its index is spliced into the ledger's published root rather than
-//!   replacing it. The new graph's four orders are built in bulk; the
+//!   replacing it. The new graph's orders are built in bulk; the
 //!   import's commit metadata, a handful of rows per commit, goes through
 //!   the incremental indexer into the ledger's txn-meta graph.
 //!
@@ -489,11 +489,11 @@ pub(crate) async fn splice_graph_into_index(
         delta_commit_size: graph.total_commit_size,
         delta_asserts: graph.total_asserts,
         delta_retracts: 0,
-        base_vector_counts: HashMap::new(),
         base_numbig_counts: HashMap::new(),
         fulltext_string_bytes: HashMap::new(),
         new_terms: graph.new_terms,
         term_watermarks: graph.term_watermarks,
+        shapes: Default::default(),
         purged_graphs: Vec::new(),
         purged_cids: Vec::new(),
     };

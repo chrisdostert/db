@@ -126,6 +126,10 @@ struct MaterializedSubquery {
     /// All subquery result rows (projected to the subquery SELECT list).
     rows: Vec<Vec<Binding>>,
     _memory: fluree_db_core::MemoryCharge,
+    /// The correlation variables `rows` is indexed by: the join keys, and each
+    /// reconciled one that every row binds (a computed value,
+    /// `(LCASE(?name) AS ?key)`), known once the rows are.
+    keys: Vec<VarId>,
     /// Correlation-variable values -> indices into `rows`. An empty key vector
     /// (no correlation) maps every row under a single bucket (broadcast).
     index: IndexMap<Vec<GroupKeyOwned>, Vec<usize>>,
@@ -743,14 +747,19 @@ impl SubqueryOperator {
         let parent = self.parent_batch.as_ref().unwrap();
         // Only actual Unbound values are wildcards. Poisoned also normalizes
         // to Absent but must retain the existing blocking semantics.
+        let mat = self.materialized.as_ref().unwrap();
         let mut unbound = Vec::new();
-        let key: Vec<_> = self
-            .join_keys
+        let key: Vec<_> = mat
+            .keys
             .iter()
             .enumerate()
             .map(|(col, v)| {
                 let binding = parent.get(self.parent_row, *v);
-                if binding.is_none_or(|b| matches!(b, Binding::Unbound)) {
+                // A reconciled one is compatible with a poisoned one, too.
+                if binding.is_none_or(|b| {
+                    matches!(b, Binding::Unbound)
+                        || (matches!(b, Binding::Poisoned) && col >= self.join_keys.len())
+                }) {
                     unbound.push(col);
                 }
                 let (dicts, gv) = EqualityNorm::parts(&self.norm);
@@ -761,10 +770,7 @@ impl SubqueryOperator {
             })
             .try_collect_vec()?;
         Ok(if unbound.is_empty() {
-            self.materialized
-                .as_ref()
-                .unwrap()
-                .index
+            mat.index
                 .get_index_of(&key)
                 .map_or(MatchCursor::Done, |bucket| MatchCursor::Exact {
                     bucket,
@@ -903,6 +909,7 @@ impl SubqueryOperator {
             crate::analyze::adopt(self.build_inner_plan(Box::new(EmptyOperator::new()))?, 0);
         let mut mat = MaterializedSubquery {
             rows: Vec::new(),
+            keys: self.join_keys.clone(),
             index: IndexMap::new(),
             _memory: ctx.memory_charge(),
         };
@@ -942,6 +949,14 @@ impl SubqueryOperator {
         // Keep the original phase separation: inner join/aggregate state is
         // released before allocating the reusable result's index. Building it
         // during the drain would unnecessarily overlap both memory peaks.
+        mat.keys.extend(self.reconcile_vars.iter().filter(|v| {
+            let col = self.select_index.get(v);
+            col.is_some_and(|&col| {
+                mat.rows
+                    .iter()
+                    .all(|row| !matches!(row[col], Binding::Unbound | Binding::Poisoned))
+            })
+        }));
         let mut index_bytes = 0usize;
         for (i, row) in mat.rows.iter().enumerate() {
             if i % SUBQUERY_BATCH_SIZE == 0 {
@@ -949,8 +964,8 @@ impl SubqueryOperator {
                 index_bytes = 0;
             }
             let (dicts, gv) = EqualityNorm::parts(&self.norm);
-            let key: Vec<_> = self
-                .join_keys
+            let key: Vec<_> = mat
+                .keys
                 .iter()
                 .map(|v| {
                     self.select_index
@@ -966,7 +981,7 @@ impl SubqueryOperator {
                     * (std::mem::size_of::<Vec<GroupKeyOwned>>()
                         + std::mem::size_of::<Vec<usize>>()
                         + 3 * std::mem::size_of::<usize>())
-                    + self.join_keys.len() * std::mem::size_of::<GroupKeyOwned>();
+                    + mat.keys.len() * std::mem::size_of::<GroupKeyOwned>();
                 Vec::new()
             });
             index_bytes += 2 * std::mem::size_of::<usize>();
@@ -1001,6 +1016,15 @@ impl SubqueryOperator {
     /// Preserve the scope and the complete modifier tail in every execution
     /// mode. Streaming does not push an outer seed or LIMIT through this tree.
     fn build_inner_plan(&self, seed: BoxedOperator) -> Result<BoxedOperator> {
+        // Alone, with no row of the parent to seed it.
+        if self.join_mode || self.join_keys.is_empty() {
+            if let Some(counted) = crate::execute::operator_tree::instances_by_class_operator(
+                &self.subquery,
+                &self.planning,
+            ) {
+                return Ok(counted);
+            }
+        }
         let where_op = build_where_operators_seeded(
             Some(seed),
             &self.subquery.patterns,
@@ -1176,6 +1200,7 @@ mod tests {
         op.reconcile_vars.clear();
         op.materialized = Some(MaterializedSubquery {
             rows: rows.clone(),
+            keys: op.join_keys.clone(),
             _memory: ctx.memory_charge(),
             index,
         });
@@ -1356,6 +1381,7 @@ mod tests {
             );
             op.materialized = Some(MaterializedSubquery {
                 rows,
+                keys: op.join_keys.clone(),
                 index,
                 _memory: ctx.memory_charge(),
             });

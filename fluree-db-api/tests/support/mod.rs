@@ -203,15 +203,18 @@ pub async fn decode_annotations_for_subject(
         .into_iter()
         .filter(|f| f.op)
         .filter_map(|f| match f.o {
-            FlakeValue::TripleTerm(term) if term.s == subject_sid => Some(EdgeKey {
-                g: g.clone(),
-                s: term.s,
-                p: term.p,
-                o: term.o,
-                dt: term.dt,
-                lang: term.lang,
-                list_i: None,
-            }),
+            FlakeValue::TripleTerm(term) if term.s == subject_sid => {
+                let term = Arc::unwrap_or_clone(term);
+                Some(EdgeKey {
+                    g: g.clone(),
+                    s: term.s,
+                    p: term.p,
+                    o: term.o,
+                    dt: term.dt,
+                    lang: term.lang,
+                    list_i: None,
+                })
+            }
             _ => None,
         })
         .collect()

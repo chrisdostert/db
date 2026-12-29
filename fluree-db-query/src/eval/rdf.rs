@@ -544,7 +544,7 @@ fn triple_term_arg<R: RowAccess>(
         Some(ComparableValue::TypedLiteral {
             val: fluree_db_core::FlakeValue::TripleTerm(t),
             ..
-        }) => Some(*t),
+        }) => Some(Arc::unwrap_or_clone(t)),
         _ => None,
     })
 }
@@ -796,7 +796,7 @@ pub(crate) fn triple_binding<R: RowAccess>(
     };
     let term = fluree_db_core::TripleTermValue { s, p, o, dt, lang };
     Ok(Some(Binding::Lit {
-        val: fluree_db_core::FlakeValue::TripleTerm(Box::new(term)),
+        val: fluree_db_core::FlakeValue::TripleTerm(Arc::new(term)),
         dtc: fluree_db_core::DatatypeConstraint::Explicit(
             fluree_db_core::triple_term_datatype_sid().clone(),
         ),

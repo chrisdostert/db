@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::format::run_record::LIST_INDEX_NONE;
+#[cfg(not(target_arch = "wasm32"))]
+use fluree_db_core::blocked::blocked_on;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::ns_encoding::{canonical_split, NsSplitMode};
@@ -28,6 +30,8 @@ use fluree_db_core::{GraphId, NO_ARENA_GRAPH};
 use fluree_vocab::{geo_names, jsonld_names, namespaces, rdf_names, xsd_names};
 use parking_lot::RwLock;
 
+use crate::arena::fulltext::FulltextArena;
+use crate::arena::segment::Segment;
 use crate::dict::forward_pack::{KIND_STRING_FWD, KIND_SUBJECT_FWD};
 use crate::dict::global_dict::{LanguageTagDict, PredicateDict};
 use crate::dict::pack_reader::ForwardPackReader;
@@ -42,6 +46,10 @@ use crate::read::written::WrittenObjects;
 use super::leaflet_cache::LeafletCache;
 
 const HOT_REMOTE_LEAF_PROMOTION_TOUCHES: usize = 2;
+/// How many leaves [`BinaryIndexStore::fetch_ahead`] fetches at once: each is
+/// held whole, some megabytes, until it is written to the disk cache.
+#[cfg(not(target_arch = "wasm32"))]
+const FETCHED_AHEAD: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const CAS_HELPER_RUNTIME_THREADS: usize = 2;
 
@@ -152,7 +160,7 @@ where
     std::thread::Builder::new()
         .name("fluree-cas-helper-bridge".into())
         .spawn(move || {
-            let result = shared_cas_helper_runtime().and_then(|rt| rt.block_on(fut));
+            let result = shared_cas_helper_runtime().and_then(|rt| blocked_on(|| rt.block_on(fut)));
             let _ = tx.send(result);
         })
         .map_err(|e| io::Error::other(format!("failed to spawn CAS helper bridge: {e}")))?;
@@ -179,6 +187,9 @@ where
 /// re-injects the fetch onto the outer runtime with no `block_in_place`; on a
 /// small (e.g. 2-worker) runtime every worker can then park in `recv` with no
 /// thread left to drive the reactor, so the fetch never completes — a hard wedge.
+///
+/// The future is polled as one its thread is [`blocked_on`], so it waits for
+/// nothing held by a task this very wait keeps from being polled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_sync_on_runtime<T, Fut>(fut: Fut) -> io::Result<T>
 where
@@ -190,7 +201,7 @@ where
             tokio::runtime::RuntimeFlavor::MultiThread => {
                 // Safe on multithread runtimes: allow blocking in-place while we
                 // drive the async future to completion.
-                tokio::task::block_in_place(|| handle.block_on(fut))
+                tokio::task::block_in_place(|| blocked_on(|| handle.block_on(fut)))
             }
             tokio::runtime::RuntimeFlavor::CurrentThread => {
                 // Avoid deadlock:
@@ -210,7 +221,8 @@ where
             // No runtime context available (for example a Rayon worker). Use the
             // process-wide runtime so pooled async-client connections keep their
             // dispatch tasks on a runtime that is not dropped after each fetch.
-            shared_cas_helper_runtime()?.block_on(fut)
+            let helper = shared_cas_helper_runtime()?;
+            blocked_on(|| helper.block_on(fut))
         }
     }
 }
@@ -327,11 +339,10 @@ struct GraphIndex {
     order_cids: HashMap<RunSortOrder, ContentId>,
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
-    spatial: HashMap<u32, Arc<dyn crate::wasm_compat::SpatialIndexProvider>>,
     /// Fulltext arenas keyed by `(p_id, lang_id)` — one arena per language
     /// on each property. `@fulltext`-datatype and configured-English content
     /// both resolve to the dict-assigned id for `"en"` and share a bucket.
-    fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
+    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
 }
 
 impl GraphIndex {
@@ -341,7 +352,6 @@ impl GraphIndex {
             order_cids: HashMap::new(),
             numbig: HashMap::new(),
             vectors: HashMap::new(),
-            spatial: HashMap::new(),
             fulltext: HashMap::new(),
         }
     }
@@ -367,7 +377,7 @@ impl GraphIndex {
 static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A store error as the `io::Error` the sync read path speaks.
-fn storage_io_error(e: fluree_db_core::Error) -> io::Error {
+pub(crate) fn storage_io_error(e: fluree_db_core::Error) -> io::Error {
     match e {
         fluree_db_core::Error::NotFound(msg) => io::Error::new(io::ErrorKind::NotFound, msg),
         other => io::Error::other(other.to_string()),
@@ -711,9 +721,13 @@ impl BinaryIndexStore {
         let phase = Instant::now();
 
         // ── Per-graph specialty arenas ───────────────────────────────
-        let mut per_graph_arenas =
-            load_per_graph_arenas(Arc::clone(&cs), &root.graph_arenas, leaflet_cache.as_ref())
-                .await?;
+        let mut per_graph_arenas = load_per_graph_arenas(
+            Arc::clone(&cs),
+            &root.graph_arenas,
+            leaflet_cache.as_ref(),
+            prev,
+        )
+        .await?;
 
         let arenas_us = phase.elapsed().as_micros() as u64;
         let phase = Instant::now();
@@ -860,7 +874,6 @@ impl BinaryIndexStore {
             let gi = graph_indexes.entry(g_id).or_insert_with(GraphIndex::empty);
             gi.numbig = arenas.numbig;
             gi.vectors = arenas.vectors;
-            gi.spatial = arenas.spatial;
             gi.fulltext = arenas.fulltext;
         }
 
@@ -1294,7 +1307,7 @@ impl BinaryIndexStore {
     pub fn pooled_order_for(order: RunSortOrder) -> RunSortOrder {
         match order.base() {
             RunSortOrder::Spot | RunSortOrder::Psot => RunSortOrder::Gspo,
-            base => base.pooled(),
+            _ => order.pooled(),
         }
     }
 
@@ -1376,6 +1389,77 @@ impl BinaryIndexStore {
             leaves = warmed,
             "leaf range prefetch complete"
         );
+    }
+
+    /// Fetch, side by side, the leaves that reading each of `ranges` of
+    /// `order` touches and this machine does not hold, so that many small
+    /// reads one after another do not each wait for storage. For a reader
+    /// that knows what it will read; blocks until they are here. A leaf it
+    /// could not fetch, its read fetches.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn fetch_ahead(
+        &self,
+        g_id: GraphId,
+        order: RunSortOrder,
+        ranges: impl IntoIterator<
+            Item = (
+                crate::format::run_record_v2::RunRecordV2,
+                crate::format::run_record_v2::RunRecordV2,
+            ),
+        >,
+    ) {
+        #[cfg(feature = "residency")]
+        if self.residency_mode() {
+            return;
+        }
+        let (Some(cs), Some(branch)) = (self.cas.as_ref(), self.dedicated_branch(g_id, order))
+        else {
+            return;
+        };
+        let cmp = crate::format::run_record_v2::cmp_v2_for_order(order);
+        let leaves: std::collections::BTreeSet<usize> = ranges
+            .into_iter()
+            .flat_map(|(least, most)| branch.find_leaves_in_range(&least, &most, cmp))
+            .collect();
+        let held = |cid: &ContentId| {
+            let leaf_id = xxhash_rust::xxh3::xxh3_128(cid.to_bytes().as_ref());
+            let cache = self.leaflet_cache.as_ref();
+            cache.is_some_and(|cache| cache.get_leaf_bytes(leaf_id).is_some())
+        };
+        let wanted: Vec<ContentId> = leaves
+            .into_iter()
+            .map(|at| &branch.leaves[at].leaf_cid)
+            .filter(|cid| !held(cid))
+            .cloned()
+            .collect();
+        // One alone, its read fetches as soon.
+        if wanted.len() < 2 {
+            return;
+        }
+        let cs = Arc::clone(cs);
+        let fetched = run_sync_on_runtime(async move {
+            let budget = Arc::new(tokio::sync::Semaphore::new(FETCHED_AHEAD));
+            prefetch_all(&cs, wanted, &budget, "leaf read ahead").await;
+            Ok(())
+        });
+        if let Err(error) = fetched {
+            tracing::debug!(%error, "leaves not read ahead");
+        }
+    }
+
+    /// No thread to block: a miss is fetched and the read retried.
+    #[cfg(target_arch = "wasm32")]
+    pub fn fetch_ahead(
+        &self,
+        _: GraphId,
+        _: RunSortOrder,
+        _: impl IntoIterator<
+            Item = (
+                crate::format::run_record_v2::RunRecordV2,
+                crate::format::run_record_v2::RunRecordV2,
+            ),
+        >,
+    ) {
     }
 
     /// Residency mode: the reverse-dict leaves that overlay translation of
@@ -2229,8 +2313,8 @@ impl BinaryIndexStore {
                 let f64_vec: Vec<f64> = vs.as_f32().iter().map(|&x| x as f64).collect();
                 Ok(FlakeValue::Vector(f64_vec.into()))
             }
-            DecodeKind::SpatialArena => Err(io::Error::other(
-                "spatial arena decode not yet implemented in V6",
+            DecodeKind::MapCell => Err(io::Error::other(
+                "a map cell is no value: its fact holds the geometry",
             )),
             DecodeKind::TripleTermDict => self.decode_triple_term(o_key),
         }
@@ -3295,7 +3379,6 @@ impl BinaryIndexStore {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             })
         });
@@ -3413,7 +3496,7 @@ impl BinaryIndexStore {
                 )
             })?;
         let lang = self.resolve_lang_tag(o_type).map(str::to_string);
-        Ok(FlakeValue::TripleTerm(Box::new(
+        Ok(FlakeValue::TripleTerm(Arc::new(
             fluree_db_core::TripleTermValue {
                 s: Sid::new(ns, suffix),
                 p,
@@ -3784,12 +3867,7 @@ impl BinaryIndexStore {
         for range in tree.key_rules().prefix_ranges(prefix.as_bytes()) {
             // An open range ends just past the tree's last key.
             let end = range.end.unwrap_or_else(|| {
-                let mut end = tree
-                    .branch()
-                    .leaves
-                    .last()
-                    .map(|leaf| leaf.last_key.clone())
-                    .unwrap_or_default();
+                let mut end = tree.branch().last_key().unwrap_or_default().to_vec();
                 end.push(0);
                 end
             });
@@ -3894,35 +3972,31 @@ impl BinaryIndexStore {
         &self.dicts.namespaces
     }
 
+    /// Whether the index has a map to search: the map order, which all but
+    /// `main`'s format have, and a geometry in it. Before its first, novelty's
+    /// have a datatype it cannot name, and are read as written.
+    pub fn has_map(&self) -> bool {
+        let wkt = Sid::new(
+            fluree_vocab::namespaces::OGC_GEO,
+            fluree_vocab::geo_names::WKT_LITERAL,
+        );
+        self.num_big_typing() == fluree_db_core::NumBigTyping::Declared
+            && self.find_dt_id(&wkt).is_some()
+    }
+
     /// Access the o_type table.
     pub fn o_type_table(&self) -> &[OTypeTableEntry] {
         &self.o_type_table
-    }
-
-    /// Spatial provider map for query context configuration.
-    pub fn spatial_provider_map(
-        &self,
-    ) -> HashMap<String, Arc<dyn crate::wasm_compat::SpatialIndexProvider>> {
-        let mut map = HashMap::new();
-        for (g_id, gi) in &self.graph_indexes {
-            for (p_id, provider) in &gi.spatial {
-                let key = format!("{g_id}:{p_id}");
-                map.insert(key, Arc::clone(provider));
-            }
-        }
-        map
     }
 
     /// Fulltext provider map for query context configuration.
     ///
     /// Returns a map keyed by `(g_id, p_id, lang_id)` triple, matching the
     /// `ContextConfig::fulltext_providers` expected type. Each arena is a
-    /// language-specific BoW bucket — `@fulltext`-datatype and configured
+    /// language's bucket — `@fulltext`-datatype and configured
     /// English content share the same bucket under `"en"`'s dict-assigned
     /// lang_id.
-    pub fn fulltext_provider_map(
-        &self,
-    ) -> HashMap<(GraphId, u32, u16), Arc<crate::arena::fulltext::FulltextArena>> {
+    pub fn fulltext_provider_map(&self) -> HashMap<(GraphId, u32, u16), Arc<FulltextArena>> {
         let mut map = HashMap::new();
         for (g_id, gi) in &self.graph_indexes {
             for (&(p_id, lang_id), arena) in &gi.fulltext {
@@ -3939,7 +4013,7 @@ impl BinaryIndexStore {
         g_id: GraphId,
         p_id: u32,
         lang_id: u16,
-    ) -> Option<&Arc<crate::arena::fulltext::FulltextArena>> {
+    ) -> Option<&Arc<FulltextArena>> {
         self.graph_indexes
             .get(&g_id)?
             .fulltext
@@ -4814,7 +4888,7 @@ impl TermView {
         Some(
             dn.terms
                 .resolve(index)
-                .map(|term| FlakeValue::TripleTerm(Box::new(term.clone())))
+                .map(|term| FlakeValue::TripleTerm(Arc::new(term.clone())))
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
@@ -5483,12 +5557,11 @@ async fn build_dictionary_set(
 struct LoadedArenas {
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
-    spatial: HashMap<u32, Arc<dyn crate::wasm_compat::SpatialIndexProvider>>,
     /// Keyed by `(p_id, lang_id)` — one bucket per language on each property.
-    fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
+    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
 }
 
-/// Full-text arenas fetched at once by a load.
+/// Full-text segments opened at once by a load.
 const FULLTEXT_FETCH_WIDTH: usize = 64;
 
 /// Load per-graph specialty arenas from GraphArenaRefs.
@@ -5496,8 +5569,15 @@ async fn load_per_graph_arenas(
     cs: Arc<dyn ContentStore>,
     graph_arenas: &[crate::format::wire_helpers::GraphArenaRefs],
     leaflet_cache: Option<&Arc<LeafletCache>>,
+    prev: Option<&BinaryIndexStore>,
 ) -> io::Result<HashMap<GraphId, LoadedArenas>> {
     let mut result = HashMap::new();
+    // What reads its pages on demand keeps them here.
+    let pages = || {
+        leaflet_cache
+            .cloned()
+            .unwrap_or_else(|| Arc::new(LeafletCache::with_max_mb(64)))
+    };
 
     for ga in graph_arenas {
         let mut numbig = HashMap::new();
@@ -5566,80 +5646,53 @@ async fn load_per_graph_arenas(
 
             // LazyVectorArena needs a LeafletCache for shard caching and
             // an optional ContentStore for remote shard fetching.
-            let shard_cache = leaflet_cache
-                .cloned()
-                .unwrap_or_else(|| Arc::new(LeafletCache::with_max_mb(64)));
             let arena = crate::arena::vector::LazyVectorArena::new(
                 manifest,
                 shard_sources,
-                shard_cache,
+                pages(),
                 Some(Arc::clone(&cs)),
             );
             vectors.insert(entry.p_id, arena);
         }
 
-        // Spatial and fulltext arenas.
-        #[allow(unused_mut)]
-        let mut spatial = HashMap::new();
-        // Spatial search is unsupported on wasm32 (s2 geometry stack is
-        // native-only); the provider map stays empty. SEAM(wasm).
-        #[cfg(not(target_arch = "wasm32"))]
-        for sp_ref in &ga.spatial {
-            let root_bytes = cs.get(&sp_ref.root_cid).await.map_err(storage_io_error)?;
-            let spatial_root: fluree_db_spatial::SpatialIndexRoot =
-                serde_json::from_slice(&root_bytes).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("spatial root: {e}"))
-                })?;
-
-            // Pre-fetch all spatial blobs, keyed by digest_hex.
-            let mut blob_cache: HashMap<String, Vec<u8>> = HashMap::new();
-            for cid in [&sp_ref.manifest, &sp_ref.arena]
-                .into_iter()
-                .chain(sp_ref.leaflets.iter())
-            {
-                let bytes = cs.get(cid).await.map_err(storage_io_error)?;
-                blob_cache.insert(cid.address_digest(), bytes.into_vec());
-            }
-            let blob_cache = Arc::new(blob_cache);
-
-            let snapshot =
-                fluree_db_spatial::SpatialIndexSnapshot::load_from_cas(spatial_root, move |hash| {
-                    blob_cache.get(hash).cloned().ok_or_else(|| {
-                        fluree_db_spatial::SpatialError::ChunkNotFound(hash.to_string())
-                    })
-                })
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("spatial snapshot load: {e}"),
-                    )
-                })?;
-            let provider: Arc<dyn crate::wasm_compat::SpatialIndexProvider> =
-                Arc::new(fluree_db_spatial::EmbeddedSpatialProvider::new(snapshot));
-            spatial.insert(sp_ref.p_id, provider);
-        }
-
-        // One arena per property and language: a ledger of text in many
-        // languages has hundreds, each small, so they are fetched at once.
+        // An arena per property and language, each of segments: a ledger of
+        // text in many languages has hundreds, so they are opened at once,
+        // and those the previous store has open are carried over.
         let fulltext = {
             use futures::stream::{StreamExt, TryStreamExt};
-            let fetches: Vec<_> = ga
+            let held = prev.and_then(|p| p.graph_indexes.get(&ga.g_id));
+            let pages = pages();
+            let opened: Vec<_> = ga
                 .fulltext
                 .iter()
-                .map(|ft_ref| {
-                    let cs = Arc::clone(&cs);
-                    let (key, cid) = ((ft_ref.p_id, ft_ref.lang_id), ft_ref.arena_cid.clone());
+                .map(|of| {
+                    let key = (of.p_id, of.lang_id);
+                    let held = held
+                        .and_then(|gi| gi.fulltext.get(&key))
+                        .and_then(|arena| {
+                            arena.segments().iter().find(|(c, _)| *c == of.segment_cid)
+                        })
+                        .map(|(_, segment)| Arc::clone(segment));
+                    let (cs, cid, pages) = (cs.clone(), of.segment_cid.clone(), pages.clone());
                     async move {
-                        let bytes = cs.get(&cid).await.map_err(storage_io_error)?;
-                        let arena = crate::arena::fulltext::FulltextArena::decode(&bytes)?;
-                        Ok::<_, io::Error>((key, Arc::new(arena)))
+                        let segment = match held {
+                            Some(segment) => segment,
+                            None => Arc::new(Segment::open(cs, &cid, pages).await?),
+                        };
+                        Ok::<_, io::Error>((key, (cid, segment)))
                     }
                 })
                 .collect();
-            futures::stream::iter(fetches)
-                .buffer_unordered(FULLTEXT_FETCH_WIDTH)
-                .try_collect::<HashMap<_, _>>()
-                .await?
+            let opened: Vec<_> = futures::stream::iter(opened)
+                .buffered(FULLTEXT_FETCH_WIDTH)
+                .try_collect()
+                .await?;
+            let mut arenas: HashMap<_, Vec<_>> = HashMap::new();
+            for (key, segment) in opened {
+                arenas.entry(key).or_default().push(segment);
+            }
+            let arena = |(key, segments)| (key, Arc::new(FulltextArena::new(segments)));
+            arenas.into_iter().map(arena).collect()
         };
 
         result.insert(
@@ -5647,7 +5700,6 @@ async fn load_per_graph_arenas(
             LoadedArenas {
                 numbig,
                 vectors,
-                spatial,
                 fulltext,
             },
         );
@@ -5665,12 +5717,12 @@ async fn load_per_graph_arenas(
 /// Bridges async `ContentStore::get_range()` to the synchronous cursor world
 /// using the same thread-spawn + `Handle::block_on()` pattern proven in
 /// `BinaryIndexStore::get_leaf_bytes_sync()`.
-struct ContentStoreRangeFetcher {
+pub(crate) struct ContentStoreRangeFetcher {
     cs: Arc<dyn ContentStore>,
 }
 
 impl ContentStoreRangeFetcher {
-    fn new(cs: Arc<dyn ContentStore>) -> Self {
+    pub(crate) fn new(cs: Arc<dyn ContentStore>) -> Self {
         Self { cs }
     }
 }
@@ -6055,7 +6107,6 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    spatial: HashMap::new(),
                     fulltext: HashMap::new(),
                 })
                 .vectors
@@ -6751,7 +6802,7 @@ pub(crate) mod tests {
     use crate::format::run_record_v2::RunRecordV2;
 
     #[derive(Debug, Clone)]
-    struct CountingContentStore {
+    pub(crate) struct CountingContentStore {
         inner: MemoryContentStore,
         get_calls: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
@@ -6760,7 +6811,7 @@ pub(crate) mod tests {
     }
 
     impl CountingContentStore {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inner: MemoryContentStore::new(),
                 get_calls: Arc::new(AtomicUsize::new(0)),
@@ -6770,7 +6821,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// Holds every whole-object GET open for `delay`, so concurrent
+        /// Holds every read open for `delay`, so concurrent
         /// readers overlap.
         fn with_get_delay(delay: Duration) -> Self {
             Self {
@@ -6791,7 +6842,7 @@ pub(crate) mod tests {
             self.get_calls.load(AtomicOrdering::Relaxed)
         }
 
-        fn range_calls(&self) -> usize {
+        pub(crate) fn range_calls(&self) -> usize {
             self.range_calls.load(AtomicOrdering::Relaxed)
         }
     }
@@ -6831,6 +6882,9 @@ pub(crate) mod tests {
             range: std::ops::Range<u64>,
         ) -> fluree_db_core::Result<Vec<u8>> {
             self.range_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            if !self.get_delay.is_zero() {
+                tokio::time::sleep(self.get_delay).await;
+            }
             self.inner.get_range(id, range).await
         }
 
@@ -6849,42 +6903,38 @@ pub(crate) mod tests {
         let store = CountingContentStore::with_get_delay(delay);
         let mut fulltext = Vec::new();
         for lang_id in 0..ARENAS {
-            let mut arena = crate::arena::fulltext::FulltextArena::new();
-            let term = arena.get_or_insert_term(&format!("term{lang_id}"));
-            arena.inc_string(u32::from(lang_id), &[(term, 1)]);
-            arena.finalize_stats();
-            let arena_cid = store
-                .put(ContentKind::IndexLeaf, &arena.encode())
+            let mut segment = crate::arena::segment::SegmentBuilder::default();
+            let words = HashMap::from([(format!("term{lang_id}"), 1)]);
+            segment.add(u32::from(lang_id), 1, &words);
+            let segment_cid = store
+                .put(ContentKind::IndexLeaf, &segment.finish())
                 .await
                 .unwrap();
             fulltext.push(FulltextArenaRef {
                 p_id: 7,
                 lang_id,
-                arena_cid,
+                segment_cid,
             });
         }
         let refs = GraphArenaRefs {
             g_id: 0,
             numbig: Vec::new(),
             vectors: Vec::new(),
-            spatial: Vec::new(),
             fulltext,
         };
         let started = Instant::now();
-        let loaded = load_per_graph_arenas(Arc::new(store.clone()), &[refs], None)
+        let loaded = load_per_graph_arenas(Arc::new(store.clone()), &[refs], None, None)
             .await
             .unwrap();
         let took = started.elapsed();
-        assert_eq!(store.get_calls(), usize::from(ARENAS));
+        assert_eq!(store.range_calls(), usize::from(ARENAS));
         let arenas = &loaded[&0].fulltext;
         assert_eq!(arenas.len(), usize::from(ARENAS));
         for lang_id in 0..ARENAS {
             let arena = &arenas[&(7, lang_id)];
-            assert_eq!(arena.doc_count(), 1);
-            assert!(
-                arena.term_id(&format!("term{lang_id}")).is_some(),
-                "each under its own language"
-            );
+            assert_eq!(arena.facts(), 1);
+            let term = arena.term(&format!("term{lang_id}")).unwrap();
+            assert_eq!(term.df, 1, "each under its own language");
         }
         assert!(took < delay * u32::from(ARENAS) / 4, "one by one: {took:?}");
     }
@@ -6970,7 +7020,6 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    spatial: HashMap::new(),
                     fulltext: HashMap::new(),
                 }),
             );
@@ -7345,6 +7394,61 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(rows, 10, "both leaves' rows after one fetch round");
+    }
+
+    /// Leaves read ahead are fetched side by side, those the ranges touch and
+    /// each once, and their reads fetch nothing more.
+    #[test]
+    fn leaves_read_ahead_are_fetched_side_by_side() {
+        const LEAVES: u64 = 20;
+        const DELAY: Duration = Duration::from_millis(50);
+        let store = CountingContentStore::with_get_delay(DELAY);
+        let mut leaves = Vec::new();
+        for i in 0..LEAVES {
+            let mut writer = LeafWriter::new(RunSortOrder::Post, 100, 1000, 1);
+            writer.set_skip_history(true);
+            let rec = make_rec(1, 1, OType::XSD_STRING.as_u16(), i * 10, 1);
+            writer.push_record(rec).unwrap();
+            let info = writer.finish().unwrap().remove(0);
+            let put = {
+                let (store, bytes) = (store.clone(), info.leaf_bytes.clone());
+                async move {
+                    let put = store.put(ContentKind::IndexLeaf, &bytes).await;
+                    put.map_err(storage_io_error)
+                }
+            };
+            leaves.push(crate::format::branch::LeafEntry {
+                first_key: info.first_key,
+                last_key: info.last_key,
+                row_count: info.total_rows,
+                leaf_cid: run_sync_on_runtime(put).unwrap(),
+                sidecar_cid: None,
+            });
+        }
+        let cids: Vec<ContentId> = leaves.iter().map(|l| l.leaf_cid.clone()).collect();
+        let cached = fluree_db_core::disk_cache::CachedContentStore::new(
+            Arc::new(store.clone()),
+            fluree_db_core::disk_cache::DiskArtifactCache::for_dir(&temp_cache_dir()),
+        );
+        let mut binary_store = empty_store(Arc::new(cached));
+        let mut graph = GraphIndex::empty();
+        let branch = Arc::new(BranchManifest { leaves });
+        graph.orders.insert(RunSortOrder::Post, branch);
+        binary_store.graph_indexes.insert(0, Arc::new(graph));
+
+        let range = |i: u64| {
+            let rec = make_rec(1, 1, OType::XSD_STRING.as_u16(), i * 10, 1);
+            (rec, rec)
+        };
+        let began = std::time::Instant::now();
+        let asked = (0..LEAVES - 4).chain(0..LEAVES - 4).map(range);
+        binary_store.fetch_ahead(0, RunSortOrder::Post, asked);
+        assert_eq!(store.get_calls(), 16);
+        assert!(began.elapsed() < DELAY * 8, "{:?}", began.elapsed());
+        for cid in &cids[..16] {
+            binary_store.open_leaf_handle(cid, None, false).unwrap();
+        }
+        assert_eq!(store.get_calls(), 16);
     }
 
     /// One leaf-open miss on a large routed scan registers a BOUNDED
@@ -7806,7 +7910,6 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             }),
         );
@@ -7869,7 +7972,6 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                spatial: HashMap::new(),
                 fulltext: HashMap::new(),
             }),
         );
@@ -8884,7 +8986,7 @@ pub(crate) mod tests {
                 .build()
                 .unwrap();
             let done = rt.block_on(async {
-                let cache = std::sync::Arc::new(LeafletCache::with_max_mb(64));
+                let cache = Arc::new(LeafletCache::with_max_mb(64));
                 let handle = tokio::runtime::Handle::current();
                 let mut tasks = Vec::new();
                 for _ in 0..8 {

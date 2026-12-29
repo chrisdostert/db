@@ -85,8 +85,7 @@ const FULL_SCAN: f64 = 1e12;
 const BOUND_SUBJECT_FALLBACK_CAP: f64 = 10.0;
 const BOUND_OBJECT_FALLBACK_CAP: f64 = 1000.0;
 
-/// Default row estimate for search patterns (IndexSearch, VectorSearch,
-/// GeoSearch, S2Search) when no explicit limit is provided.
+/// Default row estimate for search patterns (IndexSearch, VectorSearch) when no explicit limit is provided.
 const DEFAULT_SEARCH_LIMIT: f64 = 100.0;
 
 /// Default row estimate for Service patterns — high to place them late
@@ -358,9 +357,15 @@ pub(crate) fn estimate_triple_row_count(
                         // Use a more conservative fallback: scale by sqrt(ndv_values)
                         // (between mean and total) to avoid treating unknown classes
                         // as extremely selective.
+                        //
+                        // No more are of it than the classes counted leave: none
+                        // when each is, however large the ledger. Read as many
+                        // instead, a class still empty has the whole of what it
+                        // joins read first.
                         let ndv = prop.ndv_values as f64;
-                        let est = prop.count as f64 / ndv.sqrt().max(1.0);
-                        return est.ceil().max(HIGHLY_SELECTIVE);
+                        let est = (prop.count as f64 / ndv.sqrt().max(1.0)).ceil();
+                        let left = prop.count.saturating_sub(s.classes.values().sum());
+                        return est.min(left as f64).max(HIGHLY_SELECTIVE);
                     }
                 }
                 if property_known_absent(s, &pattern.p) {
@@ -1161,7 +1166,7 @@ fn term_component_constraint(filter: &Expression, object_var: VarId) -> Option<O
 #[derive(Debug, Clone, PartialEq)]
 pub enum PatternEstimate {
     /// Produces rows — estimated row count (Triple, VALUES, UNION, Subquery,
-    /// IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
+    /// IndexSearch, VectorSearch, MapSearch, Graph, PropertyPath,
     /// R2rml, Service)
     Source { row_count: f64 },
     /// Grows the stream via left-join — expansion factor (>= 1.0) (OPTIONAL)
@@ -1328,12 +1333,15 @@ pub fn estimate_pattern(
             row_count: vsp.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
         },
 
-        Pattern::GeoSearch(gsp) => PatternEstimate::Source {
-            row_count: gsp.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
-        },
-
-        Pattern::S2Search(s2p) => PatternEstimate::Source {
-            row_count: s2p.limit.map_or(DEFAULT_SEARCH_LIMIT, |l| l as f64),
+        // Placed once what it compares with is bound, as a filter is.
+        Pattern::MapSearch(search) if !search.required_input_vars().is_empty() => {
+            PatternEstimate::Deferred
+        }
+        Pattern::MapSearch(search) => PatternEstimate::Source {
+            row_count: match bound_vars.contains(&search.subject_var) {
+                true => HIGHLY_SELECTIVE,
+                false => search.rows,
+            },
         },
 
         Pattern::Graph { name, patterns } => PatternEstimate::Source {
@@ -2133,8 +2141,7 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => pattern.produced_vars().into_iter().collect(),
+        | Pattern::MapSearch(_) => pattern.produced_vars().into_iter().collect(),
     }
 }
 
@@ -2220,8 +2227,7 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => {}
+        | Pattern::MapSearch(_) => {}
     }
 }
 
@@ -2386,7 +2392,7 @@ fn unpark(list: &mut Vec<RankedPattern>, parked: Vec<RankedPattern>) {
 ///
 /// Handles all pattern types including triples, compound patterns (UNION,
 /// OPTIONAL, MINUS, EXISTS, etc.), VALUES, FILTER, BIND, and source patterns
-/// (IndexSearch, VectorSearch, GeoSearch, S2Search, Graph, PropertyPath,
+/// (IndexSearch, VectorSearch, MapSearch, Graph, PropertyPath,
 /// R2rml, Service). Uses a priority-based greedy algorithm:
 ///
 /// 1. **Sources** first (lowest estimate) — same greedy logic as triple reorder
@@ -2737,6 +2743,58 @@ fn connected(triples: &[&TriplePattern]) -> bool {
     }
 }
 
+/// Each map search that joins two groups, with the patterns that say only of
+/// what it finds: they come after it. Before it (`?k rdfs:subClassOf* :County .
+/// ?c a ?k`, say) they bind what is searched for, and each of that is tested
+/// against each place.
+///
+/// A search is left out unless what binds where it looks can be placed without
+/// them and waits for nothing itself, so that no pattern waits for its own. A
+/// subquery binds it as a triple does when it reads nothing its siblings bind:
+/// one of `subquery_outputs`' producers.
+fn told_of_what_is_found(
+    patterns: &[Pattern],
+    barriers: &[Vec<usize>],
+    subquery_outputs: &HashSet<VarId>,
+) -> Vec<(usize, Vec<usize>)> {
+    let binds = |i: usize| match &patterns[i] {
+        Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::Values { .. } => true,
+        Pattern::Subquery(sq) => sq.select.iter().any(|v| subquery_outputs.contains(v)),
+        _ => false,
+    };
+    // The patterns `from` reaches through the variables they share.
+    let reached = |from: Vec<VarId>, not: &HashSet<VarId>| {
+        let (mut vars, mut found) = (HashSet::from_iter(from), Vec::new());
+        while let Some(i) = (0..patterns.len()).find(|i| {
+            binds(*i)
+                && !found.contains(i)
+                && pattern_shares_variables(&patterns[*i], &vars)
+                && !pattern_shares_variables(&patterns[*i], not)
+        }) {
+            vars.extend(patterns[i].referenced_vars());
+            found.push(i);
+        }
+        (vars, found)
+    };
+    let two_groups = |(at, p): (usize, &Pattern)| {
+        let Pattern::MapSearch(search) = p else {
+            return None;
+        };
+        let place = search.required_input_vars();
+        let (looks, first) = reached(place.clone(), &HashSet::new());
+        let ready = barriers[at].is_empty()
+            && first.iter().all(|&i| barriers[i].is_empty())
+            && place.iter().all(|v| {
+                first
+                    .iter()
+                    .any(|&i| patterns[i].produced_vars().contains(v))
+            });
+        (!place.is_empty() && ready && !looks.contains(&search.subject_var))
+            .then(|| (at, reached(vec![search.subject_var], &looks).1))
+    };
+    patterns.iter().enumerate().filter_map(two_groups).collect()
+}
+
 /// [`reorder_patterns_with_seed`]'s greedy order, without the seed
 /// look-ahead.
 fn reorder_greedy(
@@ -2814,7 +2872,30 @@ fn reorder_greedy(
         }
     }
 
-    let barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    // A map search joins what it finds to where it looks, so what binds where
+    // anchors the group: seeded from the class of what is found instead (`?c a
+    // :County`, say), the group pairs each of that class with each place.
+    let mut around: HashSet<VarId> = patterns
+        .iter()
+        .filter_map(|p| match p {
+            Pattern::MapSearch(search) => Some(search.required_input_vars()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    while let Some(p) = patterns.iter().find(|p| {
+        matches!(p, Pattern::Triple(_))
+            && pattern_shares_variables(p, &around)
+            && !p.produced_vars().iter().all(|v| around.contains(v))
+    }) {
+        around.extend(p.produced_vars());
+    }
+    seed_anchor_vars.extend(around);
+
+    let mut barriers = left_join_order_barriers(patterns, &seed.bound_in_every_row);
+    for (search, after) in told_of_what_is_found(patterns, &barriers, &subquery_output_vars) {
+        after.into_iter().for_each(|i| barriers[i].push(search));
+    }
 
     // Classify each pattern by its cardinality category.
     let mut sources: Vec<RankedPattern> = Vec::new();
@@ -2938,12 +3019,16 @@ fn reorder_greedy(
                 .filter(|v| subquery_output_vars.contains(v))
                 .collect();
             if !needs.is_empty() {
-                // A scalar consumer can also read non-pipeline outputs (for
-                // example an aggregate from a sibling subquery). Waiting only
+                // A scalar consumer, or a map search where it looks, can also
+                // read non-pipeline outputs (for example an aggregate from a
+                // sibling subquery). Waiting only
                 // for the pipeline subset evaluates the expression too early.
                 if matches!(
                     pattern,
-                    Pattern::Filter(_) | Pattern::Bind { .. } | Pattern::Unwind { .. }
+                    Pattern::Filter(_)
+                        | Pattern::Bind { .. }
+                        | Pattern::Unwind { .. }
+                        | Pattern::MapSearch(_)
                 ) {
                     needs.extend(
                         deferred_required_vars(pattern)
@@ -3488,10 +3573,7 @@ fn rank_seed_candidates(
     deferred: &[DeferredPattern],
 ) -> std::cmp::Ordering {
     let search_priority = |pattern: &Pattern| match pattern {
-        Pattern::IndexSearch(_)
-        | Pattern::VectorSearch(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => 0_u8,
+        Pattern::IndexSearch(_) | Pattern::VectorSearch(_) => 0_u8,
         _ => 1_u8,
     };
     let ci = remaining[i].estimate(bound_vars, stats);
@@ -3990,6 +4072,7 @@ fn subquery_pipeline_output_vars(
 /// - FILTER: all referenced variables
 /// - BIND / UNWIND: the expression's variables, not the target variable
 /// - ShortestPath: its start anchors
+/// - MapSearch: the geometry it compares with
 /// - EXISTS / NOT EXISTS: every variable they mention
 fn deferred_required_vars(pattern: &Pattern) -> Vec<VarId> {
     match pattern {
@@ -3999,6 +4082,7 @@ fn deferred_required_vars(pattern: &Pattern) -> Vec<VarId> {
         // Only the start anchors an Enumerate path search; requiring the end
         // would deadlock when no other pattern produces it.
         Pattern::ShortestPath(sp) => sp.required_input_vars(),
+        Pattern::MapSearch(search) => search.required_input_vars(),
         // EXISTS / NOT EXISTS correlate on everything they mention. Other
         // patterns should not be classified as Deferred, but handle
         // gracefully by returning all referenced variables.
@@ -4046,6 +4130,122 @@ mod tests {
             optional_at, 2,
             "both triples join ahead of the OPTIONAL: {reordered:?}"
         );
+    }
+
+    /// A map search goes by the rows its area holds: before a scan when few,
+    /// after what names the subject when many.
+    #[test]
+    fn a_map_search_is_placed_by_the_rows_where_it_looks() {
+        let (s, shape) = (VarId(0), VarId(1));
+        let first = |rows| {
+            let named = Pattern::Triple(TriplePattern::new(
+                Ref::Var(s),
+                Ref::Sid(Sid::new(100, "number")),
+                Term::Value(FlakeValue::String("7".into())),
+            ));
+            let search = Pattern::MapSearch(crate::ir::MapSearchPattern {
+                predicate: Sid::new(100, "boundary"),
+                subject_var: s,
+                shape_var: shape,
+                place: Expression::Const(FlakeValue::String("POINT(1 1)".into())),
+                test: crate::ir::MapTest::Near {
+                    meters: 1.0,
+                    closed: true,
+                    distance_var: None,
+                },
+                rows,
+            });
+            reorder_patterns(&[named, search], None, &HashSet::new()).remove(0)
+        };
+        assert!(matches!(first(1.0), Pattern::MapSearch(_)));
+        assert!(matches!(first(1e6), Pattern::Triple(_)));
+    }
+
+    /// Which county each airport is in starts from the airports, however few
+    /// the counties: the search joins the two, and nothing else does.
+    #[test]
+    fn a_map_search_starts_from_where_it_looks() {
+        let (airport, at, county, line) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let class = |v, name| {
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(v),
+                Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                Term::Sid(Sid::new(100, name)),
+            ))
+        };
+        let located = triple(airport, "location", at);
+        let search = Pattern::MapSearch(crate::ir::MapSearchPattern {
+            predicate: Sid::new(100, "boundary"),
+            subject_var: county,
+            shape_var: line,
+            place: Expression::Var(at),
+            test: crate::ir::MapTest::Relates {
+                relation: crate::ir::Function::GeofSfContains,
+                shape_first: true,
+            },
+            rows: 4.0,
+        });
+        let ordered = reorder_patterns(
+            &[
+                class(county, "County"),
+                search.clone(),
+                class(airport, "Airport"),
+                located.clone(),
+            ],
+            None,
+            &HashSet::new(),
+        );
+        let place = |v| ordered.iter().position(|p| p.produced_vars().contains(&v));
+        assert_eq!(place(airport), Some(0), "{ordered:?}");
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
+
+        // As it does when what is found is of one of several classes.
+        let kind = VarId(4);
+        let ordered = reorder_patterns(
+            &[
+                Pattern::Values {
+                    vars: vec![kind],
+                    rows: vec![vec![crate::binding::Binding::Unbound]; 2],
+                },
+                Pattern::Triple(TriplePattern::new(
+                    Ref::Var(county),
+                    Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                    Term::Var(kind),
+                )),
+                search.clone(),
+                class(airport, "Airport"),
+                located.clone(),
+            ],
+            None,
+            &HashSet::new(),
+        );
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
+
+        // And when a subquery says which places to look from: `{ SELECT
+        // DISTINCT ?a WHERE { VALUES ?k { ... } ?a a ?k } }`.
+        let looked_from = Pattern::Subquery(SubqueryPattern::new(
+            vec![airport],
+            vec![class(airport, "Airport")],
+        ));
+        let ordered = reorder_patterns(
+            &[
+                looked_from,
+                located,
+                Pattern::Values {
+                    vars: vec![kind],
+                    rows: vec![vec![crate::binding::Binding::Unbound]; 2],
+                },
+                Pattern::Triple(TriplePattern::new(
+                    Ref::Var(county),
+                    Ref::Iri(std::sync::Arc::from(fluree_vocab::rdf::TYPE)),
+                    Term::Var(kind),
+                )),
+                search,
+            ],
+            None,
+            &HashSet::new(),
+        );
+        assert!(matches!(ordered[2], Pattern::MapSearch(_)), "{ordered:?}");
     }
 
     /// #1924: the triple after the OPTIONAL shares `?org`, which nothing before
@@ -4933,6 +5133,27 @@ mod tests {
             None,
             "an edge without statistics"
         );
+    }
+
+    /// A class the stats do not count has no more members than those they do
+    /// leave of the types: with none counted, a share of them all.
+    #[test]
+    fn a_class_not_counted_has_what_the_counted_leave() {
+        let sid = |n: &str| Sid::new(100, n);
+        let town = TriplePattern::new(
+            Ref::Var(VarId(0)),
+            Ref::Sid(rdf_type()),
+            Term::Sid(sid("Town")),
+        );
+        let mut stats = StatsView::default();
+        stats.properties.insert(rdf_type(), stat(10_000, 4, 10_000));
+        let towns =
+            |stats: &StatsView| estimate_triple_row_count(&town, &HashSet::new(), Some(stats));
+        assert_eq!(towns(&stats), 5_000.0);
+        stats.classes.insert(sid("County"), 9_970);
+        assert_eq!(towns(&stats), 30.0);
+        stats.classes.insert(sid("State"), 30);
+        assert_eq!(towns(&stats), HIGHLY_SELECTIVE);
     }
 
     /// A bound subject's types follow the edge it was last reached as a

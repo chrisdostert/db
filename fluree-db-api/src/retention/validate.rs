@@ -299,7 +299,7 @@ async fn staged_reifiers(
         RangeTest::Eq,
         RangeMatch::predicate_object(
             fluree_db_core::rdf_reifies_sid().clone(),
-            FlakeValue::TripleTerm(Box::new(target.clone())),
+            FlakeValue::TripleTerm(std::sync::Arc::new(target.clone())),
         ),
         RangeOptions {
             to_t: Some(view.staged_t()),

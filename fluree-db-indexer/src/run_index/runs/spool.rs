@@ -33,6 +33,7 @@
 use crate::run_index::build::graph_scope::GraphScope;
 use fluree_db_binary_index::format::run_record::{RunRecord, SPOOL_RECORD_WIRE_SIZE};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use fluree_db_core::o_type_registry::OTypeRegistry;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1821,6 +1822,9 @@ pub struct SortedCommitInfo {
     /// chunk's reified base edges in ordinal order, sorted-local ids. `None`
     /// when the chunk reified nothing.
     pub term_table: Option<(PathBuf, u64)>,
+    /// The cells of the chunk's shapes (`ShapeCells::encode`), by sorted-local
+    /// string id. `None` when the chunk holds none.
+    pub shapes: Option<PathBuf>,
     /// Post-dedup asserts and retracts per graph, ascending by `g_id` — what a
     /// build sizes each graph by to place it in the pool or its own tree.
     pub graph_events: Vec<(
@@ -1873,6 +1877,18 @@ pub fn sort_remap_and_write_sorted_commit(
     types_map: Option<TypesMapConfig<'_>>,
     otype_registry: &OTypeRegistry,
 ) -> io::Result<SortedCommitInfo> {
+    // The map order's rows need each shape's text, which the string sort below
+    // takes: cover the shapes now, still by insertion-order id.
+    let mut insertion_shapes = ShapeCells::new(otype_registry);
+    crate::run_index::shapes::cover_shapes(
+        &mut insertion_shapes,
+        otype_registry,
+        &records,
+        strings.forward_entries(),
+        Ok,
+    )
+    .map_err(io::Error::other)?;
+
     // A.2 steps 1+2: Sort subjects and strings in parallel, writing vocab
     // files and building insertion→sorted remap tables for each.
     let (subject_remap, subject_count, string_remap, string_count) =
@@ -2002,6 +2018,17 @@ pub fn sort_remap_and_write_sorted_commit(
     }
     let spool_info = writer.finish()?;
 
+    let shapes = if insertion_shapes.is_empty() {
+        None
+    } else {
+        let shapes = ShapeCells::decode(&insertion_shapes.encode(), |id| {
+            StringRemap::get(&string_remap[..], id as usize)
+        })?;
+        let path = commit_path.with_extension("shapes");
+        std::fs::write(&path, shapes.encode())?;
+        Some(path)
+    };
+
     let term_table = if terms.is_empty() {
         None
     } else {
@@ -2054,6 +2081,7 @@ pub fn sort_remap_and_write_sorted_commit(
         types_map_path,
         duplicates_removed,
         term_table,
+        shapes,
         graph_events,
     })
 }
@@ -2173,6 +2201,13 @@ pub fn relocalize_sorted_commit(
         }
         writer.finish()?;
         std::fs::rename(&tmp_path, terms_path)?;
+    }
+
+    if let Some(path) = &info.shapes {
+        let shapes = ShapeCells::decode(&std::fs::read(path)?, |id| {
+            StringRemap::get(&string_rank[..], id as usize)
+        })?;
+        std::fs::write(path, shapes.encode())?;
     }
 
     if let Some(types_path) = &info.types_map_path {
@@ -2547,6 +2582,7 @@ mod tests {
             total_budget_bytes: 4 * 1024 * 1024, // 4 MB
             orders: vec![RunSortOrder::Spot],
             base_run_dir: run_dir.clone(),
+            shapes: Default::default(),
         };
         let mut writer = MultiOrderRunWriter::new(mo_config).unwrap();
         let registry = OTypeRegistry::builtin_only();
@@ -2614,6 +2650,7 @@ mod tests {
             total_budget_bytes: 4 * 1024 * 1024,
             orders: vec![RunSortOrder::Spot],
             base_run_dir: run_dir.clone(),
+            shapes: Default::default(),
         };
         let mut writer = MultiOrderRunWriter::new(mo_config).unwrap();
         let registry = OTypeRegistry::builtin_only();
@@ -2667,6 +2704,7 @@ mod tests {
             total_budget_bytes: 4 * 1024 * 1024,
             orders: vec![RunSortOrder::Spot],
             base_run_dir: run_dir,
+            shapes: Default::default(),
         };
         let mut writer = MultiOrderRunWriter::new(mo_config).unwrap();
         let registry = OTypeRegistry::builtin_only();
@@ -2735,6 +2773,7 @@ mod tests {
             total_budget_bytes: 4 * 1024 * 1024,
             orders: vec![RunSortOrder::Spot],
             base_run_dir: run_dir,
+            shapes: Default::default(),
         };
         let mut writer = MultiOrderRunWriter::new(mo_config).unwrap();
         let registry = OTypeRegistry::builtin_only();
@@ -3326,13 +3365,14 @@ mod tests {
         // Global string remap: sorted 0 (hello) → 42
         let string_remap = vec![42u32];
 
-        // Create 3-order run writer (PSOT, POST, OPST)
+        // Create the secondary-order run writer (PSOT, POST, OPST and the map)
         let run_dir = dir.join("runs");
         std::fs::create_dir_all(&run_dir).unwrap();
         let mo_config = MultiOrderConfig {
             total_budget_bytes: 4 * 1024 * 1024,
             orders: RunSortOrder::secondary_orders().to_vec(),
             base_run_dir: run_dir.clone(),
+            shapes: Default::default(),
         };
         let mut writer = MultiOrderRunWriter::new(mo_config).unwrap();
         let mut stats_hook = crate::stats::IdStatsHook::new();
@@ -3352,8 +3392,11 @@ mod tests {
         .unwrap();
         assert_eq!(written, 2);
 
-        // Flush and verify run files exist for all 3 orders
-        let results = writer.finish().unwrap();
+        // Flush and verify run files exist for the 3 orders every fact is in
+        let mut results = writer.finish().unwrap();
+        let (map, on_map) = results.pop().unwrap();
+        assert!(map.is_map());
+        assert_eq!(on_map.total_records, 0, "no geometry");
         assert_eq!(results.len(), 3);
         for (order, result) in &results {
             assert_eq!(

@@ -215,6 +215,14 @@ impl Words {
         Ok(next)
     }
 
+    /// Whether what novelty writes of `new`'s string was read already.
+    fn holds(&self, new: &Written) -> bool {
+        let at = self
+            .strings
+            .binary_search_by_key(&new.string_id, |w| w.string_id);
+        at.is_ok_and(|at| (self.strings[at].facts, self.strings[at].t) == (new.facts, new.t))
+    }
+
     /// The texts that hold `term`; one may be given twice.
     pub(crate) fn texts<'a>(&'a self, term: &'a str) -> impl Iterator<Item = &'a Posting> + 'a {
         self.segments
@@ -454,6 +462,17 @@ fn read(
         }
     }
     let none = Words::default();
+    // Those of an indexed string not read before are read from the index.
+    if let Some(p_id) = p_id {
+        let unread = written.iter().flat_map(|(of, written)| {
+            let had = base.of.get(of).unwrap_or(&none);
+            written
+                .iter()
+                .filter(|(new, facts)| !had.holds(new) && !novel(ctx, facts[0].o_key))
+        });
+        let ranges = unread.map(|(_, facts)| range_of(g_id, p_id, facts[0].o_type, facts[0].o_key));
+        store.fetch_ahead(g_id, RunSortOrder::Post, ranges);
+    }
     let of = written
         .into_iter()
         .map(|(of, written)| {
@@ -642,16 +661,14 @@ fn lang_of(flake: &Flake) -> Option<&str> {
     flake.m.as_ref().and_then(|m| m.lang.as_deref())
 }
 
-/// The indexed facts of `p_id` whose object is string `string_id` in
-/// `o_type`: each one's subject and list place, by an exact POST range.
-pub(crate) fn facts_of(
-    ctx: &ExecutionContext<'_>,
-    store: &Arc<BinaryIndexStore>,
+/// The POST range of the facts of `p_id` whose object is string `string_id`
+/// in `o_type`.
+pub(crate) fn range_of(
     g_id: GraphId,
     p_id: u32,
     o_type: u16,
     string_id: u64,
-) -> Result<Vec<(u64, u64)>> {
+) -> (RunRecordV2, RunRecordV2) {
     let least = RunRecordV2 {
         s_id: SubjectId(0),
         o_key: string_id,
@@ -667,6 +684,20 @@ pub(crate) fn facts_of(
         o_i: LIST_INDEX_NONE,
         ..least
     };
+    (least, most)
+}
+
+/// The indexed facts of `p_id` whose object is string `string_id` in
+/// `o_type`: each one's subject and list place, by an exact POST range.
+pub(crate) fn facts_of(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    p_id: u32,
+    o_type: u16,
+    string_id: u64,
+) -> Result<Vec<(u64, u64)>> {
+    let (least, most) = range_of(g_id, p_id, o_type, string_id);
     facts_between(ctx, store, &least, &most)
 }
 

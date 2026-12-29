@@ -2,7 +2,8 @@
 //!
 //! Implements SPARQL string functions: STR, LANG, LCASE, UCASE, STRLEN,
 //! CONTAINS, STRSTARTS, STRENDS, REGEX, CONCAT, STRBEFORE, STRAFTER,
-//! REPLACE, SUBSTR, ENCODE_FOR_URI, STRDT, STRLANG
+//! REPLACE, SUBSTR, ENCODE_FOR_URI, STRDT, STRLANG; and XPath's
+//! fn:normalize-unicode
 
 use crate::binding::{Binding, RowAccess};
 use crate::context::ExecutionContext;
@@ -11,6 +12,7 @@ use crate::ir::Expression;
 use fluree_db_core::FlakeValue;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 use super::helpers::{build_regex_with_flags, check_arity};
 use super::value::ComparableValue;
@@ -226,6 +228,55 @@ pub fn eval_lcase<R: RowAccess>(
         },
         None => Ok(None),
     }
+}
+
+/// `fn:normalize-unicode` (XPath and XQuery Functions and Operators 3.1,
+/// §5.4.6): the string in the form named, NFC when none is, as it stands when
+/// the form is the empty string.
+pub fn eval_normalize_unicode<R: RowAccess>(
+    args: &[Expression],
+    row: &R,
+    ctx: Option<&ExecutionContext<'_>>,
+) -> Result<Option<ComparableValue>> {
+    let form = match args {
+        [_] => None,
+        [_, form] => match form.eval_to_comparable(row, ctx)? {
+            Some(form) => Some(form),
+            None => return Ok(None),
+        },
+        _ => {
+            return Err(QueryError::InvalidFilter(
+                "fn:normalize-unicode requires 1-2 arguments".to_string(),
+            ))
+        }
+    };
+    let form = match &form {
+        None => "NFC".to_string(),
+        Some(form) => match form.string_arg() {
+            Some(form) => form.trim().to_uppercase(),
+            None => return Ok(None),
+        },
+    };
+    let lang = extract_lang_tag(&args[0], row, ctx);
+    let Some(value) = args[0].eval_to_comparable(row, ctx)? else {
+        return Ok(None);
+    };
+    let Some(s) = value.string_arg() else {
+        return Ok(None);
+    };
+    let normalized: String = match form.as_str() {
+        "" => s.to_string(),
+        "NFC" => s.nfc().collect(),
+        "NFD" => s.nfd().collect(),
+        "NFKC" => s.nfkc().collect(),
+        "NFKD" => s.nfkd().collect(),
+        _ => {
+            return Err(QueryError::InvalidFilter(format!(
+                "fn:normalize-unicode: unsupported normalization form {form}"
+            )))
+        }
+    };
+    Ok(Some(string_with_lang(&normalized, lang)))
 }
 
 pub fn eval_ucase<R: RowAccess>(
@@ -936,6 +987,23 @@ mod tests {
             result,
             Some(ComparableValue::String(Arc::from("HELLO WORLD")))
         );
+    }
+
+    #[test]
+    fn test_normalize_unicode() {
+        let batch = make_string_batch();
+        let row = batch.row_view(0).unwrap();
+        let text = |s: &str| Expression::Const(FlakeValue::String(s.to_string()));
+        let of = |args: &[Expression]| eval_normalize_unicode::<_>(args, &row, None);
+        let is = |s: &str| Some(ComparableValue::String(Arc::from(s)));
+        assert_eq!(of(&[text("e\u{301}")]).unwrap(), is("\u{e9}"));
+        assert_eq!(
+            of(&[text("\u{e9}"), text(" nfd ")]).unwrap(),
+            is("e\u{301}")
+        );
+        assert_eq!(of(&[text("\u{fb01}"), text("NFKD")]).unwrap(), is("fi"));
+        assert_eq!(of(&[text("e\u{301}"), text("")]).unwrap(), is("e\u{301}"));
+        assert!(of(&[text("e"), text("NFX")]).is_err());
     }
 
     #[test]

@@ -3,7 +3,6 @@
 //! This module provides:
 //! - WKT POINT extraction for inline storage as GeoPoint
 //! - Haversine distance calculation
-//! - Proximity bounding for latitude-band scans
 
 /// Detect POINT geometry and extract coordinates without full WKT parsing.
 ///
@@ -81,6 +80,9 @@ pub fn try_extract_point(wkt: &str) -> Option<(f64, f64)> {
     Some((lat, lng))
 }
 
+/// The Earth's mean radius, in meters.
+pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
+
 /// Haversine distance between two points in meters.
 ///
 /// Uses spherical Earth approximation (mean radius 6,371,000m).
@@ -105,8 +107,6 @@ pub fn try_extract_point(wkt: &str) -> Option<(f64, f64)> {
 /// assert!((d - 343_000.0).abs() < 10_000.0);
 /// ```
 pub fn haversine_distance(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
-    const EARTH_RADIUS_M: f64 = 6_371_000.0;
-
     let lat1_r = lat1.to_radians();
     let lat2_r = lat2.to_radians();
     let dlat = (lat2 - lat1).to_radians();
@@ -115,95 +115,6 @@ pub fn haversine_distance(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let a = (dlat / 2.0).sin().powi(2) + lat1_r.cos() * lat2_r.cos() * (dlng / 2.0).sin().powi(2);
 
     EARTH_RADIUS_M * 2.0 * a.sqrt().asin()
-}
-
-/// Compute POST scan bounds for proximity query.
-///
-/// Returns 1-2 ranges of `(min_o_key, max_o_key)` pairs for the latitude-band scan.
-/// Two ranges are returned when the search area crosses the antimeridian (+/-180°).
-///
-/// # Important
-///
-/// The concatenated 30/30 encoding produces a **latitude-band scan**: all points
-/// in `[lat_min, lat_max]` are returned regardless of longitude. The haversine
-/// post-filter is **REQUIRED** for correctness.
-///
-/// # Arguments
-///
-/// * `center_lat`, `center_lng` - Center point coordinates in degrees
-/// * `radius_m` - Search radius in meters
-///
-/// # Returns
-///
-/// Vector of `(min_key, max_key)` ranges for POST scan.
-pub fn geo_proximity_bounds(center_lat: f64, center_lng: f64, radius_m: f64) -> Vec<(u64, u64)> {
-    use crate::value_id::ObjKey;
-
-    // Approximate meters per degree at equator
-    const M_PER_DEG: f64 = 111_320.0;
-
-    // Calculate lat/lng delta from radius
-    let lat_delta = radius_m / M_PER_DEG;
-    let cos_lat = center_lat.to_radians().cos().abs().max(0.001);
-    let lng_delta = radius_m / (M_PER_DEG * cos_lat);
-
-    // Compute bounding box
-    let lat_min = (center_lat - lat_delta).max(-90.0);
-    let lat_max = (center_lat + lat_delta).min(90.0);
-    let lng_min = center_lng - lng_delta;
-    let lng_max = center_lng + lng_delta;
-
-    // Check for antimeridian crossing
-    if lng_min < -180.0 || lng_max > 180.0 {
-        // Two ranges needed
-        let mut ranges = Vec::with_capacity(2);
-
-        // Range 1: from lng_min (wrapped) to 180
-        if lng_min < -180.0 {
-            let wrapped = lng_min + 360.0;
-            if let (Ok(min_key), Ok(max_key)) = (
-                ObjKey::encode_geo_point(lat_min, wrapped),
-                ObjKey::encode_geo_point(lat_max, 180.0),
-            ) {
-                ranges.push((min_key.as_u64(), max_key.as_u64()));
-            }
-        }
-
-        // Range 2: from -180 to lng_max (wrapped)
-        if lng_max > 180.0 {
-            let wrapped = lng_max - 360.0;
-            if let (Ok(min_key), Ok(max_key)) = (
-                ObjKey::encode_geo_point(lat_min, -180.0),
-                ObjKey::encode_geo_point(lat_max, wrapped),
-            ) {
-                ranges.push((min_key.as_u64(), max_key.as_u64()));
-            }
-        }
-
-        // Also include the non-wrapped portion
-        let clamped_min = lng_min.max(-180.0);
-        let clamped_max = lng_max.min(180.0);
-        if clamped_min < clamped_max {
-            if let (Ok(min_key), Ok(max_key)) = (
-                ObjKey::encode_geo_point(lat_min, clamped_min),
-                ObjKey::encode_geo_point(lat_max, clamped_max),
-            ) {
-                ranges.push((min_key.as_u64(), max_key.as_u64()));
-            }
-        }
-
-        ranges
-    } else {
-        // Single range
-        if let (Ok(min_key), Ok(max_key)) = (
-            ObjKey::encode_geo_point(lat_min, lng_min),
-            ObjKey::encode_geo_point(lat_max, lng_max),
-        ) {
-            vec![(min_key.as_u64(), max_key.as_u64())]
-        } else {
-            vec![]
-        }
-    }
 }
 
 #[cfg(test)]
@@ -280,23 +191,5 @@ mod tests {
         // Poles (antipodal, ~20,000 km)
         let d = haversine_distance(90.0, 0.0, -90.0, 0.0);
         assert!((d - 20_015_086.0).abs() < 1000.0);
-    }
-
-    #[test]
-    fn test_geo_proximity_bounds_simple() {
-        // Non-crossing case
-        let bounds = geo_proximity_bounds(48.0, 2.0, 100_000.0);
-        assert_eq!(bounds.len(), 1);
-
-        let (min_key, max_key) = bounds[0];
-        assert!(min_key < max_key);
-    }
-
-    #[test]
-    fn test_geo_proximity_bounds_antimeridian() {
-        // Crossing antimeridian near Japan
-        let bounds = geo_proximity_bounds(35.0, 179.0, 500_000.0);
-        // Should produce 2 ranges
-        assert!(!bounds.is_empty());
     }
 }

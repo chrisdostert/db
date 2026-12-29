@@ -97,12 +97,6 @@ enum CacheKey {
     /// self-invalidating on rewrite. `leaflet_idx` selects which leaflet
     /// within the leaf.
     V3Batch(V3LeafletKey),
-    /// Translated overlay ops for ONE immutable novelty segment.
-    /// Key = `xxh3_128(store_id, seg_id, index)` — see
-    /// [`LeafletCache::segment_ops_key`]. The store-instance id makes the key
-    /// sound (a dict rebuild builds a new store → new id); see the segment-aware
-    /// overlay design doc.
-    SegmentOps(u128),
 }
 
 /// Cache key for a V3 decoded `ColumnBatch`.
@@ -183,12 +177,12 @@ impl CachedV3Batch {
 // Cached value types
 // ============================================================================
 
-/// Translated overlay ops for one immutable novelty segment, cached in the
-/// shared pool. `ops` are sorted by the index order but **not** lifecycle-
+/// Translated overlay ops for one immutable novelty segment, cached in a pool
+/// of their own ([`segment_pool`]). `ops` are sorted by the index order but **not** lifecycle-
 /// resolved or `to_t`-filtered; `untranslated` are the `@vector`/unsupported
 /// flakes; `ephemeral_preds` maps novelty-only predicate Sids to their stable
 /// (dictionary-backed) ids. Produced by the segment-aware overlay path.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CachedOverlaySegment {
     pub ops: Arc<[OverlayOp]>,
     pub untranslated: Arc<[Flake]>,
@@ -242,8 +236,6 @@ enum CachedEntry {
     LedgerInfo(Arc<[u8]>),
     /// V3 decoded column batch (base columns, no overlay/replay applied).
     V3Batch(CachedV3Batch),
-    /// Translated overlay ops for one novelty segment.
-    SegmentOps(Arc<CachedOverlaySegment>),
 }
 
 impl CachedEntry {
@@ -263,7 +255,6 @@ impl CachedEntry {
             CachedEntry::VectorShard(_) => "vector-shard",
             CachedEntry::LedgerInfo(_) => "ledger-info",
             CachedEntry::V3Batch(_) => "v3-batch",
-            CachedEntry::SegmentOps(_) => "segment-ops",
         }
     }
 
@@ -286,7 +277,6 @@ impl CachedEntry {
             }
             CachedEntry::LedgerInfo(bytes) => bytes.len(),
             CachedEntry::V3Batch(entry) => entry.batch.byte_size(),
-            CachedEntry::SegmentOps(seg) => seg.byte_size(),
         }
     }
 }
@@ -306,6 +296,9 @@ pub struct LeafletCache {
     /// Query planner `StatsView`s, in a pool of their own. See
     /// [`stats_view_pool`].
     stats_views: Cache<u128, Arc<StatsView>>,
+    /// Translated novelty segments, in a pool of their own. See
+    /// [`segment_pool`].
+    segments: Cache<u128, Arc<CachedOverlaySegment>>,
     /// Reverse dictionary leaves fenced for range reads, or `None` to read
     /// one whole, keyed by xxh3_128(leaf CID bytes). See [`fenced_leaf_pool`].
     fenced_leaves: Cache<u128, Option<Arc<FencedLeaf>>>,
@@ -336,16 +329,43 @@ const STATS_VIEW_BUDGET_DIVISOR: u64 = 16;
 /// Separate from leaflets so scan pressure cannot evict a view, and LRU rather
 /// than TinyLFU because views are keyed by overlay epoch: the newest is the one
 /// queries want, while frequency admission favors the epoch it replaced.
+fn stats_view_pool(leaflet_budget_bytes: u64) -> Cache<u128, Arc<StatsView>> {
+    newest_pool(
+        leaflet_budget_bytes / STATS_VIEW_BUDGET_DIVISOR,
+        StatsView::byte_size,
+    )
+}
+
+/// Share of the leaflet budget given to translated novelty segments.
+const SEGMENT_BUDGET_DIVISOR: u64 = 4;
+
+/// The pool for translated novelty segments, `budget` bytes, taken out of the
+/// leaflet budget.
+///
+/// Separate from leaflets, and LRU, because a segment is keyed by its store:
+/// each index installed asks for the segments left anew, and frequency
+/// admission refuses those, large and just made, in a pool full of leaves
+/// read often. One refused is translated whole again by each probe of it,
+/// and so by each row of a join.
+fn segment_pool(budget: u64) -> Cache<u128, Arc<CachedOverlaySegment>> {
+    newest_pool(budget, CachedOverlaySegment::byte_size)
+}
+
+/// A pool of `budget` bytes that keeps what was read last.
 ///
 /// Weight is capped at half the budget because moka never caches an entry
-/// heavier than the whole pool, which would make an oversized view rebuild on
-/// every query. The cap means the real bound is two full-size views, not the
-/// budget: on a ledger with millions of classes that is significant memory.
-fn stats_view_pool(leaflet_budget_bytes: u64) -> Cache<u128, Arc<StatsView>> {
-    let budget = (leaflet_budget_bytes / STATS_VIEW_BUDGET_DIVISOR).max(1);
+/// heavier than the whole pool, which would make an oversized one again on
+/// every read. The cap means the real bound is two full-size entries, not the
+/// budget: for a view of a ledger with millions of classes, or a segment of
+/// millions of flakes, that is significant memory.
+fn newest_pool<V: Send + Sync + 'static>(
+    budget: u64,
+    byte_size: fn(&V) -> usize,
+) -> Cache<u128, Arc<V>> {
+    let budget = budget.max(1);
     let max_weight = (budget / 2).clamp(1, u64::from(u32::MAX)) as usize;
     let builder = Cache::builder()
-        .weigher(move |_key: &u128, view: &Arc<StatsView>| view.byte_size().min(max_weight) as u32)
+        .weigher(move |_key: &u128, entry: &Arc<V>| byte_size(entry).min(max_weight) as u32)
         .max_capacity(budget);
     // The wasm32 stand-in is exact-LRU already and has no policy knob.
     #[cfg(not(target_arch = "wasm32"))]
@@ -639,8 +659,9 @@ impl LeafletCache {
     /// leaf.
     ///
     /// One TinyLFU pool and budget for every leaflet-derived entry type,
-    /// sharded per [`pool_segments`]. Query planner stats views get a separate
-    /// LRU pool sized from the same budget; see [`stats_view_pool`].
+    /// sharded per [`pool_segments`]. Translated novelty segments get an LRU
+    /// pool out of the budget ([`segment_pool`]), and query planner stats views
+    /// one sized from it ([`stats_view_pool`]).
     pub fn with_max_bytes(max_bytes: u64) -> Self {
         Self::with_max_bytes_on(max_bytes, available_cores())
     }
@@ -681,8 +702,10 @@ impl LeafletCache {
     }
 
     fn with_stages(budget: u64, fence_budget: u64, dictionary_cap: u64, cores: usize) -> Self {
+        let segments = budget.saturating_sub(dictionary_cap) / SEGMENT_BUDGET_DIVISOR;
         Self {
-            stages: Stages::new(budget, fence_budget, dictionary_cap, cores),
+            stages: Stages::new(budget - segments, fence_budget, dictionary_cap, cores),
+            segments: segment_pool(segments),
             stats_views: stats_view_pool(budget.saturating_sub(dictionary_cap)),
             fenced_leaves: fenced_leaf_pool(fence_budget.max(1)),
             fenced_leaf_max: (fence_budget / 2) as usize,
@@ -777,6 +800,7 @@ impl LeafletCache {
     #[cfg(test)]
     pub(crate) fn run_pending_tasks(&self) {
         self.pool().run_pending_tasks();
+        self.segments.run_pending_tasks();
         self.fenced_leaves.run_pending_tasks();
     }
 
@@ -814,7 +838,9 @@ impl LeafletCache {
     /// Approximate total size of entries in bytes (moka weighted size),
     /// fenced leaves included.
     pub fn weighted_size_bytes(&self) -> u64 {
-        self.pool().weighted_size() + self.fenced_leaves.weighted_size()
+        self.pool().weighted_size()
+            + self.segments.weighted_size()
+            + self.fenced_leaves.weighted_size()
     }
 
     /// What the fenced-leaf pool holds: leaves, the bytes of their fence
@@ -847,6 +873,7 @@ impl LeafletCache {
             pool.invalidate_all();
         }
         self.stats_views.invalidate_all();
+        self.segments.invalidate_all();
         self.fenced_leaves.invalidate_all();
     }
 
@@ -1112,6 +1139,11 @@ impl LeafletCache {
             slot.0 += 1;
             slot.1 += entry.byte_size() as u64;
         }
+        for (_, segment) in &self.segments {
+            let slot = by_kind.entry("segment-ops").or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 += segment.byte_size() as u64;
+        }
         for (_, leaf) in &self.fenced_leaves {
             let slot = by_kind.entry("fenced-leaf").or_insert((0, 0));
             slot.0 += 1;
@@ -1211,6 +1243,17 @@ impl LeafletCache {
         xxhash_rust::xxh3::xxh3_128(&bytes)
     }
 
+    /// Where it is noted that a dictionary of this frontier could not
+    /// translate the segment of `segment_ops_key`.
+    pub fn failed_segment_key(segment_ops_key: u128, dictionary: [usize; 3]) -> u128 {
+        let mut bytes = [b'f'; 41];
+        bytes[1..17].copy_from_slice(&segment_ops_key.to_le_bytes());
+        for (at, held) in dictionary.iter().enumerate() {
+            bytes[17 + at * 8..25 + at * 8].copy_from_slice(&(*held as u64).to_le_bytes());
+        }
+        xxhash_rust::xxh3::xxh3_128(&bytes)
+    }
+
     /// [`Self::segment_ops_key`] for one predicate's flakes in the segment.
     /// The leading tag and the length keep it apart from a whole segment's.
     pub fn segment_predicate_ops_key(
@@ -1232,16 +1275,28 @@ impl LeafletCache {
 
     /// Get a segment's cached translated ops (read-only, no insertion).
     pub fn get_segment_ops(&self, key: u128) -> Option<Arc<CachedOverlaySegment>> {
-        match self.pool().get(&CacheKey::SegmentOps(key)) {
-            Some(CachedEntry::SegmentOps(v)) => Some(v),
-            _ => None,
-        }
+        self.segments.get(&key)
     }
 
-    /// Insert a segment's translated ops into the shared pool.
+    /// A segment's translated ops, made by one of those who ask for them at
+    /// once while the others wait: a query probes every segment, so each
+    /// index installed has all its readers miss the same ones together.
+    /// `make` answering `None` keeps nothing; it must not ask for segment ops
+    /// itself.
+    pub fn get_or_make_segment_ops(
+        &self,
+        key: u128,
+        make: impl FnOnce() -> Option<Arc<CachedOverlaySegment>>,
+    ) -> Option<Arc<CachedOverlaySegment>> {
+        if let Some(kept) = self.get_segment_ops(key) {
+            return Some(kept);
+        }
+        in_blocking_region(|| self.segments.try_get_with(key, || make().ok_or(())).ok())
+    }
+
+    /// Keep a segment's translated ops ([`segment_pool`]).
     pub fn insert_segment_ops(&self, key: u128, value: Arc<CachedOverlaySegment>) {
-        self.writing(CacheKey::SegmentOps(key))
-            .insert(CacheKey::SegmentOps(key), CachedEntry::SegmentOps(value));
+        self.segments.insert(key, value);
     }
 
     // ========================================================================
@@ -1460,6 +1515,7 @@ impl LeafletCache {
     pub fn invalidate_all(&self) {
         self.pool().invalidate_all();
         self.stats_views.invalidate_all();
+        self.segments.invalidate_all();
         self.fenced_leaves.invalidate_all();
     }
 
@@ -1475,8 +1531,10 @@ impl LeafletCache {
 mod tests {
     use super::*;
 
+    /// What is not reserved: the leaflet pool, and the segments' share.
     fn leaflet_capacity(cache: &LeafletCache) -> u64 {
         cache.pool().policy().max_capacity().unwrap()
+            + cache.segments.policy().max_capacity().unwrap()
     }
 
     /// A cache for storage that decrypts on read starts with the fenced-leaf
@@ -1511,6 +1569,69 @@ mod tests {
             );
             assert!(!plain.holds_fences());
         }
+    }
+
+    /// A segment's translation is kept from the read that made it, though the
+    /// cache is full of leaves read many times: each probe of the segment
+    /// would else translate all of it again.
+    #[test]
+    fn a_segments_translation_is_kept_in_a_cache_full_of_read_leaves() {
+        let mib = 1usize << 20;
+        let cache = LeafletCache::with_max_bytes(64 * mib as u64);
+        for key in 0..2_000u128 {
+            cache.insert_dict_leaf(key, Arc::from(vec![7u8; 64 * 1024]));
+            for _ in 0..8 {
+                cache.get_dict_leaf(key);
+            }
+        }
+        cache.run_pending_tasks();
+        let segment = CachedOverlaySegment {
+            ops: Arc::from([]),
+            untranslated: Arc::from([]),
+            ephemeral_preds: Arc::default(),
+            dictionary: [0; 3],
+            segments: vec![0u64; 6 * mib / 8].into(),
+        };
+        cache.insert_segment_ops(1, Arc::new(segment.clone()));
+        cache.run_pending_tasks();
+        assert!(cache.get_segment_ops(1).is_some());
+        // As is one heavier than all of its pool.
+        let segments = vec![0u64; 80 * mib / 8].into();
+        cache.insert_segment_ops(
+            2,
+            Arc::new(CachedOverlaySegment {
+                segments,
+                ..segment
+            }),
+        );
+        cache.run_pending_tasks();
+        assert!(cache.get_segment_ops(2).is_some());
+    }
+
+    /// Readers that miss a segment together have it translated once, and one
+    /// that cannot be is kept as nothing.
+    #[test]
+    fn a_segment_missed_by_many_at_once_is_translated_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = LeafletCache::with_max_bytes(64 << 20);
+        let made = AtomicUsize::new(0);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    together.wait();
+                    let kept = cache.get_or_make_segment_ops(1, || {
+                        made.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Some(Arc::default())
+                    });
+                    assert!(kept.is_some());
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert!(cache.get_or_make_segment_ops(2, || None).is_none());
+        assert!(cache.get_segment_ops(2).is_none());
     }
 
     /// Clearing drops what every pool holds, after a stage move as before.
@@ -2119,11 +2240,11 @@ mod tests {
     }
 
     /// The floor is what keeps heavy entries cacheable: a 48 MiB entry fits a
-    /// 256 MiB shard, but not one of the 64 shards of 16 MiB that one shard per
+    /// 256 MiB shard, but not one of the 64 shards of 24 MiB that one shard per
     /// core would give this budget.
     #[test]
     fn sharded_pool_still_caches_an_entry_heavier_than_a_core_share() {
-        let max_bytes = 1024 * 1024 * 1024;
+        let max_bytes = 2 * 1024 * 1024 * 1024;
         let cache = LeafletCache::with_max_bytes_on(max_bytes, 64);
         assert_eq!(cache.shard_count(), 4);
 

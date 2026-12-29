@@ -100,14 +100,17 @@ pub struct S3Storage {
     /// Per-request send timeout (from `S3Config::timeout_ms`, or default 35s)
     send_timeout: Duration,
     /// Bulkhead for the S3 SDK operations of this instance, one for each
-    /// runtime calling.
-    request_semaphore: Arc<PerRuntime<Arc<Semaphore>>>,
+    /// runtime calling, and one for its blocked threads
+    /// ([`fluree_db_core::blocked`]).
+    request_semaphore: Arc<PerRuntime<[Arc<Semaphore>; 2]>>,
     max_concurrent_requests: usize,
 }
 
 /// `at_once` turns for each runtime calling.
-fn turns(at_once: usize) -> Arc<PerRuntime<Arc<Semaphore>>> {
-    Arc::new(PerRuntime::new(move || Arc::new(Semaphore::new(at_once))))
+fn turns(at_once: usize) -> Arc<PerRuntime<[Arc<Semaphore>; 2]>> {
+    Arc::new(PerRuntime::new(move || {
+        std::array::from_fn(|_| Arc::new(Semaphore::new(at_once)))
+    }))
 }
 
 impl Debug for S3Storage {
@@ -285,19 +288,26 @@ impl S3Storage {
         self.prefix.as_deref()
     }
 
+    /// The turns the caller takes its own of.
+    fn turns(&self) -> Arc<Semaphore> {
+        let [polled, blocked] = self.request_semaphore.get();
+        match fluree_db_core::blocked::is_blocked() {
+            true => blocked,
+            false => polled,
+        }
+    }
+
     async fn acquire_request_permit_core(
         &self,
     ) -> std::result::Result<OwnedSemaphorePermit, CoreError> {
-        self.request_semaphore
-            .get()
+        self.turns()
             .acquire_owned()
             .await
             .map_err(|_| CoreError::io("S3 request limiter closed"))
     }
 
     async fn acquire_request_permit_ext(&self) -> StorageExtResult<OwnedSemaphorePermit> {
-        self.request_semaphore
-            .get()
+        self.turns()
             .acquire_owned()
             .await
             .map_err(|_| StorageExtError::io("S3 request limiter closed"))
@@ -315,22 +325,31 @@ impl S3Storage {
     }
 }
 
-#[async_trait]
-impl StorageRead for S3Storage {
-    /// Reads return exactly the bytes at rest.
-    fn permits_plaintext_cache(&self) -> bool {
-        true
-    }
+/// An object's bytes, or why its body broke off part way.
+type Read = std::result::Result<Vec<u8>, String>;
 
-    fn is_remote(&self) -> bool {
-        true
+/// Read again what broke off part way. The SDK retries a request until its
+/// response begins; a connection lost while the body streams is the caller's
+/// to retry.
+async fn reread<F>(once: impl Fn() -> F) -> std::result::Result<Vec<u8>, CoreError>
+where
+    F: std::future::Future<Output = std::result::Result<Read, CoreError>>,
+{
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        match once().await? {
+            Ok(bytes) => return Ok(bytes),
+            Err(why) if attempt == ATTEMPTS => return Err(CoreError::io(why)),
+            Err(why) => tracing::warn!(attempt, error = %why, "s3 read broke off; reading again"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50 << attempt)).await;
+        attempt += 1;
     }
+}
 
-    fn encryption_admin(&self) -> Option<std::sync::Arc<dyn fluree_db_core::EncryptionAdmin>> {
-        None
-    }
-
-    async fn read_bytes(&self, address: &str) -> std::result::Result<Vec<u8>, CoreError> {
+impl S3Storage {
+    async fn read_bytes_once(&self, address: &str) -> std::result::Result<Read, CoreError> {
         const SLOW_S3_SEND_WARN_MS: u64 = 1_000;
         const SLOW_S3_BODY_WARN_MS: u64 = 5_000;
 
@@ -378,7 +397,7 @@ impl StorageRead for S3Storage {
         let body_collect_started = Instant::now();
         let bytes = match tokio::time::timeout(send_timeout, response.body.collect()).await {
             Ok(Ok(body)) => body.into_bytes().to_vec(),
-            Ok(Err(e)) => return Err(CoreError::io(format!("Failed to read S3 body: {e}"))),
+            Ok(Err(e)) => return Ok(Err(format!("Failed to read S3 body: {e}"))),
             Err(_) => {
                 let body_collect_elapsed_ms = body_collect_started.elapsed().as_millis() as u64;
                 tracing::error!(
@@ -414,23 +433,19 @@ impl StorageRead for S3Storage {
         }
 
         drop(permit);
-        Ok(bytes)
+        Ok(Ok(bytes))
     }
 
-    fn supports_ranged_reads(&self) -> bool {
-        true
-    }
-
-    async fn read_byte_range(
+    async fn read_byte_range_once(
         &self,
         address: &str,
         range: std::ops::Range<u64>,
-    ) -> std::result::Result<Vec<u8>, CoreError> {
+    ) -> std::result::Result<Read, CoreError> {
         const SLOW_S3_RANGE_SEND_WARN_MS: u64 = 1_000;
         const SLOW_S3_RANGE_BODY_WARN_MS: u64 = 5_000;
 
         if range.start >= range.end {
-            return Ok(Vec::new());
+            return Ok(Ok(Vec::new()));
         }
         let key = self.to_key(address)?;
         let range_header = format!("bytes={}-{}", range.start, range.end - 1);
@@ -485,7 +500,7 @@ impl StorageRead for S3Storage {
         let body_started = Instant::now();
         let bytes = match tokio::time::timeout(send_timeout, response.body.collect()).await {
             Ok(Ok(body)) => body.into_bytes().to_vec(),
-            Ok(Err(e)) => return Err(CoreError::io(format!("Failed to read S3 body: {e}"))),
+            Ok(Err(e)) => return Ok(Err(format!("Failed to read S3 body: {e}"))),
             Err(_) => {
                 let body_elapsed_ms = body_started.elapsed().as_millis() as u64;
                 tracing::error!(
@@ -524,7 +539,39 @@ impl StorageRead for S3Storage {
         }
 
         drop(permit);
-        Ok(bytes)
+        Ok(Ok(bytes))
+    }
+}
+
+#[async_trait]
+impl StorageRead for S3Storage {
+    /// Reads return exactly the bytes at rest.
+    fn permits_plaintext_cache(&self) -> bool {
+        true
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn encryption_admin(&self) -> Option<std::sync::Arc<dyn fluree_db_core::EncryptionAdmin>> {
+        None
+    }
+
+    async fn read_bytes(&self, address: &str) -> std::result::Result<Vec<u8>, CoreError> {
+        reread(|| self.read_bytes_once(address)).await
+    }
+
+    fn supports_ranged_reads(&self) -> bool {
+        true
+    }
+
+    async fn read_byte_range(
+        &self,
+        address: &str,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<Vec<u8>, CoreError> {
+        reread(|| self.read_byte_range_once(address, range.clone())).await
     }
 
     async fn exists(&self, address: &str) -> std::result::Result<bool, CoreError> {

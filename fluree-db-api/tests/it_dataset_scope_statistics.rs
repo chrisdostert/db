@@ -189,6 +189,78 @@ async fn selective_outer_pattern_seeds_a_graph_block_over_another_ledger() {
     }
 }
 
+/// `[NOT] EXISTS` over another ledger's graph looks up the few outer rows
+/// there, and never holds every key of that graph.
+#[tokio::test]
+async fn few_outer_rows_seed_an_exists_over_another_ledger() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let all: BTreeSet<(String, String)> = KIND_7
+        .iter()
+        .map(|&i| (format!("c{i}"), format!("S{}", i % 3)))
+        .collect();
+    let ask = |exists: &str, label: &str| {
+        format!(
+            "PREFIX ex: <{EX}>
+             SELECT ?c ?x FROM <{CASES}> FROM NAMED <{LABELS}>
+             WHERE {{ ?c ex:kind 7 ; ex:status ?x .
+                      FILTER {exists} {{ GRAPH <{LABELS}> {{ ?c ex:labelClass {label} }} }} }}"
+        )
+    };
+    for (exists, label, kept) in [
+        ("EXISTS", "?l", true),
+        ("NOT EXISTS", "?l", false),
+        ("EXISTS", "\"L2\"", true),
+        ("EXISTS", "\"L1\"", false),
+        ("NOT EXISTS", "\"L2\"", false),
+        ("NOT EXISTS", "\"L1\"", true),
+    ] {
+        let query = ask(exists, label);
+        let (rows, report) = run(&fluree, &Query::Sparql(&query)).await;
+        assert_eq!(
+            rows,
+            if kept { all.clone() } else { BTreeSet::new() },
+            "{query}"
+        );
+        if label == "?l" {
+            assert!(!block_runs_first(&report), "{query}: {report:#}");
+        }
+    }
+}
+
+/// A body of alternatives, in this ledger or the other, is asked of the few
+/// outer rows too, and answers as two filters of one alternative each do.
+#[tokio::test]
+async fn few_outer_rows_seed_an_exists_of_either_ledger() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    // (this ledger's alternative, the other's, whether one holds for all of kind 7)
+    for (own, other, held) in [
+        ("?c ex:missing ?l", "?c ex:labelClass ?l", true),
+        ("?c ex:status ?l", "?c ex:missing ?l", true),
+        ("?c ex:status ?l", "?c ex:labelClass ?l", true),
+        ("?c ex:missing ?l", "?c ex:missing ?l", false),
+        ("?c ex:missing ?l", "?c ex:labelClass \"L1\"", false),
+        ("?c ex:missing ?l", "?c ex:labelClass \"L2\"", true),
+    ] {
+        for (exists, kept) in [("EXISTS", held), ("NOT EXISTS", !held)] {
+            let query = format!(
+                "PREFIX ex: <{EX}>
+                 SELECT ?c ?x FROM <{CASES}> FROM NAMED <{LABELS}>
+                 WHERE {{ ?c ex:kind 7 ; ex:status ?x .
+                          FILTER {exists} {{ {{ {own} }} UNION {{ GRAPH <{LABELS}> {{ {other} }} }} }} }}"
+            );
+            let (rows, report) = run(&fluree, &Query::Sparql(&query)).await;
+            assert_eq!(rows.len(), if kept { KIND_7.len() } else { 0 }, "{query}");
+            if other.ends_with("?l") && !other.contains("missing") {
+                assert!(!block_runs_first(&report), "{query}: {report:#}");
+            }
+        }
+    }
+}
+
 /// With nothing to filter on, the block and the scan beside it are estimated
 /// alike. The block then seeds: placed second it would be planned and opened
 /// once per parent row.
@@ -338,4 +410,72 @@ async fn values_join_over_minted_iris_keys_by_iri() {
         assert_eq!(rows, expected, "{query:?}");
         assert!(iri_lane_ran(&report), "{query:?}: {report:#}");
     }
+}
+
+/// The instances of each class are counted from the index and what novelty
+/// changed beside it, of a ledger's own graph and of another's alike.
+#[tokio::test]
+async fn instances_are_counted_by_class_beside_novelty_in_either_ledger() {
+    assert_index_defaults();
+    let _on = crate::support::FAST_PATH_SWITCH.read().await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let update = |sparql: String| {
+        let fluree = &fluree;
+        async move {
+            fluree
+                .graph(LABELS)
+                .transact()
+                .sparql_update(&format!("PREFIX ex: <{EX}> {sparql}"))
+                .commit()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+        }
+    };
+    let towns: String = (0..30).map(|i| format!("ex:c{i} a ex:Town . ")).collect();
+    let cities: String = (0..N).map(|i| format!("ex:c{i} a ex:City . ")).collect();
+    update(format!(
+        "INSERT DATA {{ {towns} {cities} ex:m a ex:Mill . }}"
+    ))
+    .await;
+    crate::support::build_and_publish_index(&fluree, LABELS).await;
+
+    let ask = |body: &str, from: &str| {
+        format!(
+            "PREFIX ex: <{EX}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             SELECT ?c (STR(?n) AS ?x) {from} WHERE {{ {body} }}"
+        )
+    };
+    let count = "SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s rdf:type ?c } GROUP BY ?c";
+    let own = ask(&format!("{{ {count} }}"), &format!("FROM <{LABELS}>"));
+    let other = ask(
+        &format!("GRAPH <{LABELS}> {{ {{ {count} }} }}"),
+        &format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+    );
+    let check = |expected: &[(&str, usize)]| {
+        let expected: BTreeSet<(String, String)> = expected
+            .iter()
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .collect();
+        let (fluree, own, other) = (&fluree, own.clone(), other.clone());
+        async move {
+            for query in [own, other] {
+                let (rows, report) = run(fluree, &Query::Sparql(&query)).await;
+                assert_eq!(rows, expected, "{query}");
+                let report = report.to_string();
+                assert!(
+                    report.contains("PredicateGroupCountFirstsOperator")
+                        && !report.contains("\"edge\":\"fallback\""),
+                    "{query}: {report}"
+                );
+            }
+        }
+    };
+    check(&[("City", N), ("Town", 30), ("Mill", 1)]).await;
+
+    // Asserted again, retracted, asserted and retracted, a new class, and a
+    // class with none left.
+    update("INSERT DATA { ex:c0 a ex:Town . ex:c30 a ex:Town . ex:n1 a ex:Hamlet , ex:City . ex:n2 a ex:Town }".into()).await;
+    update("DELETE DATA { ex:c1 a ex:City . ex:n2 a ex:Town . ex:m a ex:Mill }".into()).await;
+    check(&[("City", N), ("Town", 31), ("Hamlet", 1)]).await;
 }

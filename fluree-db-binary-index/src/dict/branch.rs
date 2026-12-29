@@ -20,6 +20,21 @@
 //! Leaf entries are sorted by their key range. Binary search on `first_key`
 //! finds the correct leaf for any lookup key.
 //!
+//! ## Layers
+//!
+//! A tree written to in small parts holds its leaves in *layers*, the oldest
+//! and largest first: each is sorted, and holds keys no other layer does, but
+//! their ranges overlap. New keys spread over a whole tree then cost a small
+//! layer of their own, not every leaf they fall in; layers are merged as
+//! they come near one size (`incremental::update_reverse_tree_into`), so a
+//! tree has few. A lookup tries the leaf of each layer the key falls in.
+//! `leaves` lists them one layer after the other, and a branch of more than
+//! one says where each after the first begins, before the rest of it:
+//!
+//! ```text
+//! [magic: 4B "DTB3"] [start_count: u32] [starts: u32 × start_count] [a DTB1 or DTB2 branch]
+//! ```
+//!
 //! A tree whose keys are not its values (see [`KeyScheme`]) has a `DTB2`
 //! branch, whose header adds the scheme and the groups it keys by value
 //! before the offset table:
@@ -44,6 +59,16 @@ pub const BRANCH_MAGIC: [u8; 4] = *b"DTB1";
 
 /// Magic bytes for a branch that records its tree's key scheme.
 pub const SCHEMED_BRANCH_MAGIC: [u8; 4] = *b"DTB2";
+
+/// Magic bytes for a branch of more than one layer.
+pub const LAYERED_BRANCH_MAGIC: [u8; 4] = *b"DTB3";
+
+/// Whether `bytes` are a branch, of any of its formats.
+pub fn is_branch(bytes: &[u8]) -> bool {
+    [BRANCH_MAGIC, SCHEMED_BRANCH_MAGIC, LAYERED_BRANCH_MAGIC]
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+}
 
 /// Header size: magic (4) + leaf_count (4).
 const HEADER_SIZE: usize = 8;
@@ -77,11 +102,27 @@ pub struct DictBranch {
     pub key_scheme: KeyScheme,
     /// The groups a [`KeyScheme::PrefixHash`] tree keys by value.
     pub raw_groups: RawGroups,
+    /// Where in `leaves` each layer after the first begins, in order.
+    pub layer_starts: Vec<usize>,
 }
 
 impl DictBranch {
     /// Encode branch to binary format for CAS storage.
     pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if !self.layer_starts.is_empty() {
+            buf.extend_from_slice(&LAYERED_BRANCH_MAGIC);
+            buf.extend_from_slice(&(self.layer_starts.len() as u32).to_le_bytes());
+            for &start in &self.layer_starts {
+                buf.extend_from_slice(&(start as u32).to_le_bytes());
+            }
+        }
+        self.encode_leaves(&mut buf);
+        buf
+    }
+
+    /// The branch but for its layers: every leaf, as one `DTB1` or `DTB2`.
+    fn encode_leaves(&self, buf: &mut Vec<u8>) {
         let leaf_count = self.leaves.len() as u32;
         let offset_table_size = self.leaves.len() * 4;
 
@@ -104,7 +145,8 @@ impl DictBranch {
             }
         };
         let total = header_size + offset_table_size + entries_size;
-        let mut buf = Vec::with_capacity(total);
+        buf.reserve(total);
+        let from = buf.len();
 
         // Header
         match self.key_scheme {
@@ -145,12 +187,40 @@ impl DictBranch {
             buf.extend_from_slice(l.address.as_bytes());
         }
 
-        debug_assert_eq!(buf.len(), total);
-        buf
+        debug_assert_eq!(buf.len() - from, total);
     }
 
     /// Decode branch from binary format.
     pub fn decode(data: &[u8]) -> io::Result<Self> {
+        if data.get(..4) != Some(&LAYERED_BRANCH_MAGIC) {
+            return Self::decode_leaves(data);
+        }
+        let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
+        let count = data
+            .get(4..8)
+            .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize)
+            .ok_or_else(|| invalid("dict branch: too small for its layers"))?;
+        let end = count
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(8))
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| invalid("dict branch: truncated layers"))?;
+        let mut branch = Self::decode_leaves(&data[end..])?;
+        branch.layer_starts = data[8..end]
+            .chunks_exact(4)
+            .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize)
+            .collect();
+        let mut last = 0;
+        for &start in &branch.layer_starts {
+            if start <= last || start >= branch.leaves.len() {
+                return Err(invalid("dict branch: a layer holds no leaf"));
+            }
+            last = start;
+        }
+        Ok(branch)
+    }
+
+    fn decode_leaves(data: &[u8]) -> io::Result<Self> {
         if data.len() < HEADER_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -243,7 +313,29 @@ impl DictBranch {
             leaves,
             key_scheme,
             raw_groups,
+            layer_starts: Vec::new(),
         })
+    }
+
+    /// Each layer's place in `leaves`, the oldest first; none in an empty tree.
+    pub fn layers(&self) -> impl DoubleEndedIterator<Item = std::ops::Range<usize>> + '_ {
+        let count = if self.leaves.is_empty() {
+            0
+        } else {
+            self.layer_starts.len() + 1
+        };
+        (0..count).map(|i| {
+            let start = if i == 0 { 0 } else { self.layer_starts[i - 1] };
+            let end = self.layer_starts.get(i).copied();
+            start..end.unwrap_or(self.leaves.len())
+        })
+    }
+
+    /// The tree's last key.
+    pub fn last_key(&self) -> Option<&[u8]> {
+        self.layers()
+            .map(|layer| self.leaves[layer.end - 1].last_key.as_slice())
+            .max()
     }
 
     /// How this tree keys values.
@@ -255,56 +347,40 @@ impl DictBranch {
     }
 
     /// The leaves that may hold keys in `[start, end)`; `end: None` runs
-    /// past the last key.
-    pub fn leaves_overlapping(&self, start: &[u8], end: Option<&[u8]>) -> std::ops::Range<usize> {
-        let lo = self
-            .leaves
-            .partition_point(|leaf| leaf.last_key.as_slice() < start);
-        let hi = match end {
-            Some(end) => self
-                .leaves
-                .partition_point(|leaf| leaf.first_key.as_slice() < end),
-            None => self.leaves.len(),
-        };
-        lo..hi.max(lo)
+    /// past the last key. In key order within each layer.
+    pub fn leaves_overlapping<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: Option<&'a [u8]>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.layers().flat_map(move |layer| {
+            let (from, leaves) = (layer.start, &self.leaves[layer]);
+            let lo = leaves.partition_point(|leaf| leaf.last_key.as_slice() < start);
+            let hi = match end {
+                Some(end) => leaves.partition_point(|leaf| leaf.first_key.as_slice() < end),
+                None => leaves.len(),
+            };
+            from + lo..from + hi.max(lo)
+        })
     }
 
-    /// Find the leaf index whose key range contains `target_key`.
-    ///
-    /// Uses binary search on `first_key`. Returns the index of the leaf
-    /// whose range includes `target_key`, or `None` if the key is outside
-    /// all ranges.
-    pub fn find_leaf(&self, target_key: &[u8]) -> Option<usize> {
-        if self.leaves.is_empty() {
-            return None;
-        }
+    /// The leaf of each layer whose key range contains `target_key`, the
+    /// oldest layer's first. The key is in one of them at most.
+    pub fn find_leaves<'a>(&'a self, target_key: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        self.layers()
+            .filter_map(move |layer| self.find_leaf_in(layer, target_key))
+    }
 
-        // Binary search: find the last leaf whose first_key <= target_key
-        let mut lo = 0usize;
-        let mut hi = self.leaves.len();
-
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.leaves[mid].first_key.as_slice() <= target_key {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-
-        // lo is now the first leaf whose first_key > target_key.
-        // The candidate is lo - 1.
-        if lo == 0 {
-            return None;
-        }
-        let idx = lo - 1;
-
-        // Verify the key falls within this leaf's range
-        if target_key <= self.leaves[idx].last_key.as_slice() {
-            Some(idx)
-        } else {
-            None
-        }
+    /// The leaf of `layer` whose key range contains `target_key`, by binary
+    /// search on `first_key`.
+    pub fn find_leaf_in(&self, layer: std::ops::Range<usize>, target_key: &[u8]) -> Option<usize> {
+        // The last leaf whose first_key <= target_key.
+        let from = layer.start;
+        let idx = self.leaves[layer]
+            .partition_point(|leaf| leaf.first_key.as_slice() <= target_key)
+            .checked_sub(1)?
+            + from;
+        (target_key <= self.leaves[idx].last_key.as_slice()).then_some(idx)
     }
 
     /// Total entry count across all leaves.
@@ -392,7 +468,7 @@ mod tests {
         assert_eq!(decoded.raw_groups, raw_groups);
         assert_eq!(decoded.leaves.len(), 3);
         assert_eq!(decoded.leaves[2].address, "cas://leaf_2");
-        assert_eq!(decoded.find_leaf(&id_to_branch_key(150)), Some(1));
+        assert_eq!(decoded.find_leaves(&id_to_branch_key(150)).next(), Some(1));
 
         for scheme_byte in [0, 1, 9] {
             let mut other = blob.clone();
@@ -409,11 +485,49 @@ mod tests {
     fn leaves_overlapping_a_range() {
         let branch = make_branch();
         let key = id_to_branch_key;
-        assert_eq!(branch.leaves_overlapping(&key(50), Some(&key(60))), 0..1);
-        assert_eq!(branch.leaves_overlapping(&key(50), Some(&key(150))), 0..2);
-        assert_eq!(branch.leaves_overlapping(&key(99), Some(&key(100))), 0..1);
-        assert_eq!(branch.leaves_overlapping(&key(150), None), 1..3);
-        assert_eq!(branch.leaves_overlapping(&key(300), None), 3..3);
+        assert!(branch.leaves_overlapping(&key(50), Some(&key(60))).eq(0..1));
+        assert!(branch
+            .leaves_overlapping(&key(50), Some(&key(150)))
+            .eq(0..2));
+        assert!(branch
+            .leaves_overlapping(&key(99), Some(&key(100)))
+            .eq(0..1));
+        assert!(branch.leaves_overlapping(&key(150), None).eq(1..3));
+        assert!(branch.leaves_overlapping(&key(300), None).eq(3..3));
+    }
+
+    /// A key is looked for in every layer, and a branch of one layer is
+    /// written as it was before there were any.
+    #[test]
+    fn a_branch_keeps_its_layers() {
+        let one = make_branch();
+        let mut two = make_branch();
+        two.leaves.push(BranchLeafEntry {
+            first_key: id_to_branch_key(150),
+            last_key: id_to_branch_key(400),
+            entry_count: 2,
+            address: "cas://leaf_3".into(),
+        });
+        two.layer_starts = vec![3];
+        let blob = two.encode();
+        assert_eq!(blob[..4], LAYERED_BRANCH_MAGIC);
+        assert!(is_branch(&blob) && is_branch(&one.encode()) && !is_branch(b"DTB"));
+        assert_eq!(one.encode()[..4], BRANCH_MAGIC);
+        let two = DictBranch::decode(&blob).unwrap();
+        let key = id_to_branch_key;
+        assert!(two.layers().eq([0..3, 3..4]));
+        assert!(two.find_leaves(&key(180)).eq([1, 3]));
+        assert!(two.find_leaves(&key(300)).eq([3]));
+        assert!(two.find_leaves(&key(20)).eq([0]));
+        assert!(two.leaves_overlapping(&key(190), None).eq([1, 2, 3]));
+        assert_eq!(two.last_key(), Some(key(400).as_slice()));
+        assert_eq!(two.total_entries(), 302);
+        for start in [0u32, 4] {
+            let mut other = blob.clone();
+            other[8..12].copy_from_slice(&start.to_le_bytes());
+            assert!(DictBranch::decode(&other).is_err(), "{start}");
+        }
+        assert!(DictBranch::decode(&blob[..10]).is_err());
     }
 
     #[test]
@@ -436,9 +550,9 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(branch.find_leaf(b"abc"), Some(0));
-        assert_eq!(branch.find_leaf(b"bcd"), Some(1));
-        assert_eq!(branch.find_leaf(b"zzz"), None);
+        assert_eq!(branch.find_leaves(b"abc").next(), Some(0));
+        assert_eq!(branch.find_leaves(b"bcd").next(), Some(1));
+        assert_eq!(branch.find_leaves(b"zzz").next(), None);
     }
 
     #[test]
@@ -447,7 +561,7 @@ mod tests {
         let blob = branch.encode();
         let decoded = DictBranch::decode(&blob).unwrap();
         assert_eq!(decoded.leaves.len(), 0);
-        assert_eq!(decoded.find_leaf(b"anything"), None);
+        assert_eq!(decoded.find_leaves(b"anything").next(), None);
     }
 
     #[test]

@@ -76,10 +76,13 @@ struct Flight {
 ///   panicked leader cannot orphan it (waiters then observe a closed channel
 ///   and retry rather than hang);
 /// - errors are propagated to current waiters but never cached — the slot is
-///   gone by then, so the next caller retries.
+///   gone by then, so the next caller retries;
+/// - a caller whose thread is blocked shares only with others so
+///   ([`crate::blocked`]).
 #[derive(Debug)]
 pub struct Flights<K> {
-    inflight: Mutex<HashMap<K, Flight>>,
+    /// Each by its key, and whether its callers' threads are blocked.
+    inflight: Mutex<HashMap<(K, bool), Flight>>,
     next_generation: AtomicU64,
 }
 
@@ -100,6 +103,7 @@ impl<K: Clone + Eq + std::hash::Hash> Flights<K> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = io::Result<Vec<u8>>>,
     {
+        let key = (key, crate::blocked::is_blocked());
         loop {
             // Decide leader vs waiter under the lock; release it before awaiting.
             let role = {
@@ -165,7 +169,7 @@ impl<K: Clone + Eq + std::hash::Hash> Flights<K> {
     /// `generation`. The generation check keeps removal ABA-safe: a stale guard
     /// from a cancelled leader must not evict a newer flight a different leader
     /// started for the same key.
-    fn finish(&self, key: &K, generation: u64) {
+    fn finish(&self, key: &(K, bool), generation: u64) {
         let mut map = self.inflight.lock();
         if map.get(key).is_some_and(|f| f.generation == generation) {
             map.remove(key);
@@ -188,7 +192,7 @@ enum FlightRole {
 /// a newer flight for the same key.
 struct FlightGuard<K: Clone + Eq + std::hash::Hash> {
     flights: Arc<Flights<K>>,
-    key: K,
+    key: (K, bool),
     generation: u64,
 }
 
@@ -1079,7 +1083,6 @@ fn is_cached_kind(kind: &ContentKind) -> bool {
         | ContentKind::HistorySidecar
         | ContentKind::GarbageRecord
         | ContentKind::StatsSketch
-        | ContentKind::SpatialIndex
         | ContentKind::AnnotationForwardBranch
         | ContentKind::AnnotationForwardLeaf
         | ContentKind::AnnotationReverseBranch
@@ -1378,6 +1381,28 @@ impl ContentStore for CachedContentStore {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A thread that blocks on a fetch does not wait for one its own task
+    /// leads, which is not polled until the thread is free again.
+    #[tokio::test]
+    async fn a_blocked_thread_does_not_wait_for_a_fetch_it_keeps_from_being_polled() {
+        use futures::FutureExt;
+        let flights = Arc::new(Flights::<u8>::default());
+        let led = flights.run(1, || async {
+            tokio::task::yield_now().await;
+            Ok(b"led".to_vec())
+        });
+        let mut led = std::pin::pin!(led);
+        assert!(led.as_mut().now_or_never().is_none());
+        let blocked = crate::blocked::blocked_on(|| {
+            flights
+                .run(1, || async { Ok(b"its own".to_vec()) })
+                .now_or_never()
+        });
+        assert_eq!(blocked.expect("answered at once").unwrap(), b"its own");
+        assert_eq!(led.await.unwrap(), b"led");
+        assert!(flights.inflight.lock().is_empty());
+    }
 
     /// wasm32-unknown-unknown returns `Unsupported` from every `std::fs`
     /// call. That MUST read as a cache miss (fall through to CAS fetch), not

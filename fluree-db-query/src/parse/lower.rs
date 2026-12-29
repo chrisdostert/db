@@ -524,7 +524,7 @@ fn lower_values_cell<E: IriEncoder>(cell: &UnresolvedValue, encoder: &E) -> Resu
                 }
             };
             Ok(Binding::lit(
-                FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                FlakeValue::TripleTerm(Arc::new(fluree_db_core::TripleTermValue {
                     s: encode(subject)?,
                     p: encode(predicate)?,
                     o,
@@ -1954,6 +1954,9 @@ fn lower_function_name(name: &str) -> Function {
         "substr" | "substring" => Function::Substr,
         "ucase" => Function::Ucase,
         "lcase" => Function::Lcase,
+        "fn:normalize-unicode" | "http://www.w3.org/2005/xpath-functions#normalize-unicode" => {
+            Function::NormalizeUnicode
+        }
         "contains" => Function::Contains,
         "strstarts" => Function::StrStarts,
         "strends" => Function::StrEnds,
@@ -2026,6 +2029,24 @@ fn lower_function_name(name: &str) -> Function {
         | "geo_distance"
         | "geodistance"
         | "http://www.opengis.net/def/function/geosparql/distance" => Function::GeofDistance,
+        "geof:sfcontains" | "http://www.opengis.net/def/function/geosparql/sfcontains" => {
+            Function::GeofSfContains
+        }
+        "geof:sfwithin" | "http://www.opengis.net/def/function/geosparql/sfwithin" => {
+            Function::GeofSfWithin
+        }
+        "geof:sfintersects" | "http://www.opengis.net/def/function/geosparql/sfintersects" => {
+            Function::GeofSfIntersects
+        }
+        "geof:intersection" | "http://www.opengis.net/def/function/geosparql/intersection" => {
+            Function::GeofIntersection
+        }
+        "geof:metriclength" | "http://www.opengis.net/def/function/geosparql/metriclength" => {
+            Function::GeofMetricLength
+        }
+        "geof:metricarea" | "http://www.opengis.net/def/function/geosparql/metricarea" => {
+            Function::GeofMetricArea
+        }
         // Fulltext scoring
         "fulltext" | "full_text" => Function::Fulltext,
         // List values & generators (drive UNWIND; also usable in BIND/SELECT)

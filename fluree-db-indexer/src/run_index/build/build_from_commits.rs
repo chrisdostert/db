@@ -23,7 +23,7 @@ use crate::run_index::runs::run_writer::{
 use crate::run_index::runs::spool::{
     link_chunk_run_files_to_flat, remap_commit_to_runs_with_op, remap_sorted_commit_v2_to_runs,
     remap_term_entry, term_key_of, MmapStringRemap, MmapSubjectRemap, SortedCommitMergeReaderV2,
-    SortedCommitReaderV2, SubjectRemap, TermRemapCtx,
+    SortedCommitReaderV2, StringRemap, SubjectRemap, TermRemapCtx,
 };
 use crate::run_index::runs::streaming_reader::{MergeSource, StreamingRunReader};
 use crate::stats::{stats_record_from_v2, SpotClassStats, DT_REF_ID};
@@ -31,6 +31,7 @@ use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::format::run_record_v2::{
     cmp_v2_for_order, identity_v2_for_order, RunRecordV2,
 };
+use fluree_db_binary_index::format::shape_cells::ShapeCells;
 use fluree_db_core::fd_limit::FdBudget;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::o_type_registry::OTypeRegistry;
@@ -113,6 +114,9 @@ pub struct CommitInput {
     /// Triple-term table `(path, record_count)` for the chunk's reification
     /// links, if it has any (see `SortedCommitInfo::term_table`).
     pub term_table: Option<(PathBuf, u64)>,
+    /// The cells of the chunk's shapes, if it has any (see
+    /// `SortedCommitInfo::shapes`).
+    pub shapes: Option<PathBuf>,
 }
 
 /// Configuration for the V3 build-from-commits pipeline.
@@ -1313,7 +1317,14 @@ pub fn build_indexes_from_commits(
                         let s_remap = MmapSubjectRemap::open(&commit.subject_remap_path)?;
                         let str_remap = MmapStringRemap::open(&commit.string_remap_path)?;
                         let term_ctx = term_ctx_for(commit, config_ref)?;
+                        let shapes = match &commit.shapes {
+                            Some(path) => ShapeCells::decode(&std::fs::read(path)?, |id| {
+                                StringRemap::get(&str_remap, id as usize)
+                            })?,
+                            None => ShapeCells::default(),
+                        };
                         let mut writer = MultiOrderRunWriter::new(MultiOrderConfig {
+                            shapes: Arc::new(shapes),
                             total_budget_bytes: per_thread_budget_bytes,
                             orders: graph_scope.secondary_orders().to_vec(),
                             base_run_dir: chunk_run_dir,
@@ -1425,7 +1436,7 @@ pub fn build_indexes_from_commits(
         skip_history: true, // Append-only: no time-travel data.
         g_id: config.g_id,
         progress: config.build_progress.clone(),
-        // Build the secondary orders (PSOT/POST/OPST) concurrently. SPOT has
+        // Build the secondary orders (PSOT/POST/OPST and the map) concurrently. SPOT has
         // already completed, so this concurrency no longer overlaps with the
         // class-membership heap. Taken from the SAME plan field the fan-in
         // share was divided by — never independently from worker_count — so
@@ -1463,7 +1474,7 @@ pub fn build_indexes_from_commits(
     // Total rows from the POST result (canonical count — avoids double-counting).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| o.base() == RunSortOrder::Post)
+        .find(|(o, _)| matches!(o, RunSortOrder::Post | RunSortOrder::PostG))
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results
@@ -1905,6 +1916,7 @@ where
 pub fn build_indexes_from_remapped_commits(
     commit_infos: &[crate::run_index::runs::spool::SortedCommitInfo],
     registry: &OTypeRegistry,
+    shapes: &Arc<ShapeCells>,
     config: &BuildConfig,
 ) -> io::Result<BuildResult> {
     use crate::run_index::runs::spool::{IdentityStringRemap, IdentitySubjectRemap};
@@ -1913,13 +1925,13 @@ pub fn build_indexes_from_remapped_commits(
         stage.store(BUILD_STAGE_REMAP, Ordering::Relaxed);
     }
 
-    // Phase 1: Remap sorted commits → V2 run files (with op) for all 4 orders.
+    // Phase 1: Remap sorted commits → V2 run files (with op) for every order.
     // Since records are already globally remapped, use identity remap tables.
     // The op byte (assert=1, retract=0) is preserved from V1 records so that
     // the merge/build phase can filter out retract-winners.
     let remap_start = Instant::now();
 
-    // A pooled build writes all five pooled orders from run files: the
+    // A pooled build writes every pooled order from run files: the
     // sorted commits are not merged into GSPO here as the import does.
     let scope = config.scope();
     let orders = if scope.is_pool() {
@@ -1928,6 +1940,7 @@ pub fn build_indexes_from_remapped_commits(
         RunSortOrder::all_build_orders().to_vec()
     };
     let mut writer = MultiOrderRunWriterWithOp::new(MultiOrderConfig {
+        shapes: Arc::clone(shapes),
         total_budget_bytes: config.run_budget_bytes,
         orders: orders.clone(),
         base_run_dir: config.run_dir.clone(),
@@ -1980,9 +1993,9 @@ pub fn build_indexes_from_remapped_commits(
         skip_history: false,          // Produce history sidecars for time-travel.
         g_id: config.g_id,
         progress: config.build_progress.clone(),
-        // Rebuild path builds all 4 orders here (no separate SPOT thread), so
+        // Rebuild path builds every order here (no separate SPOT thread), so
         // concurrency can cover all of them — which is why the fan-in share
-        // divides by 4, not the import path's 3. Concurrency and share both
+        // divides by one more than the import path's. Concurrency and share both
         // come from the same plan so they cannot drift apart.
         max_concurrency: rebuild_fd_plan.order_concurrency,
         fan_in_cap: rebuild_fd_plan.merge_fan_in_per_order,
@@ -1996,7 +2009,7 @@ pub fn build_indexes_from_remapped_commits(
     // Total rows from the POST result (canonical count).
     let total_rows = order_results
         .iter()
-        .find(|(o, _)| o.base() == RunSortOrder::Post)
+        .find(|(o, _)| matches!(o, RunSortOrder::Post | RunSortOrder::PostG))
         .map(|(_, r)| r.total_rows)
         .unwrap_or_else(|| {
             order_results
@@ -2102,6 +2115,7 @@ mod tests {
             lang_remap: vec![],
             types_map_path: None,
             term_table: None,
+            shapes: None,
         }]
     }
 
@@ -2140,8 +2154,8 @@ mod tests {
         let (result, _spot_class_stats) =
             build_indexes_from_commits(&commits, &config, None).unwrap();
 
-        // Should have results for all 4 orders.
-        assert_eq!(result.order_results.len(), 4);
+        // Should have results for all 5 orders, the map's of nothing.
+        assert_eq!(result.order_results.len(), 5);
         assert_eq!(result.total_rows, 3);
         assert_eq!(result.total_remapped, 3);
 
@@ -2261,6 +2275,7 @@ mod tests {
                 lang_remap: vec![],
                 types_map_path: None,
                 term_table: None,
+                shapes: None,
             });
         }
 
@@ -2390,6 +2405,7 @@ mod tests {
                 lang_remap: vec![],
                 types_map_path: None,
                 term_table: None,
+                shapes: None,
             });
         }
 
@@ -2558,6 +2574,7 @@ mod tests {
                 lang_remap: vec![],
                 types_map_path: Some(types0),
                 term_table: None,
+                shapes: None,
             },
             CommitInput {
                 commit_path: dir.path().join("unused1.fsv2"),
@@ -2567,6 +2584,7 @@ mod tests {
                 lang_remap: vec![],
                 types_map_path: Some(types1),
                 term_table: None,
+                shapes: None,
             },
         ];
 
@@ -2631,6 +2649,7 @@ mod tests {
                     lang_remap: vec![],
                     types_map_path: Some(types0),
                     term_table: None,
+                    shapes: None,
                 },
                 CommitInput {
                     commit_path: dir.path().join("unused1.fsv2"),
@@ -2640,6 +2659,7 @@ mod tests {
                     lang_remap: vec![],
                     types_map_path: Some(types1),
                     term_table: None,
+                    shapes: None,
                 },
             ];
 

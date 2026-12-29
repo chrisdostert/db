@@ -5,6 +5,9 @@
 //! - Concatenate results from all branches
 //! - Normalize output batches to a unified schema (padding missing vars with Unbound)
 //!
+//! A branch's rows are handed on as it produces them: only what the next output
+//! batch takes is held, however many rows a branch has.
+//!
 //! Correlation is essential: each branch must see the bindings from the current
 //! input solution (row).
 
@@ -39,8 +42,12 @@ pub struct UnionOperator {
     output_buffer: VecDeque<Batch>,
     /// Current input batch being processed
     current_input_batch: Option<Batch>,
-    /// Current row index in the input batch
+    /// Index of the row in the input batch whose branches are run next
     current_input_row: usize,
+    /// The branch being read, for the current input row
+    open_branch: Option<BoxedOperator>,
+    /// The branch to build once `open_branch` is read to its end
+    next_branch: usize,
     /// True once the child is exhausted; pending output may still need draining.
     input_exhausted: bool,
     /// Optional stats for selectivity-based pattern reordering in branches
@@ -65,8 +72,8 @@ pub struct UnionOperator {
     /// the whole budget is passed, not split). Set before `open()` via
     /// `set_row_budget`; `None` = unbudgeted (full branch drain).
     row_budget: Option<usize>,
-    /// F17 secondary lever: set once the buffered output meets `row_budget`, so
-    /// the union stops building further branches and pulling further input rows
+    /// F17 secondary lever: set once the output meets `row_budget`, so the union
+    /// stops reading its branches, building further ones and pulling input rows
     /// (the consuming LIMIT will not take more). Reset in `open`.
     budget_met: bool,
 }
@@ -108,6 +115,8 @@ impl UnionOperator {
             output_buffer: VecDeque::new(),
             current_input_batch: None,
             current_input_row: 0,
+            open_branch: None,
+            next_branch: 0,
             input_exhausted: false,
             stats,
             planning,
@@ -247,6 +256,8 @@ impl Operator for UnionOperator {
         self.output_buffer.clear();
         self.current_input_batch = None;
         self.current_input_row = 0;
+        self.open_branch = None;
+        self.next_branch = 0;
         self.input_exhausted = false;
         self.budget_met = false;
         self.input_batches_seen = 0;
@@ -286,89 +297,33 @@ impl Operator for UnionOperator {
                 return Ok(None);
             }
 
-            // Ensure we have an input batch to process.
-            if self.current_input_batch.is_none()
-                || self.current_input_row
-                    >= self
-                        .current_input_batch
-                        .as_ref()
-                        .map(super::binding::Batch::len)
-                        .unwrap_or(0)
-            {
-                // Fetch next non-empty batch from child.
-                let next = match self.child.next_batch(ctx).await? {
-                    Some(b) if !b.is_empty() => b,
-                    Some(_) => continue,
-                    None => {
-                        self.input_exhausted = true;
-                        continue;
-                    }
+            // The open branch's next rows.
+            if let Some(mut branch) = self.open_branch.take() {
+                let next = branch.next_batch(ctx).await?;
+                ctx.check_cancelled()?;
+                let Some(batch) = next else {
+                    branch.close();
+                    continue;
                 };
-                self.input_batches_seen += 1;
-                self.max_input_batch_len = self.max_input_batch_len.max(next.len());
-                self.current_input_batch = Some(next);
-                self.current_input_row = 0;
-            }
-
-            // Process one input row: execute all branches with this row as seed.
-            let input_batch = self.current_input_batch.as_ref().unwrap().clone();
-            let row_idx = self.current_input_row;
-            self.current_input_row += 1;
-            self.input_rows_seen += 1;
-
-            // Pass effective schema as required vars so branches trim internally
-            let branch_downstream_vars: Option<&[VarId]> =
-                if self.effective_schema.len() < self.unified_schema.len() {
-                    Some(&self.effective_schema)
-                } else {
-                    None
-                };
-
-            for (branch_slot, branch_patterns) in (0u32..).zip(&self.branches) {
-                self.branch_execs += 1;
-                let seed = SeedOperator::from_batch_row(&input_batch, row_idx);
-                let mut branch_op = crate::analyze::adopt(
-                    build_where_operators_seeded(
-                        Some(Box::new(seed)),
-                        branch_patterns,
-                        self.stats.clone(),
-                        branch_downstream_vars,
-                        &self.planning,
-                    )?,
-                    branch_slot,
-                );
-
-                // F17: give each freshly-built branch tree the LIMIT budget so
-                // its scan caps its materialize window at `budget` rows instead
-                // of draining the whole table. Re-applied per branch (each branch
-                // independently gets the full budget); no cross-branch decrement.
-                if let Some(b) = self.row_budget {
-                    branch_op.set_row_budget(b);
+                self.open_branch = Some(branch);
+                if batch.is_empty() {
+                    continue;
                 }
-                branch_op.open(ctx).await?;
-                while let Some(batch) = branch_op.next_batch(ctx).await? {
-                    ctx.check_cancelled()?;
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    let normalized = self.normalize_batch(batch)?;
-                    self.output_batches_buffered += 1;
-                    self.output_rows_buffered += normalized.len();
-                    self.max_output_batch_len = self.max_output_batch_len.max(normalized.len());
-                    self.pending_output_rows += normalized.len();
-                    self.output_buffer.push_back(normalized);
-                    ctx.check_cancelled()?;
-                }
-                branch_op.close();
+                let normalized = self.normalize_batch(batch)?;
+                self.output_batches_buffered += 1;
+                self.output_rows_buffered += normalized.len();
+                self.max_output_batch_len = self.max_output_batch_len.max(normalized.len());
+                self.pending_output_rows += normalized.len();
+                self.output_buffer.push_back(normalized);
 
-                // F17 secondary lever: once the buffered output meets the row
-                // budget, stop building further branches (and pulling further
-                // input rows) — the consuming LIMIT will not take more, so it is
+                // F17 secondary lever: once the output meets the row budget,
+                // stop reading this branch, building further ones and pulling
+                // further input rows — the consuming LIMIT will not take more, so it is
                 // pure waste. SOUND on two counts: (1) a budget reaches the union
                 // ONLY when every operator between it and the LIMIT is
                 // row/order-preserving (Sort, Distinct, GroupAggregate, … ABSORB
                 // the budget), so the consumer wants an arbitrary k-subset
-                // (rows_only) and any `budget` buffered rows are a valid answer;
+                // (rows_only) and any `budget` rows are a valid answer;
                 // (2) the check fires only when the budget is actually MET — an
                 // under-filled branch (fewer than `budget` rows so far) does NOT
                 // trip it, so a rare branch-1 still lets branch-2 run and add its
@@ -396,16 +351,81 @@ impl Operator for UnionOperator {
                 // than count (1) above, so verify it there when touching `graph.rs`.
                 if self
                     .row_budget
-                    .is_some_and(|b| self.pending_output_rows >= b)
+                    .is_some_and(|b| self.output_rows_buffered >= b)
                 {
                     self.budget_met = true;
-                    break;
+                    if let Some(mut branch) = self.open_branch.take() {
+                        branch.close();
+                    }
                 }
+                continue;
             }
+
+            // Ensure we have an input row to process.
+            let Some(input_batch) = self
+                .current_input_batch
+                .as_ref()
+                .filter(|b| self.current_input_row < b.len())
+            else {
+                // Fetch next non-empty batch from child.
+                match self.child.next_batch(ctx).await? {
+                    Some(next) if !next.is_empty() => {
+                        self.input_batches_seen += 1;
+                        self.input_rows_seen += next.len();
+                        self.max_input_batch_len = self.max_input_batch_len.max(next.len());
+                        self.current_input_batch = Some(next);
+                        self.current_input_row = 0;
+                        self.next_branch = 0;
+                    }
+                    Some(_) => {}
+                    None => self.input_exhausted = true,
+                }
+                continue;
+            };
+            let Some(branch_patterns) = self.branches.get(self.next_branch) else {
+                self.current_input_row += 1;
+                self.next_branch = 0;
+                continue;
+            };
+
+            // Open the next branch, with the input row as its seed.
+            // Pass effective schema as required vars so branches trim internally
+            let branch_downstream_vars: Option<&[VarId]> =
+                if self.effective_schema.len() < self.unified_schema.len() {
+                    Some(&self.effective_schema)
+                } else {
+                    None
+                };
+            let seed = SeedOperator::from_batch_row(input_batch, self.current_input_row);
+            let mut branch = crate::analyze::adopt(
+                build_where_operators_seeded(
+                    Some(Box::new(seed)),
+                    branch_patterns,
+                    self.stats.clone(),
+                    branch_downstream_vars,
+                    &self.planning,
+                )?,
+                self.next_branch as u32,
+            );
+            self.branch_execs += 1;
+            self.next_branch += 1;
+
+            // F17: give each freshly-built branch tree the LIMIT budget so
+            // its scan caps its materialize window at `budget` rows instead
+            // of draining the whole table. Re-applied per branch (each branch
+            // independently gets the full budget); no cross-branch decrement.
+            if let Some(b) = self.row_budget {
+                branch.set_row_budget(b);
+            }
+            branch.open(ctx).await?;
+            self.open_branch = Some(branch);
         }
     }
 
     fn close(&mut self) {
+        if let Some(mut branch) = self.open_branch.take() {
+            branch.close();
+        }
         self.child.close();
         self.output_buffer.clear();
         self.state = OperatorState::Closed;
@@ -874,5 +894,33 @@ mod tests {
         let (branch_execs, total) = run_union(op, &ctx).await;
         assert_eq!(branch_execs, 2, "without a budget both branches always run");
         assert_eq!(total, 3);
+    }
+
+    /// A branch far larger than a batch is handed on as it is read, not held.
+    #[tokio::test]
+    async fn a_large_branch_is_handed_on_as_it_is_read() {
+        let snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars).with_batch_size(10);
+        // A branch that yields a hundred batches, then one of a row.
+        let rows =
+            |from: i64| two_values_branches(&(from..from + 10).collect::<Vec<_>>(), &[]).remove(0);
+        let many = vec![Pattern::Union((0..100).map(|i| rows(i * 10)).collect())];
+        let one = two_values_branches(&[-1], &[]).remove(0);
+        let mut op = UnionOperator::new(
+            unit_seed_child(),
+            vec![many, one],
+            None,
+            crate::temporal_mode::PlanningContext::current(),
+        );
+        op.open(&ctx).await.unwrap();
+        let (mut total, mut held) = (0, 0);
+        while let Some(b) = op.next_batch(&ctx).await.unwrap() {
+            total += b.len();
+            held = held.max(op.pending_output_rows + b.len());
+        }
+        assert_eq!(total, 1_001);
+        assert_eq!(op.branch_execs, 2);
+        assert!(held <= 20, "{held} rows held at once");
     }
 }

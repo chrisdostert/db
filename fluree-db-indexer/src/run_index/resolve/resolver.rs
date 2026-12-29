@@ -108,9 +108,6 @@ pub struct CommitResolver {
     /// Optional per-(graph, property) stats hook. When set, `on_record()` is
     /// called for every resolved user-data op (not txn-meta).
     stats_hook: Option<crate::stats::IdStatsHook>,
-    /// Optional spatial geometry collection hook. When set, `on_op()` is
-    /// called for every resolved user-data op to collect non-POINT WKT geometries.
-    spatial_hook: Option<crate::spatial_hook::SpatialHook>,
     /// Optional fulltext collection hook. When set, `on_op()` is called for
     /// every resolved user-data op to route `@fulltext`-typed string values
     /// and values on configured full-text properties into BM25 arena building.
@@ -134,7 +131,6 @@ impl CommitResolver {
             ns_prefixes: fluree_db_core::default_namespace_codes(),
             hasher: Xxh3::new(),
             stats_hook: None,
-            spatial_hook: None,
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
             decimal_encoding: fluree_db_core::DecimalEncoding::default(),
@@ -154,16 +150,6 @@ impl CommitResolver {
     /// Take the stats hook out of the resolver (for finalization / merge).
     pub fn take_stats_hook(&mut self) -> Option<crate::stats::IdStatsHook> {
         self.stats_hook.take()
-    }
-
-    /// Set the spatial geometry collection hook for non-POINT WKT geometries.
-    pub fn set_spatial_hook(&mut self, hook: crate::spatial_hook::SpatialHook) {
-        self.spatial_hook = Some(hook);
-    }
-
-    /// Take the spatial hook out of the resolver (for finalization).
-    pub fn take_spatial_hook(&mut self) -> Option<crate::spatial_hook::SpatialHook> {
-        self.spatial_hook.take()
     }
 
     /// Set the fulltext collection hook for `@fulltext`-typed literals.
@@ -211,7 +197,7 @@ impl CommitResolver {
         commit_ops.for_each_op(|raw_op: RawOp<'_>| {
             // resolve_single_op returns Ok(None) for vector retractions with
             // no matching assertion (a no-op). Skip emitting anything for
-            // those — neither a record nor a stats/spatial/fulltext side-effect.
+            // those — neither a record nor a stats/fulltext side-effect.
             let Some(record) = self.resolve_single_op(&raw_op, t, dicts)? else {
                 return Ok(());
             };
@@ -239,17 +225,6 @@ impl CommitResolver {
                     integer: None,
                     o_type: None,
                 });
-            }
-
-            // Feed raw op to spatial hook (needs raw WKT string + resolved IDs)
-            if let Some(ref mut spatial) = self.spatial_hook {
-                spatial.on_op(
-                    &raw_op,
-                    record.g_id,
-                    record.s_id.as_u64(),
-                    record.p_id,
-                    t as i64,
-                );
             }
 
             // Feed resolved record to fulltext hook — routes `@fulltext`-datatype
@@ -1143,10 +1118,6 @@ pub struct SharedResolverState {
     /// Datatype dict ID → ValueTypeTag mapping, populated at insertion time.
     /// Indexed by dt_id (u32). Pre-seeded with reserved entries in `new()`.
     pub dt_tags: Vec<fluree_db_core::value_id::ValueTypeTag>,
-    /// Optional spatial geometry collection hook. When set, `on_op()` is
-    /// called for every resolved user-data op to collect non-POINT WKT geometries.
-    /// Subject IDs in entries are chunk-local and must be remapped after dict merge.
-    pub spatial_hook: Option<crate::spatial_hook::SpatialHook>,
     /// Optional fulltext collection hook. When set, `on_op()` is called for
     /// every resolved user-data op to route `@fulltext`-typed string values
     /// and values on configured full-text properties into BM25 arena building.
@@ -1224,7 +1195,6 @@ impl SharedResolverState {
             vectors: FxHashMap::default(),
             vector_fact_handles: FxHashMap::default(),
             dt_tags,
-            spatial_hook: None,
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
             schema_hook: None,
@@ -1379,7 +1349,6 @@ impl SharedResolverState {
             vectors: FxHashMap::default(),
             vector_fact_handles: FxHashMap::default(),
             dt_tags,
-            spatial_hook: None,
             fulltext_hook: None,
             fulltext_hook_config: crate::fulltext_hook::FulltextHookConfig::default(),
             schema_hook: None,
@@ -1639,7 +1608,7 @@ impl SharedResolverState {
         // Resolve user-data ops into chunk-local records.
         let walked = commit_ops.for_each_op(|raw_op: RawOp<'_>| {
             // An op a later drop took feeds nothing: no record, no schema,
-            // no spatial or full-text entry.
+            // no full-text entry.
             match self.dropped_later(&raw_op, t) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -1672,7 +1641,7 @@ impl SharedResolverState {
             }
 
             // Skip vector retractions with no matching assertion: a no-op
-            // shouldn't drive any side-effect (stats / spatial / fulltext).
+            // shouldn't drive any side-effect (stats / fulltext).
             let record = match self.resolve_op_chunk(&raw_op, t, chunk) {
                 Ok(Some(record)) => record,
                 Ok(None) => return Ok(()),
@@ -1694,19 +1663,6 @@ impl SharedResolverState {
                 &self.ns_prefixes,
                 chunk,
             );
-
-            // Feed raw op to spatial hook (needs raw WKT string + resolved IDs).
-            // Note: record.s_id is chunk-local here; subject IDs in spatial entries
-            // must be remapped after dict merge (Phase C).
-            if let Some(ref mut spatial) = self.spatial_hook {
-                spatial.on_op(
-                    &raw_op,
-                    record.g_id,
-                    record.s_id.as_u64(),
-                    record.p_id,
-                    t as i64,
-                );
-            }
 
             // Feed resolved record to fulltext hook — routes `@fulltext`-datatype
             // values (always English) and configured-property values (language

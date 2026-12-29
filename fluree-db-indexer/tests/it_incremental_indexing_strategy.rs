@@ -277,7 +277,8 @@ fn reverse_dict_incremental_only_rewrites_affected_leaf_and_lookups_still_work()
     // Choose a new key that routes to exactly one existing leaf.
     let new_key = b"k0100x".to_vec();
     let leaf_idx = existing_branch
-        .find_leaf(&new_key)
+        .find_leaves(&new_key)
+        .next()
         .expect("expected key to route to a leaf");
 
     let new_entries = vec![ReverseEntry {

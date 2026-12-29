@@ -1108,6 +1108,8 @@ pub enum Function {
     Substr,
     Ucase,
     Lcase,
+    /// `fn:normalize-unicode`: a string in a Unicode normalization form.
+    NormalizeUnicode,
     Contains,
     StrStarts,
     StrEnds,
@@ -1252,6 +1254,18 @@ pub enum Function {
     // Geospatial functions
     // =========================================================================
     GeofDistance,
+    /// `geof:sfContains`: the first geometry contains the second.
+    GeofSfContains,
+    /// `geof:sfWithin`: the first geometry is within the second.
+    GeofSfWithin,
+    /// `geof:sfIntersects`: the geometries share a point.
+    GeofSfIntersects,
+    /// `geof:intersection`: what two geometries share.
+    GeofIntersection,
+    /// `geof:metricArea`: a geometry's area, in square meters.
+    GeofMetricArea,
+    /// `geof:metricLength`: how long a geometry's lines are, in meters.
+    GeofMetricLength,
 
     // =========================================================================
     // Fulltext scoring functions
@@ -1393,6 +1407,7 @@ impl Function {
             | Function::Substr
             | Function::Ucase
             | Function::Lcase
+            | Function::NormalizeUnicode
             | Function::Contains
             | Function::StrStarts
             | Function::StrEnds
@@ -1459,6 +1474,12 @@ impl Function {
             | Function::CosineSimilarity
             | Function::EuclideanDistance
             | Function::GeofDistance
+            | Function::GeofSfContains
+            | Function::GeofSfWithin
+            | Function::GeofSfIntersects
+            | Function::GeofIntersection
+            | Function::GeofMetricArea
+            | Function::GeofMetricLength
             | Function::Bound
             | Function::If
             | Function::Coalesce

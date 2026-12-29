@@ -458,7 +458,7 @@ impl EncObj {
 fn is_arena_o_type(o_type: u16) -> bool {
     matches!(
         OType::from_u16(o_type).decode_kind(),
-        DecodeKind::NumBigArena | DecodeKind::VectorArena | DecodeKind::SpatialArena
+        DecodeKind::NumBigArena | DecodeKind::VectorArena | DecodeKind::MapCell
     )
 }
 

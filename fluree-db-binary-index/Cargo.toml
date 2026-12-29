@@ -19,6 +19,7 @@ test-counters = []
 
 [dependencies]
 fluree-db-core = { path = "../fluree-db-core" }
+fluree-db-spatial = { path = "../fluree-db-spatial" }
 fluree-vocab = { path = "../fluree-vocab" }
 
 # Core dependencies
@@ -75,11 +76,10 @@ harness = false
 [lints]
 workspace = true
 
-# Native: full tokio + mmap + real spatial provider; core's filesystem backends.
+# Native: full tokio + mmap; core's filesystem backends.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 moka = { workspace = true }
 fluree-db-core = { path = "../fluree-db-core", features = ["native"] }
-fluree-db-spatial = { path = "../fluree-db-spatial" }
 tokio = { workspace = true }
 memmap2 = "0.9"
 

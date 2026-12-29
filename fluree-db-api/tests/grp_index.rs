@@ -39,6 +39,8 @@ mod it_leaf_rows_wiring;
 mod it_ledger_info_reindex_cache;
 #[path = "it_ledger_info_reindex_size.rs"]
 mod it_ledger_info_reindex_size;
+#[path = "it_map_order.rs"]
+mod it_map_order;
 #[path = "it_memory_storage_reads.rs"]
 mod it_memory_storage_reads;
 #[path = "it_notify_incremental.rs"]

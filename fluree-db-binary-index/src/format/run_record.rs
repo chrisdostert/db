@@ -329,6 +329,8 @@ pub fn cmp_for_order(order: RunSortOrder) -> fn(&RunRecord, &RunRecord) -> Order
         RunSortOrder::PsotG => cmp_psot_g,
         RunSortOrder::PostG => cmp_post_g,
         RunSortOrder::OpstG => cmp_opst_g,
+        RunSortOrder::Cell => cmp_post,
+        RunSortOrder::CellG => cmp_post_g,
     }
 }
 
@@ -339,6 +341,11 @@ pub fn cmp_for_order(order: RunSortOrder) -> fn(&RunRecord, &RunRecord) -> Order
 /// for small named graphs: each carries `g_id` per row, `SpotG`..`OpstG`
 /// compare it after the base order's columns (so cross-graph prefixes stay
 /// contiguous) and `Gspo` leads with it (one graph's rows are contiguous).
+///
+/// `Cell` holds the graph's geometries by place: one row for each map cell a
+/// geometry covers, laid out as POST with the cell as the object key. It is
+/// the one order whose rows are not the facts themselves, so no scan of facts
+/// may read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RunSortOrder {
@@ -351,6 +358,8 @@ pub enum RunSortOrder {
     PsotG = 6,
     PostG = 7,
     OpstG = 8,
+    Cell = 9,
+    CellG = 10,
 }
 
 impl PartialOrd for RunSortOrder {
@@ -378,6 +387,8 @@ impl RunSortOrder {
             6 => Some(Self::PsotG),
             7 => Some(Self::PostG),
             8 => Some(Self::OpstG),
+            9 => Some(Self::Cell),
+            10 => Some(Self::CellG),
             _ => None,
         }
     }
@@ -409,6 +420,8 @@ impl RunSortOrder {
             Self::PsotG => "psot_g",
             Self::PostG => "post_g",
             Self::OpstG => "opst_g",
+            Self::Cell => "cell",
+            Self::CellG => "cell_g",
         }
     }
 
@@ -424,19 +437,23 @@ impl RunSortOrder {
             "psot_g" => Some(Self::PsotG),
             "post_g" => Some(Self::PostG),
             "opst_g" => Some(Self::OpstG),
+            "cell" => Some(Self::Cell),
+            "cell_g" => Some(Self::CellG),
             _ => None,
         }
     }
 
-    /// All orders that should be built during index generation.
+    /// All orders that should be built during index generation. The map order
+    /// (last) has rows only for a graph's geometries; the others each hold
+    /// every fact.
     pub fn all_build_orders() -> &'static [RunSortOrder] {
-        &[Self::Spot, Self::Psot, Self::Post, Self::Opst]
+        &[Self::Spot, Self::Psot, Self::Post, Self::Opst, Self::Cell]
     }
 
     /// Secondary orders (all except SPOT). Used when SPOT is built separately
     /// from sorted commit files via streaming k-way merge.
     pub fn secondary_orders() -> &'static [RunSortOrder] {
-        &[Self::Psot, Self::Post, Self::Opst]
+        &[Self::Psot, Self::Post, Self::Opst, Self::Cell]
     }
 
     /// Orders of the pooled tree.
@@ -447,29 +464,49 @@ impl RunSortOrder {
             Self::PsotG,
             Self::PostG,
             Self::OpstG,
+            Self::CellG,
         ]
     }
 
     /// Pooled orders built from run files. `Gspo` comes from the
     /// `(g_id, SPOT)`-sorted commit files, as `Spot` does for a single graph.
     pub fn pool_secondary_orders() -> &'static [RunSortOrder] {
-        &[Self::SpotG, Self::PsotG, Self::PostG, Self::OpstG]
+        &[
+            Self::SpotG,
+            Self::PsotG,
+            Self::PostG,
+            Self::OpstG,
+            Self::CellG,
+        ]
+    }
+
+    /// Whether this is the map order: rows derived from the geometry facts
+    /// (`shape_cells`), so a graph with none has no tree for it, and it is
+    /// never a place to read facts from.
+    #[inline]
+    pub fn is_map(self) -> bool {
+        matches!(self, Self::Cell | Self::CellG)
     }
 
     /// Whether this order belongs to the pooled tree (rows carry `g_id`).
     #[inline]
     pub fn is_pooled(self) -> bool {
-        (self as u8) >= Self::Gspo as u8
+        match self {
+            Self::Spot | Self::Psot | Self::Post | Self::Opst | Self::Cell => false,
+            Self::Gspo | Self::SpotG | Self::PsotG | Self::PostG | Self::OpstG | Self::CellG => {
+                true
+            }
+        }
     }
 
     /// The dedicated order whose columns and segmentation this order uses.
-    /// `Gspo` lays out its columns as SPOT does.
+    /// `Gspo` lays out its columns as SPOT does, `Cell` as POST does.
     #[inline]
     pub fn base(self) -> RunSortOrder {
         match self {
             Self::Spot | Self::Gspo | Self::SpotG => Self::Spot,
             Self::Psot | Self::PsotG => Self::Psot,
-            Self::Post | Self::PostG => Self::Post,
+            Self::Post | Self::PostG | Self::Cell | Self::CellG => Self::Post,
             Self::Opst | Self::OpstG => Self::Opst,
         }
     }
@@ -483,6 +520,7 @@ impl RunSortOrder {
             Self::Post | Self::PostG => Self::PostG,
             Self::Opst | Self::OpstG => Self::OpstG,
             Self::Gspo => Self::Gspo,
+            Self::Cell | Self::CellG => Self::CellG,
         }
     }
 }
@@ -814,7 +852,7 @@ mod tests {
         assert_eq!(RunSortOrder::from_u8(3), Some(RunSortOrder::Opst));
         assert_eq!(RunSortOrder::from_u8(4), Some(RunSortOrder::Gspo));
         assert_eq!(RunSortOrder::from_u8(8), Some(RunSortOrder::OpstG));
-        assert_eq!(RunSortOrder::from_u8(9), None);
+        assert_eq!(RunSortOrder::from_u8(11), None);
         assert_eq!(RunSortOrder::from_u8(255), None);
         for &o in RunSortOrder::all_build_orders()
             .iter()
@@ -829,9 +867,9 @@ mod tests {
     fn pooled_orders_map_to_their_base() {
         for &o in RunSortOrder::all_build_orders() {
             assert!(!o.is_pooled());
-            assert_eq!(o.base(), o);
             assert!(o.pooled().is_pooled());
-            assert_eq!(o.pooled().base(), o);
+            assert_eq!(o.pooled().base(), o.base());
+            assert_eq!(o.base() == o, !o.is_map());
         }
         for &o in RunSortOrder::pool_build_orders() {
             assert!(o.is_pooled());
@@ -849,13 +887,29 @@ mod tests {
     }
 
     #[test]
+    fn the_cell_order_lays_out_as_post_and_keeps_its_own_identity() {
+        for (order, pooled, wire) in [
+            (RunSortOrder::Cell, false, 9),
+            (RunSortOrder::CellG, true, 10),
+        ] {
+            assert_eq!(order.base(), RunSortOrder::Post);
+            assert_eq!(order.pooled(), RunSortOrder::CellG);
+            assert_eq!(order.is_pooled(), pooled);
+            assert_eq!(order.to_wire_id(), wire);
+            assert_eq!(RunSortOrder::from_wire_id(wire), Some(order));
+            assert_eq!(RunSortOrder::from_dir_name(order.dir_name()), Some(order));
+        }
+    }
+
+    #[test]
     fn test_all_build_orders() {
         let orders = RunSortOrder::all_build_orders();
-        assert_eq!(orders.len(), 4);
+        assert_eq!(orders.len(), 5);
         assert_eq!(orders[0], RunSortOrder::Spot);
         assert_eq!(orders[1], RunSortOrder::Psot);
         assert_eq!(orders[2], RunSortOrder::Post);
         assert_eq!(orders[3], RunSortOrder::Opst);
+        assert_eq!(orders[4], RunSortOrder::Cell);
     }
 
     // ---- PSOT comparator tests ----

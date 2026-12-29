@@ -121,7 +121,7 @@
   - [Datalog rules engine](design/rules-engine.md)
   - [Edge annotations (storage internals)](design/edge-annotations.md)
   - [Cypher sequential writes (multi-clause MERGE composition)](design/cypher-sequential-writes.md)
-  - [Spatial index (GeoPoint + S2)](design/spatial-index.md)
+  - [Spatial index](design/spatial-index.md)
   - [Namespace allocation and fallback modes](design/namespace-allocation.md)
   - [Ontology imports (`f:schemaSource` + `owl:imports`)](design/ontology-imports.md)
   - [Cross-ledger model enforcement](design/cross-ledger-model-enforcement.md)

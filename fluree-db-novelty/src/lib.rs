@@ -363,12 +363,16 @@ struct Segment {
     size: usize,
 }
 
+/// How many flakes a batch holds for its four orders to be sorted side by side.
+const SORT_TOGETHER: usize = 2048;
+
 impl Segment {
     /// Build a segment from a batch of flakes, sorting the four index orders.
     ///
-    /// `parallel` uses the rayon pool for each sort — worth it for the large
-    /// single-segment builds in [`Novelty::bulk_apply_commits`], not for the
-    /// small per-commit batches where the pool hand-off would dominate.
+    /// `parallel` uses the rayon pool within each sort — worth it for the large
+    /// single-segment builds in [`Novelty::bulk_apply_commits`]. A batch of
+    /// [`SORT_TOGETHER`] or more is sorted into its orders side by side either
+    /// way; in a smaller one the pool hand-off would dominate.
     fn build(flakes: Vec<Flake>, parallel: bool) -> Self {
         let n = flakes.len();
         let order_by = |index: IndexType| -> Vec<u32> {
@@ -386,10 +390,17 @@ impl Segment {
             v
         };
 
-        let spot = order_by(IndexType::Spot);
-        let psot = order_by(IndexType::Psot);
-        let post = order_by(IndexType::Post);
-        let opst = order_by(IndexType::Opst);
+        let ((spot, psot), (post, opst)) = if n < SORT_TOGETHER {
+            (
+                (order_by(IndexType::Spot), order_by(IndexType::Psot)),
+                (order_by(IndexType::Post), order_by(IndexType::Opst)),
+            )
+        } else {
+            rayon::join(
+                || rayon::join(|| order_by(IndexType::Spot), || order_by(IndexType::Psot)),
+                || rayon::join(|| order_by(IndexType::Post), || order_by(IndexType::Opst)),
+            )
+        };
 
         let mut min_t = i64::MAX;
         let mut max_t = i64::MIN;
@@ -498,10 +509,16 @@ impl Segment {
     /// The flakes after `cutoff_t`, as a segment. Each of the four orders is
     /// filtered rather than re-sorted — dropping flakes leaves the survivors
     /// in order — so trimming a large segment at an index publish costs a
-    /// pass over it, not four sorts. `None` when nothing survives.
+    /// pass over it, not four sorts. Each list is made as long as what it
+    /// holds: one grown as it fills keeps up to as much room again, for as
+    /// long as the segment lives. `None` when nothing survives.
     fn after(&self, cutoff_t: i64) -> Option<Segment> {
+        let kept = self.flakes.iter().filter(|f| f.t > cutoff_t).count();
+        if kept == 0 {
+            return None;
+        }
         let mut remap: Vec<u32> = vec![u32::MAX; self.flakes.len()];
-        let mut flakes = Vec::new();
+        let mut flakes = Vec::with_capacity(kept);
         let mut min_t = i64::MAX;
         let mut max_t = i64::MIN;
         let mut size = 0usize;
@@ -514,17 +531,13 @@ impl Segment {
                 flakes.push(f.clone());
             }
         }
-        if flakes.is_empty() {
-            return None;
-        }
         let filter = |order: &[u32]| -> Vec<u32> {
-            order
-                .iter()
-                .filter_map(|&i| {
-                    let mapped = remap[i as usize];
-                    (mapped != u32::MAX).then_some(mapped)
-                })
-                .collect()
+            let mut out = Vec::with_capacity(kept);
+            out.extend(order.iter().filter_map(|&i| {
+                let mapped = remap[i as usize];
+                (mapped != u32::MAX).then_some(mapped)
+            }));
+            out
         };
         Some(Segment {
             seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3555,6 +3568,20 @@ mod tests {
                     size_class(c, t) + 1
                 );
             }
+        }
+    }
+
+    /// What an index publish leaves of a segment takes the room it needs, no
+    /// more: it lives until the next publish, and may be most of novelty.
+    #[test]
+    fn a_trimmed_segment_holds_no_spare_room() {
+        let flakes: Vec<Flake> = (0..100u16)
+            .map(|s| make_flake(s, 1, i64::from(s), if s < 30 { 1 } else { 2 }, true))
+            .collect();
+        let kept = Segment::build(flakes, true).after(1).unwrap();
+        assert_eq!((kept.flakes.len(), kept.flakes.capacity()), (70, 70));
+        for order in [&kept.spot, &kept.psot, &kept.post, &kept.opst] {
+            assert_eq!((order.len(), order.capacity()), (70, 70));
         }
     }
 

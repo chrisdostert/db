@@ -323,8 +323,7 @@ fn reads_triple(patterns: &[Pattern], t: &TriplePattern) -> bool {
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => false,
+        | Pattern::MapSearch(_) => false,
     })
 }
 

@@ -21,7 +21,6 @@ use fluree_db_core::{
 };
 
 use crate::term_source::{binary_range_provider, TermSource};
-use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
 use fluree_vocab::namespaces::{FLUREE_DB, JSON_LD, OGC_GEO, RDF, XSD};
 use fluree_vocab::{geo_names, xsd_names};
 use rustc_hash::FxHashMap;
@@ -274,7 +273,7 @@ pub type SubjectIriCache = Arc<Mutex<FxHashMap<(u64, u64), Arc<str>>>>;
 /// ([`OverlayOpsCache`](crate::fast_path_common::OverlayOpsCache)).
 pub type SharedOverlayOpsCache = Arc<crate::fast_path_common::OverlayOpsCache>;
 
-/// Map from `(graph_id, predicate_id, lang_id)` to fulltext BoW arenas used
+/// Map from `(graph_id, predicate_id, lang_id)` to fulltext arenas used
 /// by `fulltext()` BM25 scoring.
 pub type FulltextProviders = HashMap<(GraphId, u32, u16), Arc<FulltextArena>>;
 
@@ -494,13 +493,7 @@ pub struct ExecutionContext<'a> {
     pub binary_g_id: GraphId,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
-    /// Optional spatial index providers for `Pattern::S2Search`.
-    ///
-    /// Keys are graph-scoped: `"g{g_id}:{predicate_iri}"`.
-    /// The S2SearchOperator routes queries to the appropriate provider based on
-    /// the graph ID and predicate.
-    pub spatial_providers: Option<&'a HashMap<String, Arc<dyn SpatialIndexProvider>>>,
-    /// Optional fulltext BoW arenas for `fulltext()` function BM25 scoring.
+    /// Optional fulltext arenas for `fulltext()` function BM25 scoring.
     ///
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
     /// each property. `@fulltext`-datatype and configured-English content
@@ -602,6 +595,9 @@ pub struct ExecutionContext<'a> {
     /// Per-query memo for `STR()` of late-materialized subjects — see
     /// [`SubjectIriCache`].
     pub subject_iri_cache: SubjectIriCache,
+    /// The shapes the query read last — see
+    /// [`ShapeCache`](crate::eval::geo::ShapeCache).
+    pub shape_cache: crate::eval::geo::ShapeCache,
     /// [`Self::term_view`], built once for the callers that decode a value at
     /// a time ([`Self::with_term_view`]): under a union, building it walks
     /// the dataset and its members. Kept with the store and dictionary
@@ -840,7 +836,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -856,6 +851,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -906,7 +902,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -922,6 +917,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -976,7 +972,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -992,6 +987,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1039,7 +1035,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1055,6 +1050,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1101,7 +1097,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1117,6 +1112,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1165,7 +1161,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            spatial_providers: None,
             fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
@@ -1181,6 +1176,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: crate::r2rml::R2rmlParentMemo::default(),
             overlay_ops_cache: SharedOverlayOpsCache::default(),
@@ -1228,16 +1224,7 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
-    /// Attach spatial index providers to this context (for S2Search patterns).
-    pub fn with_spatial_providers(
-        mut self,
-        providers: &'a HashMap<String, Arc<dyn SpatialIndexProvider>>,
-    ) -> Self {
-        self.spatial_providers = Some(providers);
-        self
-    }
-
-    /// Attach fulltext BoW arenas to this context (for `fulltext()` BM25 scoring).
+    /// Attach fulltext arenas to this context (for `fulltext()` BM25 scoring).
     pub fn with_fulltext_providers(mut self, providers: &'a FulltextProviders) -> Self {
         self.fulltext_providers = Some(providers);
         self
@@ -2134,8 +2121,7 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// Whether this context reads the index store the query was given, whose
-    /// arenas the provider maps ([`Self::fulltext_providers`],
-    /// [`Self::spatial_providers`]) hold under that store's predicate ids. A
+    /// arenas the provider map ([`Self::fulltext_providers`]) holds under that store's predicate ids. A
     /// context derived for a graph read through another store (the ledger at
     /// another time) does not.
     pub(crate) fn reads_query_store(&self) -> bool {
@@ -2458,7 +2444,6 @@ impl<'a> ExecutionContext<'a> {
             terms: self.terms.clone(),
             binary_g_id,
             runtime_small_dicts: self.runtime_small_dicts,
-            spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
@@ -2474,6 +2459,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: self.const_sid_cache.clone(),
             lang_tag_cache: self.lang_tag_cache.clone(),
             subject_iri_cache: self.subject_iri_cache.clone(),
+            shape_cache: self.shape_cache.clone(),
             term_view_once: TermViewMemo::default(),
             r2rml_parent_memo: self.r2rml_parent_memo.clone(),
             overlay_ops_cache: self.overlay_ops_cache.clone(),
@@ -2575,7 +2561,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: graph.g_id,
             runtime_small_dicts,
-            spatial_providers: self.spatial_providers,
             fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
@@ -2602,6 +2587,7 @@ impl<'a> ExecutionContext<'a> {
             const_sid_cache: ConstSidCache::default(),
             lang_tag_cache: LangTagCache::default(),
             subject_iri_cache: SubjectIriCache::default(),
+            shape_cache: crate::eval::geo::ShapeCache::default(),
             term_view_once: TermViewMemo::default(),
             // The R2RML parent-lookup memo, by contrast, is SAFE to share here
             // (F19): its key carries `graph_source_id` + `as_of_t`

@@ -571,8 +571,7 @@ fn rewrite_owl_ql_single_pattern(
         | Pattern::IndexSearch(_)
         | Pattern::VectorSearch(_)
         | Pattern::R2rml(_)
-        | Pattern::GeoSearch(_)
-        | Pattern::S2Search(_) => RewriteResult::Unchanged,
+        | Pattern::MapSearch(_) => RewriteResult::Unchanged,
     }
 }
 

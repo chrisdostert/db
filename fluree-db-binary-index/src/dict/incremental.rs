@@ -16,6 +16,12 @@
 //! old (real) and new (`pending:hash`) addresses — caller finalizes via
 //! [`super::builder::finalize_branch`] after CAS upload.
 //!
+//! Keys that fall all over a large tree would rewrite all of it, however few
+//! they are. They are written as a small *layer* on top of it instead (see
+//! [`super::branch`]), and layers near one size are merged into one: a key is
+//! rewritten a few times for each [`LAYER_RATIO`]-fold the tree grows, not
+//! once for each update.
+//!
 //! The `_into` forms stream: each leaf is fetched as the update reaches it and
 //! each new leaf handed to a sink as it is encoded, so a caller that fetches
 //! and uploads there holds a leaf at a time, never the tree.
@@ -313,6 +319,14 @@ fn qualifies_for_merge(sizes: &[u64], total: u64, max_output_bytes: u64) -> bool
 // Reverse Tree (CoW update)
 // ============================================================================
 
+/// How many times what is above it a layer of a reverse tree holds, at
+/// least: one that holds less is merged with it.
+const LAYER_RATIO: u64 = 4;
+
+/// An update that falls in at most this many leaves is made in them, however
+/// few its entries: a small tree, or keys that lie together, need no layer.
+const IN_PLACE_LEAVES: usize = 4;
+
 /// Split threshold: leaves larger than target × SPLIT_FACTOR get split.
 const SPLIT_FACTOR: f64 = 1.5;
 
@@ -392,19 +406,56 @@ pub fn update_reverse_tree_into(
         return Ok(unchanged_tree(existing_branch));
     }
 
-    // Slice new entries to leaves using half-open intervals on first_key
-    let slices = slice_entries_to_leaves(new_entries, &existing_branch.leaves);
+    let layers: Vec<_> = existing_branch.layers().collect();
+    let held = |leaves: &[BranchLeafEntry]| -> u64 {
+        leaves.iter().map(|leaf| u64::from(leaf.entry_count)).sum()
+    };
+    let newest = layers.last().cloned().unwrap_or_default();
+    // New entries by leaf of the newest layer, by half-open intervals on first_key.
+    let slices = slice_entries_to_leaves(new_entries, &existing_branch.leaves[newest.clone()]);
+    let receiving = || {
+        newest
+            .clone()
+            .zip(&slices)
+            .filter(|(_, new)| !new.is_empty())
+    };
+    let rewritten: u64 = receiving()
+        .map(|(i, _)| u64::from(existing_branch.leaves[i].entry_count))
+        .sum();
+    let added = new_entries.len() as u64;
+    let in_place = receiving().count() <= IN_PLACE_LEAVES || rewritten <= LAYER_RATIO * added;
 
-    let mut branch_entries: Vec<BranchLeafEntry> = Vec::new();
+    // How many layers stay as they are, and what is held above them: every
+    // layer holds over `LAYER_RATIO` times what all those above it do.
+    let (mut keep, mut above) = if in_place {
+        let newest = held(&existing_branch.leaves[newest.clone()]);
+        (layers.len() - 1, newest + added)
+    } else {
+        (layers.len(), added)
+    };
+    let untouched = keep;
+    while keep > 0 {
+        let below = held(&existing_branch.leaves[layers[keep - 1].clone()]);
+        if below > LAYER_RATIO * above {
+            break;
+        }
+        above += below;
+        keep -= 1;
+    }
+    let first = layers
+        .get(keep)
+        .map_or(existing_branch.leaves.len(), |layer| layer.start);
+    let mut branch_entries = existing_branch.leaves[..first].to_vec();
     let mut replaced_indices: Vec<usize> = Vec::new();
-    let mut emitted = 0usize;
 
-    for (i, existing_leaf) in existing_branch.leaves.iter().enumerate() {
-        let slice = slices[i];
-        if slice.is_empty() {
-            // Unchanged: keep existing entry
-            branch_entries.push(existing_leaf.clone());
-        } else {
+    if in_place && keep == untouched {
+        for (i, slice) in newest.zip(&slices) {
+            let existing_leaf = &existing_branch.leaves[i];
+            if slice.is_empty() {
+                // Unchanged: keep existing entry
+                branch_entries.push(existing_leaf.clone());
+                continue;
+            }
             // Fetch, decode, merge, re-encode
             let leaf_bytes = fetch_leaf(i)?;
             let decoded = ReverseLeaf::from_bytes(&leaf_bytes)?;
@@ -421,21 +472,32 @@ pub fn update_reverse_tree_into(
                 for k in 0..pieces {
                     let piece = &merged[k * merged.len() / pieces..(k + 1) * merged.len() / pieces];
                     branch_entries.push(encode_and_emit(piece, format, emit)?);
-                    emitted += 1;
                 }
             } else {
                 branch_entries.push(encode_and_emit(&merged, format, emit)?);
-                emitted += 1;
             }
 
             replaced_indices.push(i);
         }
+    } else {
+        branch_entries.extend(merge_layers(
+            existing_branch,
+            &layers[keep..],
+            new_entries,
+            target_leaf_bytes,
+            format,
+            fetch_leaf,
+            emit,
+        )?);
+        replaced_indices.extend(first..existing_branch.leaves.len());
     }
 
+    let starts = layers[..keep].iter().map(|layer| layer.start);
     let branch = DictBranch {
         leaves: branch_entries,
         key_scheme: existing_branch.key_scheme,
         raw_groups: existing_branch.raw_groups.clone(),
+        layer_starts: starts.chain([first]).filter(|&start| start > 0).collect(),
     };
     let branch_bytes = branch.encode();
     let branch_hash = fluree_db_core::sha256_hex(&branch_bytes);
@@ -443,8 +505,8 @@ pub fn update_reverse_tree_into(
     tracing::debug!(
         total_leaves = existing_branch.leaves.len(),
         touched = replaced_indices.len(),
-        new_leaf_artifacts = emitted,
         output_leaves = branch.leaves.len(),
+        layers = branch.layer_starts.len() + 1,
         new_entries = new_entries.len(),
         "reverse tree update complete"
     );
@@ -456,6 +518,134 @@ pub fn update_reverse_tree_into(
         new_leaves: vec![],
         replaced_leaf_indices: replaced_indices,
     })
+}
+
+/// A reverse tree's layers merged into one, handing each new leaf to `emit`
+/// as it is encoded: what a writer that knows no layers is given.
+pub fn flatten_reverse_tree_into(
+    existing_branch: &DictBranch,
+    target_leaf_bytes: usize,
+    format: LeafFormat,
+    fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
+) -> io::Result<IncrementalTreeResult> {
+    if existing_branch.layer_starts.is_empty() {
+        return Ok(unchanged_tree(existing_branch));
+    }
+    let layers: Vec<_> = existing_branch.layers().collect();
+    let leaves = merge_layers(
+        existing_branch,
+        &layers,
+        &[],
+        target_leaf_bytes,
+        format,
+        fetch_leaf,
+        emit,
+    )?;
+    let branch = DictBranch {
+        leaves,
+        layer_starts: Vec::new(),
+        ..existing_branch.clone()
+    };
+    let branch_bytes = branch.encode();
+    Ok(IncrementalTreeResult {
+        branch_hash: fluree_db_core::sha256_hex(&branch_bytes),
+        branch,
+        branch_bytes,
+        new_leaves: vec![],
+        replaced_leaf_indices: (0..existing_branch.leaves.len()).collect(),
+    })
+}
+
+/// `layers` of `branch` and `new_entries`, each in key order, as one layer's
+/// leaves. A leaf of each layer is held at a time.
+fn merge_layers(
+    branch: &DictBranch,
+    layers: &[std::ops::Range<usize>],
+    new_entries: &[ReverseEntry],
+    target_leaf_bytes: usize,
+    format: LeafFormat,
+    fetch_leaf: &mut dyn FnMut(usize) -> Result<Vec<u8>, io::Error>,
+    emit: &mut dyn FnMut(LeafArtifact) -> io::Result<()>,
+) -> io::Result<Vec<BranchLeafEntry>> {
+    /// The entries of a layer not taken yet: the leaves to read, and the rest
+    /// of the one read, its next entry last.
+    struct Rest {
+        leaves: std::ops::Range<usize>,
+        read: Vec<ReverseEntry>,
+    }
+    let mut rest: Vec<Rest> = layers
+        .iter()
+        .map(|leaves| Rest {
+            leaves: leaves.clone(),
+            read: Vec::new(),
+        })
+        .collect();
+    let mut new = new_entries.iter().peekable();
+    let mut leaves = Vec::new();
+    let mut piece: Vec<ReverseEntry> = Vec::new();
+    let mut bytes = estimate_leaf_bytes(&piece);
+    loop {
+        for layer in &mut rest {
+            while layer.read.is_empty() {
+                let Some(i) = layer.leaves.next() else { break };
+                let leaf_bytes = fetch_leaf(i)?;
+                layer.read = ReverseLeaf::from_bytes(&leaf_bytes)?
+                    .iter()
+                    .map(|(key, id)| ReverseEntry {
+                        key: key.into_owned(),
+                        id,
+                    })
+                    .collect();
+                debug_assert_eq!(layer.read.len(), branch.leaves[i].entry_count as usize);
+                layer.read.reverse();
+            }
+        }
+        let next = rest
+            .iter_mut()
+            .filter(|layer| !layer.read.is_empty())
+            .min_by(|a, b| {
+                let (a, b) = (a.read.last(), b.read.last());
+                a.map(|e| &e.key).cmp(&b.map(|e| &e.key))
+            });
+        let entry = match (next, new.peek()) {
+            (Some(layer), Some(new_entry))
+                if layer.read.last().is_some_and(|e| e.key > new_entry.key) =>
+            {
+                new.next().cloned()
+            }
+            (Some(layer), _) => layer.read.pop(),
+            (None, _) => new.next().cloned(),
+        };
+        let Some(entry) = entry else { break };
+        if let Some(last) = piece.last().filter(|last| last.key == entry.key) {
+            if last.id != entry.id {
+                return Err(held_twice(last.id, entry.id));
+            }
+            continue;
+        }
+        // Cut before an entry, not after: an equal key meets the one it equals.
+        if bytes >= target_leaf_bytes {
+            leaves.push(encode_and_emit(&piece, format, emit)?);
+            piece.clear();
+            bytes = estimate_leaf_bytes(&piece);
+        }
+        bytes += estimate_leaf_bytes(std::slice::from_ref(&entry)) - estimate_leaf_bytes(&[]);
+        piece.push(entry);
+    }
+    if !piece.is_empty() {
+        leaves.push(encode_and_emit(&piece, format, emit)?);
+    }
+    Ok(leaves)
+}
+
+/// Two values sharing a key, or one value given two ids, never overwrites
+/// what the tree holds.
+fn held_twice(held: u64, new: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("reverse tree: a new entry's key is already held under id {held}, not {new}"),
+    )
 }
 
 /// Remove `keys` (sorted ascending) from a reverse dictionary tree. Leaves
@@ -499,7 +689,11 @@ pub fn remove_from_reverse_tree_into(
             id: 0,
         })
         .collect();
-    let slices = slice_entries_to_leaves(&probes, &existing_branch.leaves);
+    // A key is in one layer: each is asked for all of them.
+    let slices: Vec<&[ReverseEntry]> = existing_branch
+        .layers()
+        .flat_map(|layer| slice_entries_to_leaves(&probes, &existing_branch.leaves[layer]))
+        .collect();
     let touched = touched_groups(existing_branch, keys);
 
     let mut branch_entries: Vec<BranchLeafEntry> = Vec::new();
@@ -517,7 +711,11 @@ pub fn remove_from_reverse_tree_into(
             .map(|e| e.key.clone())
             .collect()
     };
+    let mut layer_starts: Vec<usize> = Vec::new();
     for (i, existing_leaf) in existing_branch.leaves.iter().enumerate() {
+        if existing_branch.layer_starts.contains(&i) {
+            layer_starts.push(branch_entries.len());
+        }
         let slice = slices[i];
         if slice.is_empty() {
             branch_entries.push(existing_leaf.clone());
@@ -553,10 +751,14 @@ pub fn remove_from_reverse_tree_into(
         replaced_indices.push(i);
     }
 
+    // A layer left empty is none.
+    layer_starts.dedup();
+    layer_starts.retain(|&start| start > 0 && start < branch_entries.len());
     let mut branch = DictBranch {
         leaves: branch_entries,
         key_scheme: existing_branch.key_scheme,
         raw_groups: existing_branch.raw_groups.clone(),
+        layer_starts,
     };
     prune_raw_groups(&mut branch, &touched, &read);
     let branch_bytes = branch.encode();
@@ -589,7 +791,7 @@ fn touched_groups<'k>(branch: &DictBranch, keys: &'k [Vec<u8>]) -> Vec<&'k [u8]>
 /// the touched groups.
 ///
 /// A leaf the removal did not read holds its first and last keys. The one
-/// leaf that can hold a group's whole range with neither of them in it is
+/// leaf of a layer that can hold a group's whole range with neither of them in it is
 /// the leaf every key in the range routes to, which the removal read: a
 /// removed key of the group lies in that range.
 fn prune_raw_groups(
@@ -600,7 +802,8 @@ fn prune_raw_groups(
     let scheme = branch.key_scheme;
     let holds = |branch: &DictBranch, (start, end): (Vec<u8>, Option<Vec<u8>>)| {
         let within = |key: &[u8]| key >= start.as_slice() && end.as_deref().is_none_or(|e| key < e);
-        branch.leaves_overlapping(&start, end.as_deref()).any(|i| {
+        let mut leaves = branch.leaves_overlapping(&start, end.as_deref());
+        leaves.any(|i| {
             let leaf = &branch.leaves[i];
             within(&leaf.first_key)
                 || within(&leaf.last_key)
@@ -652,17 +855,18 @@ impl<'v> GroupPlan<'v> {
         }
     }
 
-    /// Each group with its hashed range and the leaves of `branch` that
-    /// range overlaps: groups and leaves are both sorted, and the ranges
-    /// disjoint, so one walk over both finds them.
+    /// Each group with its hashed range and the leaves of a `layer` of
+    /// `branch` that range overlaps: groups and leaves are both sorted, and
+    /// the ranges disjoint, so one walk over both finds them.
     fn group_leaves<'p>(
         &'p self,
         branch: &'p DictBranch,
-    ) -> impl Iterator<Item = GroupLeaves<'v>> + 'p {
-        let mut lo = 0usize;
-        self.groups.iter().map(move |&(group, added)| {
+        layer: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = GroupLeaves> + 'p {
+        let mut lo = layer.start;
+        self.groups.iter().map(move |&(group, _)| {
             let (start, end) = self.scheme.hashed_range(group);
-            let leaves = &branch.leaves;
+            let leaves = &branch.leaves[..layer.end];
             while lo < leaves.len() && leaves[lo].last_key.as_slice() < start.as_slice() {
                 lo += 1;
             }
@@ -675,8 +879,6 @@ impl<'v> GroupPlan<'v> {
                 hi += 1;
             }
             GroupLeaves {
-                group,
-                added,
                 start,
                 end,
                 leaves: lo..hi,
@@ -695,47 +897,42 @@ impl<'v> GroupPlan<'v> {
         branch: &DictBranch,
         mut leaf: impl FnMut(usize) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<(Vec<u8>, bool)>> {
-        // Groups and leaves are both in order, so a leaf two groups share is
-        // the one just read.
+        // Groups and a layer's leaves are both in order, so a leaf two groups
+        // share is the one just read.
         let mut current: Option<(usize, Vec<u8>)> = None;
-        let mut listed = Vec::new();
-        for GroupLeaves {
-            group,
-            added,
-            start,
-            end,
-            leaves,
-        } in self.group_leaves(branch)
-        {
-            let mut held = 0;
-            for i in leaves {
-                let bytes = match current.take() {
-                    Some((at, bytes)) if at == i => bytes,
-                    _ => leaf(i)?,
-                };
-                let read = ReverseLeaf::from_bytes(&bytes)?;
-                held += match &end {
-                    Some(end) => read.count_range(&start, end),
-                    None => read
-                        .iter()
-                        .filter(|(k, _)| k.as_ref() >= start.as_slice())
-                        .count(),
-                };
-                current = Some((i, bytes));
-            }
-            if held + added > self.scheme.cap() {
-                listed.push((group.to_vec(), held > 0));
+        let mut held = vec![0usize; self.groups.len()];
+        for layer in branch.layers() {
+            for (GroupLeaves { start, end, leaves }, held) in
+                self.group_leaves(branch, layer).zip(&mut held)
+            {
+                for i in leaves {
+                    let bytes = match current.take() {
+                        Some((at, bytes)) if at == i => bytes,
+                        _ => leaf(i)?,
+                    };
+                    let read = ReverseLeaf::from_bytes(&bytes)?;
+                    *held += match &end {
+                        Some(end) => read.count_range(&start, end),
+                        None => read
+                            .iter()
+                            .filter(|(k, _)| k.as_ref() >= start.as_slice())
+                            .count(),
+                    };
+                    current = Some((i, bytes));
+                }
             }
         }
-        Ok(listed)
+        let full = self.groups.iter().zip(held);
+        Ok(full
+            .filter(|((_, added), held)| held + added > self.scheme.cap())
+            .map(|((group, _), held)| (group.to_vec(), held > 0))
+            .collect())
     }
 }
 
-/// A group of a [`GroupPlan`]: how many hashed values the write adds, its
-/// hashed key range `[start, end)`, and the leaves that range overlaps.
-struct GroupLeaves<'v> {
-    group: &'v [u8],
-    added: usize,
+/// A group of a [`GroupPlan`]: its hashed key range `[start, end)`, and the
+/// leaves of a layer that range overlaps.
+struct GroupLeaves {
     start: Vec<u8>,
     end: Option<Vec<u8>>,
     leaves: std::ops::Range<usize>,
@@ -858,13 +1055,7 @@ fn merge_leaf_entries(
             }
             std::cmp::Ordering::Equal => {
                 if existing[ei].id != new[ni].id {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "reverse tree: a new entry's key is already held under id {}, not {}",
-                            existing[ei].id, new[ni].id
-                        ),
-                    ));
+                    return Err(held_twice(existing[ei].id, new[ni].id));
                 }
                 result.push(existing[ei].clone());
                 ei += 1;
@@ -1427,7 +1618,7 @@ mod tests {
             }
         };
         for e in (0..400).map(subject).chain(added.iter().cloned()) {
-            let i = result.branch.find_leaf(&e.key).unwrap();
+            let i = result.branch.find_leaves(&e.key).next().unwrap();
             let bytes = leaf_for(i);
             let leaf = ReverseLeaf::from_bytes(&bytes).unwrap();
             assert_eq!(leaf.is_front_coded(), i == 0);
@@ -1800,8 +1991,10 @@ mod tests {
             std::iter::once(keys.first.into_owned())
                 .chain(then)
                 .find_map(|key| {
-                    let bytes = self.leaf(self.branch.find_leaf(&key)?).unwrap();
-                    ReverseLeaf::from_bytes(&bytes).unwrap().lookup(&key)
+                    self.branch.find_leaves(&key).find_map(|i| {
+                        let bytes = self.leaf(i).unwrap();
+                        ReverseLeaf::from_bytes(&bytes).unwrap().lookup(&key)
+                    })
                 })
         }
 
@@ -2036,5 +2229,138 @@ mod stream_kind_tests {
         assert_eq!(pack.header().kind, KIND_TERM_FWD);
         assert_eq!(pack.header().ns_code, 7);
         assert_eq!(result.all_pack_refs.len(), 1);
+    }
+
+    /// Keys that fall all over a tree, added and removed a few at a time, are
+    /// each found under its own id and no other, as one layer or several, and
+    /// cost a few writes each, not the tree each time.
+    #[test]
+    fn a_tree_written_in_small_parts_holds_what_a_map_does() {
+        use crate::dict::reader::DictTreeReader;
+        let format = LeafFormat::Plain;
+        let mut held: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut branch = DictBranch::default();
+        let mut leaves: std::collections::HashMap<String, Vec<u8>> = Default::default();
+        let mut seed = 7u64;
+        let mut random = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        let (mut written, mut added, mut most) = (0usize, 0usize, 0usize);
+        for round in 0..400 {
+            let before: Vec<Vec<u8>> = branch
+                .leaves
+                .iter()
+                .map(|l| leaves[&l.address].clone())
+                .collect();
+            let mut fetch = |i: usize| Ok(before[i].clone());
+            let removes = round % 7 == 6;
+            let result = if removes {
+                let keys: Vec<Vec<u8>> = held
+                    .keys()
+                    .filter(|_| random() % 50 == 0)
+                    .cloned()
+                    .collect();
+                held.retain(|key, _| keys.binary_search(key).is_err());
+                remove_from_reverse_tree(&branch, &keys, format, &mut fetch).unwrap()
+            } else {
+                let mut new: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+                for _ in 0..=random() % 60 {
+                    let key =
+                        format!("{:05} street {}", random() % 90_000, random() % 9).into_bytes();
+                    if !held.contains_key(&key) {
+                        new.insert(key, random());
+                    }
+                }
+                added += new.len();
+                let entries: Vec<_> = new
+                    .iter()
+                    .map(|(key, id)| ReverseEntry {
+                        key: key.clone(),
+                        id: *id,
+                    })
+                    .collect();
+                held.extend(new);
+                update_reverse_tree(&branch, &entries, 600, format, &mut fetch).unwrap()
+            };
+            let addresses = result
+                .new_leaves
+                .iter()
+                .map(|leaf| (leaf.hash.clone(), format!("cas://{round}/{}", leaf.hash)))
+                .collect();
+            for leaf in result.new_leaves {
+                if !removes {
+                    written += ReverseLeaf::from_bytes(&leaf.bytes).unwrap().iter().count();
+                }
+                leaves.insert(format!("cas://{round}/{}", leaf.hash), leaf.bytes);
+            }
+            let (finalized, bytes, _) =
+                super::super::builder::finalize_branch(result.branch, &addresses).unwrap();
+            branch = DictBranch::decode(&bytes).unwrap();
+            assert_eq!(branch.leaves.len(), finalized.leaves.len());
+            assert_eq!(branch.total_entries(), held.len() as u64, "round {round}");
+            most = most.max(branch.layers().count());
+            if round % 20 != 19 {
+                continue;
+            }
+            let reader = DictTreeReader::from_memory(branch.clone(), leaves.clone());
+            let keys: Vec<&[u8]> = held.keys().map(Vec::as_slice).collect();
+            let found = reader.reverse_lookup_many(keys.iter().copied()).unwrap();
+            assert!(found
+                .iter()
+                .zip(held.values())
+                .all(|(found, id)| *found == Some(*id)));
+            for (key, id) in held.iter().step_by(37) {
+                assert_eq!(reader.reverse_lookup(key).unwrap(), Some(*id));
+                let absent = [key.as_slice(), b"!"].concat();
+                assert_eq!(reader.reverse_lookup(&absent).unwrap(), None);
+            }
+            let range = |from: &[u8], to: &[u8]| -> Vec<(Vec<u8>, u64)> {
+                held.range(from.to_vec()..to.to_vec())
+                    .map(|(k, id)| (k.clone(), *id))
+                    .collect()
+            };
+            assert_eq!(
+                reader.reverse_range_scan(b"2", b"45").unwrap(),
+                range(b"2", b"45")
+            );
+            let mut ids = reader.reverse_range_scan_ids(b"2", b"45").unwrap();
+            let mut expected: Vec<u64> = range(b"2", b"45").into_iter().map(|(_, id)| id).collect();
+            ids.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+        assert!((3..=8).contains(&most), "{most} layers");
+        assert!(
+            written < 14 * added,
+            "{written} entries written for {added} added"
+        );
+
+        // As one layer, it is the same tree.
+        let before: Vec<Vec<u8>> = branch
+            .leaves
+            .iter()
+            .map(|l| leaves[&l.address].clone())
+            .collect();
+        let mut entries = Vec::new();
+        let flat = flatten_reverse_tree_into(
+            &branch,
+            600,
+            format,
+            &mut |i| Ok(before[i].clone()),
+            &mut |leaf| {
+                entries.extend(
+                    ReverseLeaf::from_bytes(&leaf.bytes)?
+                        .iter()
+                        .map(|(k, id)| (k.into_owned(), id)),
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(flat.branch.layers().count(), 1);
+        assert!(entries.into_iter().eq(held));
     }
 }

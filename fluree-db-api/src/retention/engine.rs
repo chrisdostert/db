@@ -817,7 +817,7 @@ async fn retire_annotation(
 /// Whether more than one annotation or relationship that carries more than
 /// a TTL instruction shares the triple: expiring it would end all of them.
 async fn shared(ctx: &Ctx<'_>, g_id: GraphId, key: &FactKey, to_t: i64) -> Result<bool> {
-    let target = FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+    let target = FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
         s: key.s.clone(),
         p: key.p.clone(),
         o: key.o.clone(),

@@ -16,13 +16,11 @@ use crate::rewrite_owl_ql::Ontology;
 use crate::schema_bundle::SchemaBundleOverlay;
 use crate::stats_cache::cached_stats_view_for_db;
 use crate::var_registry::VarRegistry;
-use fluree_db_binary_index::wasm_compat::SpatialIndexProvider;
 use fluree_db_binary_index::BinaryIndexStore;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::{GraphDbRef, GraphId, LedgerSnapshot, QueryCancellation, Tracker};
 use fluree_db_reasoner::DerivedFactsOverlay;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -622,51 +620,63 @@ pub async fn prepare_execution_with_config(
                 ontology.as_ref(),
             );
 
-            // Step 5b: Rewrite geof:distance patterns → Pattern::GeoSearch
+            // Step 5b: a triple and the geometry filter over its object →
+            // one Pattern::MapSearch, for SPARQL and JSON-LD queries alike.
             //
-            // Detects Triple(?s, pred, ?loc) + Bind(?dist = geof:distance(?loc, WKT)) + Filter(?dist < r)
-            // and collapses them into a single Pattern::GeoSearch for index acceleration.
-            // This runs for both SPARQL and JSON-LD queries — same patterns, same rewrite.
-            // The GeoSearch operator reads one graph's binary index and has no
-            // fallback, so the patterns stay as written, evaluated as such,
-            // unless the scope reads exactly one graph through a binary index
-            // the operators will get (`planning.reads_one_graph_index`: one
-            // graph, a dataset that does not span ledgers, and a store with
-            // binary scans on; the definition the operator's refusal,
-            // `ExecutionContext::has_binary_store`, shares) and that index
-            // covers `to_t` (not a ledger yet to be indexed, nor a time before
-            // the index's base). The operator reads the store its execution
-            // context takes from the snapshot, which a caller need not have
-            // passed in here.
-            let geo_store = binary_store
+            // The search reads one graph's binary index and has no fallback,
+            // so the patterns stay as written, evaluated as such, unless the
+            // scope reads exactly one graph through a binary index the
+            // operators will get (`planning.reads_one_graph_index`: one graph,
+            // a dataset that does not span ledgers, and a store with binary
+            // scans on; the definition the operator's refusal,
+            // `ExecutionContext::has_binary_store`, shares), that index covers
+            // `to_t` (not a ledger yet to be indexed, nor a time before the
+            // index's base), and it has the map order. The operator reads the
+            // store its execution context takes from the snapshot, which a
+            // caller need not have passed in here.
+            let covering = |store: Option<Arc<fluree_db_binary_index::BinaryIndexStore>>, t| {
+                store.filter(|store| store.has_map() && t >= store.base_t())
+            };
+            let map_store = binary_store
                 .cloned()
                 .or_else(|| crate::context::ExecutionContext::extract_binary_store(db.snapshot));
-            let geo_index_covers = planning
-                .reads_one_graph_index(binary_scans && geo_store.is_some())
-                && geo_store.is_some_and(|store| db.t >= store.base_t());
+            let map_store = planning
+                .reads_one_graph_index(binary_scans && map_store.is_some())
+                .then(|| covering(map_store, db.t))
+                .flatten();
             // A `GRAPH` block over a dataset member reads that member's index
             // at its `t`, so every member it can name must be covered too.
-            let member_covered = |graph: &crate::dataset::GraphRef<'_>| {
-                crate::context::ExecutionContext::extract_binary_store(graph.snapshot)
-                    .is_some_and(|store| graph.to_t >= store.base_t())
+            let member = |graph: &crate::dataset::GraphRef<'_>| {
+                let store = crate::context::ExecutionContext::extract_binary_store(graph.snapshot);
+                Some((covering(store, graph.to_t)?, graph.g_id))
             };
-            let geo_index_covers = |scope: Option<&crate::ir::GraphName>| {
-                geo_index_covers
-                    && match (scope, config.dataset) {
-                        (Some(crate::ir::GraphName::Iri(iri)), Some(dataset)) => {
-                            dataset.named_graph(iri).is_none_or(member_covered)
+            let map_indexes = |scope: Option<&crate::ir::GraphName>| {
+                use crate::ir::GraphName;
+                let store = map_store.as_ref()?;
+                let own = |g_id| (Arc::clone(store), g_id);
+                match (scope, config.dataset) {
+                    (None, _) => Some(vec![own(db.g_id)]),
+                    (Some(GraphName::Iri(iri)), dataset) => {
+                        match dataset.and_then(|dataset| dataset.named_graph(iri)) {
+                            Some(graph) => Some(vec![member(graph)?]),
+                            None => Some(store.assigned_graph_id(iri).map(own).into_iter().collect()),
                         }
-                        (Some(crate::ir::GraphName::Var(_)), Some(dataset)) => dataset
-                            .named_graphs_iter()
-                            .chain(dataset.named_graph_aliases_iter())
-                            .all(|(_, graph)| member_covered(graph)),
-                        _ => true,
                     }
+                    (Some(GraphName::Var(_)), Some(dataset)) => dataset
+                        .named_graphs_iter()
+                        .chain(dataset.named_graph_aliases_iter())
+                        .map(|(_, graph)| member(graph))
+                        .collect(),
+                    (Some(GraphName::Var(_)), None) => {
+                        let graphs = store.graph_entries();
+                        Some(graphs.into_iter().map(|(g_id, _)| own(g_id)).collect())
+                    }
+                }
             };
-            let rewritten_patterns = crate::geo_rewrite::rewrite_geo_patterns_if_indexed(
+            let rewritten_patterns = crate::map_rewrite::rewrite_map_patterns(
                 rewritten_patterns,
                 &|iri: &str| db.snapshot.encode_iri(iri),
-                &geo_index_covers,
+                &map_indexes,
             );
 
             // SPARQL's view of RDF lists (`crate::list_view`), for a ledger
@@ -1052,10 +1062,7 @@ pub struct ContextConfig<'a, 'b> {
     pub binary_g_id: GraphId,
     /// Dictionary novelty layer for binary scan subject/string lookups.
     pub dict_novelty: Option<Arc<DictNovelty>>,
-    /// Spatial index providers for S2Search patterns.
-    /// Keys are graph-scoped: `"g{g_id}:{predicate_iri}"`.
-    pub spatial_providers: Option<&'a HashMap<String, Arc<dyn SpatialIndexProvider>>>,
-    /// Fulltext BoW arenas for `fulltext()` BM25 scoring.
+    /// Fulltext arenas for `fulltext()` BM25 scoring.
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
     /// each property.
     pub fulltext_providers: Option<&'a FulltextProviders>,
@@ -1316,9 +1323,6 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     }
     if let Some(dn) = config.dict_novelty {
         ctx = ctx.with_dict_novelty(dn);
-    }
-    if let Some(providers) = config.spatial_providers {
-        ctx = ctx.with_spatial_providers(providers);
     }
     if let Some(providers) = config.fulltext_providers {
         ctx = ctx.with_fulltext_providers(providers);

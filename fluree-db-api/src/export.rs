@@ -399,7 +399,7 @@ impl<'a> ExportResolver<'a> {
                         fluree_db_core::triple_term::novelty_term_index(o_key)
                             .zip(self.dict_novelty.filter(|dn| dn.is_initialized()))
                             .and_then(|(index, dn)| dn.terms.resolve(index))
-                            .map(|term| FlakeValue::TripleTerm(Box::new(term.clone())))
+                            .map(|term| FlakeValue::TripleTerm(std::sync::Arc::new(term.clone())))
                             .ok_or(e)
                     }
                     _ => Err(e),
