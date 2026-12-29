@@ -134,10 +134,14 @@ impl Shape {
             let Some(around) = line.bounding_rect() else {
                 continue;
             };
-            let corners = AABB::from_corners(around.min().into(), around.max().into());
-            let edges = || self.edges().locate_in_envelope_intersecting(&corners);
+            if !self.bounds.is_some_and(|b| b.intersects(&around)) {
+                outside.push(line.clone());
+                continue;
+            }
             // Where no edge is near, one point tells where all of it lies.
-            if !self.bounds.is_some_and(|b| b.intersects(&around)) || edges().next().is_none() {
+            let corners = AABB::from_corners(around.min().into(), around.max().into());
+            let mut edges = self.edges().locate_in_envelope_intersecting(&corners);
+            if edges.next().is_none() {
                 match self.position(line.0[0]) {
                     CoordPos::Inside => inside.push(line.clone()),
                     _ => outside.push(line.clone()),
