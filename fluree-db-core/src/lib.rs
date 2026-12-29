@@ -26,6 +26,7 @@
 
 pub mod address;
 pub mod address_path;
+pub mod blocked;
 pub mod cancellation;
 pub mod clock;
 pub mod coerce;

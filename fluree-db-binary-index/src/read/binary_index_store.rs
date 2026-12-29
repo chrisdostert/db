@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::format::run_record::LIST_INDEX_NONE;
+#[cfg(not(target_arch = "wasm32"))]
+use fluree_db_core::blocked::blocked_on;
 use fluree_db_core::clock::Instant;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::ns_encoding::{canonical_split, NsSplitMode};
@@ -154,7 +156,7 @@ where
     std::thread::Builder::new()
         .name("fluree-cas-helper-bridge".into())
         .spawn(move || {
-            let result = shared_cas_helper_runtime().and_then(|rt| rt.block_on(fut));
+            let result = shared_cas_helper_runtime().and_then(|rt| blocked_on(|| rt.block_on(fut)));
             let _ = tx.send(result);
         })
         .map_err(|e| io::Error::other(format!("failed to spawn CAS helper bridge: {e}")))?;
@@ -181,6 +183,9 @@ where
 /// re-injects the fetch onto the outer runtime with no `block_in_place`; on a
 /// small (e.g. 2-worker) runtime every worker can then park in `recv` with no
 /// thread left to drive the reactor, so the fetch never completes — a hard wedge.
+///
+/// The future is polled as one its thread is [`blocked_on`], so it waits for
+/// nothing held by a task this very wait keeps from being polled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_sync_on_runtime<T, Fut>(fut: Fut) -> io::Result<T>
 where
@@ -192,7 +197,7 @@ where
             tokio::runtime::RuntimeFlavor::MultiThread => {
                 // Safe on multithread runtimes: allow blocking in-place while we
                 // drive the async future to completion.
-                tokio::task::block_in_place(|| handle.block_on(fut))
+                tokio::task::block_in_place(|| blocked_on(|| handle.block_on(fut)))
             }
             tokio::runtime::RuntimeFlavor::CurrentThread => {
                 // Avoid deadlock:
@@ -212,7 +217,8 @@ where
             // No runtime context available (for example a Rayon worker). Use the
             // process-wide runtime so pooled async-client connections keep their
             // dispatch tasks on a runtime that is not dropped after each fetch.
-            shared_cas_helper_runtime()?.block_on(fut)
+            let helper = shared_cas_helper_runtime()?;
+            blocked_on(|| helper.block_on(fut))
         }
     }
 }

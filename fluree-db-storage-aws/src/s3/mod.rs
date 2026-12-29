@@ -100,14 +100,17 @@ pub struct S3Storage {
     /// Per-request send timeout (from `S3Config::timeout_ms`, or default 35s)
     send_timeout: Duration,
     /// Bulkhead for the S3 SDK operations of this instance, one for each
-    /// runtime calling.
-    request_semaphore: Arc<PerRuntime<Arc<Semaphore>>>,
+    /// runtime calling, and one for its blocked threads
+    /// ([`fluree_db_core::blocked`]).
+    request_semaphore: Arc<PerRuntime<[Arc<Semaphore>; 2]>>,
     max_concurrent_requests: usize,
 }
 
 /// `at_once` turns for each runtime calling.
-fn turns(at_once: usize) -> Arc<PerRuntime<Arc<Semaphore>>> {
-    Arc::new(PerRuntime::new(move || Arc::new(Semaphore::new(at_once))))
+fn turns(at_once: usize) -> Arc<PerRuntime<[Arc<Semaphore>; 2]>> {
+    Arc::new(PerRuntime::new(move || {
+        std::array::from_fn(|_| Arc::new(Semaphore::new(at_once)))
+    }))
 }
 
 impl Debug for S3Storage {
@@ -285,19 +288,26 @@ impl S3Storage {
         self.prefix.as_deref()
     }
 
+    /// The turns the caller takes its own of.
+    fn turns(&self) -> Arc<Semaphore> {
+        let [polled, blocked] = self.request_semaphore.get();
+        match fluree_db_core::blocked::is_blocked() {
+            true => blocked,
+            false => polled,
+        }
+    }
+
     async fn acquire_request_permit_core(
         &self,
     ) -> std::result::Result<OwnedSemaphorePermit, CoreError> {
-        self.request_semaphore
-            .get()
+        self.turns()
             .acquire_owned()
             .await
             .map_err(|_| CoreError::io("S3 request limiter closed"))
     }
 
     async fn acquire_request_permit_ext(&self) -> StorageExtResult<OwnedSemaphorePermit> {
-        self.request_semaphore
-            .get()
+        self.turns()
             .acquire_owned()
             .await
             .map_err(|_| StorageExtError::io("S3 request limiter closed"))
