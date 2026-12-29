@@ -103,6 +103,14 @@ pub struct SubqueryOperator {
     /// once beats per-row seeding. Bound outer keys use an exact hash probe;
     /// unbound outer keys match all compatible materialized rows.
     join_mode: bool,
+    /// The body has one answer whatever the parent row (`must_evaluate_once`,
+    /// or nothing of the row is seeded).
+    independent: bool,
+    /// A left join (`OPTIONAL { SELECT … }`): a parent row no solution of the
+    /// subquery joins is kept, its new variables unbound.
+    optional: bool,
+    /// Whether the current parent row has joined any (read when `optional`).
+    matched: bool,
     /// Lazily materialized result (built once for non-identity `join_mode`): all
     /// result rows plus a hash index from the correlation-variable values to the
     /// rows carrying them. Reused across every parent row and batch.
@@ -402,9 +410,35 @@ impl SubqueryOperator {
             join_keys,
             reconcile_vars,
             join_mode,
+            independent: must_evaluate_once || seeds_nothing,
+            optional: false,
+            matched: false,
             materialized: None,
             norm: None,
         }
+    }
+
+    /// `child OPTIONAL { subquery }` for a subquery with one answer whatever
+    /// the row: computed once and left-joined, where the per-row OPTIONAL
+    /// would compute that same answer again for every row. Gives `child` back
+    /// when the answer may depend on the row's seed.
+    pub fn optional(
+        child: BoxedOperator,
+        subquery: &SubqueryPattern,
+        stats: Option<Arc<StatsView>>,
+        planning: PlanningContext,
+    ) -> std::result::Result<Self, BoxedOperator> {
+        // Only SPARQL's scope makes a subquery independent of the row, and
+        // leaves an unmatched variable unbound.
+        if !subquery.uncorrelated {
+            return Err(child);
+        }
+        let mut op = Self::new(child, subquery.clone(), stats, planning);
+        if !op.independent {
+            return Err(op.child);
+        }
+        op.optional = true;
+        Ok(op)
     }
 
     /// Trim output to only the specified downstream variables.
@@ -431,6 +465,9 @@ impl Operator for SubqueryOperator {
         let mut m = serde_json::Map::new();
         m.insert("join-mode".into(), self.join_mode.into());
         m.insert("stream-identity".into(), self.stream_identity.into());
+        if self.optional {
+            m.insert("optional".into(), true.into());
+        }
         if !self.correlation_vars.is_empty() {
             m.insert(
                 "correlation-vars".into(),
@@ -545,6 +582,10 @@ impl Operator for SubqueryOperator {
         // just body cardinality, which is fine for join ordering but too
         // unreliable to perturb the hash-join cost model, so we keep the
         // conservative `None` the operator returned before.
+        if self.optional {
+            // At least a row for each of the parent's.
+            return self.child.estimated_rows();
+        }
         if !crate::planner::subquery_output_estimate_is_bounded(&self.subquery) {
             return None;
         }
@@ -601,12 +642,20 @@ impl SubqueryOperator {
                     self.probe = Some(self.start_probe()?);
                 }
                 let mat = self.materialized.as_ref().unwrap();
-                let Some(idx) = self.probe.as_mut().unwrap().next(mat, ctx)? else {
-                    self.probe = None;
-                    self.parent_row += 1;
-                    continue;
-                };
-                self.merge_row(parent, self.parent_row, |col| mat.rows[idx].get(col))?
+                match self.probe.as_mut().unwrap().next(mat, ctx)? {
+                    Some(idx) => {
+                        let row =
+                            self.merge_row(parent, self.parent_row, |col| mat.rows[idx].get(col))?;
+                        self.matched |= row.is_some();
+                        row
+                    }
+                    None => {
+                        self.probe = None;
+                        let alone = self.unmatched(parent)?;
+                        self.next_parent();
+                        alone
+                    }
+                }
             } else {
                 // Per-row correlations keep their pruning seed. An identity
                 // parent uses an independent empty seed and runs the body once.
@@ -620,31 +669,32 @@ impl SubqueryOperator {
                     self.inner = Some(inner);
                 }
                 if self.inner_batch.is_none() {
-                    match self.inner.as_mut().unwrap().next_batch(ctx).await? {
-                        Some(batch) => {
-                            self.inner_batch = Some(RetainedBatch::new(batch, ctx)?);
-                            self.inner_row = 0;
-                        }
-                        None => {
-                            self.inner.take().unwrap().close();
-                            self.parent_row += 1;
-                            continue;
-                        }
+                    if let Some(batch) = self.inner.as_mut().unwrap().next_batch(ctx).await? {
+                        self.inner_batch = Some(RetainedBatch::new(batch, ctx)?);
+                        self.inner_row = 0;
                     }
                 }
-                let batch = self.inner_batch.as_ref().unwrap();
-                if self.inner_row == batch.len() {
-                    self.inner_batch = None;
-                    continue;
+                if let Some(batch) = &self.inner_batch {
+                    if self.inner_row == batch.len() {
+                        self.inner_batch = None;
+                        continue;
+                    }
+                    let row = self.inner_row;
+                    self.inner_row += 1;
+                    let row = self.merge_row(parent, self.parent_row, |col| {
+                        self.subquery
+                            .select
+                            .get(col)
+                            .and_then(|v| batch.get(row, *v))
+                    })?;
+                    self.matched |= row.is_some();
+                    row
+                } else {
+                    self.inner.take().unwrap().close();
+                    let alone = self.unmatched(parent)?;
+                    self.next_parent();
+                    alone
                 }
-                let row = self.inner_row;
-                self.inner_row += 1;
-                self.merge_row(parent, self.parent_row, |col| {
-                    self.subquery
-                        .select
-                        .get(col)
-                        .and_then(|v| batch.get(row, *v))
-                })?
             };
             if let Some(row) = merged {
                 for (col, binding) in columns.iter_mut().zip(row) {
@@ -674,6 +724,19 @@ impl SubqueryOperator {
             &self.out_schema,
             Batch::new(self.in_schema.clone(), columns)?,
         ))
+    }
+
+    /// The current parent row by itself, when it is kept though nothing joined it.
+    fn unmatched(&self, parent: &Batch) -> Result<Option<Vec<Binding>>> {
+        if !self.optional || self.matched {
+            return Ok(None);
+        }
+        self.merge_row(parent, self.parent_row, |_| None)
+    }
+
+    fn next_parent(&mut self) {
+        self.parent_row += 1;
+        self.matched = false;
     }
 
     fn start_probe(&self) -> Result<MatchCursor> {

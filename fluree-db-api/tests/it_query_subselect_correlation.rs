@@ -247,3 +247,71 @@ async fn jsonld_subquery_aggregate_correlation_var_is_joined() {
         "JSON-LD subquery aggregate ?c must be join-checked against the parent, got {rows}"
     );
 }
+
+/// `OPTIONAL { SELECT … GROUP BY }` is a left join to one answer: a row it has
+/// nothing for stays with nothing, one it has joins, and its own variable
+/// bound on both sides must agree.
+#[tokio::test]
+async fn sparql_optional_subselect_left_joins_its_one_answer() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger = seed_counts(&fluree, "it/optional-subselect:main").await;
+    let rows = |q: &'static str| {
+        let (fluree, ledger) = (&fluree, &ledger);
+        async move { normalize_rows(&sparql_rows(fluree, ledger, q).await) }
+    };
+    assert_eq!(
+        rows(
+            "PREFIX ex: <http://example.org/>
+             SELECT ?name ?n WHERE { ?s ex:name ?name .
+               OPTIONAL { SELECT ?s (COUNT(?r) AS ?n) WHERE { ?s ex:r ?r } GROUP BY ?s } }"
+        )
+        .await,
+        normalize_rows(&json!([["a", 2], ["b", 1], ["c", 3], ["d", null]]))
+    );
+    // `?n` of the row and of the answer: only `ex:a`'s agree, and every row stays.
+    assert_eq!(
+        rows(
+            "PREFIX ex: <http://example.org/>
+             SELECT ?name ?n ?all WHERE { ?s ex:name ?name ; ex:p ?n .
+               OPTIONAL { SELECT ?s (COUNT(?r) AS ?n) (SAMPLE(?r) AS ?all) WHERE { ?s ex:r ?r } GROUP BY ?s }
+               FILTER(BOUND(?all) = false) }"
+        )
+        .await,
+        normalize_rows(&json!([["b", 5, null], ["d", 6, null]]))
+    );
+    // Alone in its group, and with no answer at all.
+    assert_eq!(
+        rows(
+            "PREFIX ex: <http://example.org/>
+             SELECT ?x ?n WHERE { OPTIONAL { SELECT DISTINCT ?x WHERE { ?x ex:none ?y } } BIND(1 AS ?n) }"
+        )
+        .await,
+        normalize_rows(&json!([[null, 1]]))
+    );
+}
+
+/// However many rows ask, the answer is computed once: a sub-SELECT that
+/// reads as much as there is would else be read whole for each.
+#[tokio::test]
+async fn sparql_optional_subselect_is_computed_once() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger0 = genesis_ledger(&fluree, "it/optional-subselect-once:main").await;
+    let all: Vec<_> = (0..3000)
+        .map(|i| json!({"@id": format!("ex:t{i}"), "ex:in": {"@id": format!("ex:g{}", i % 1500)}, "ex:n": i}))
+        .collect();
+    let insert = json!({"@context": {"ex": "http://example.org/"}, "@graph": all});
+    let ledger = fluree.insert(ledger0, &insert).await.unwrap().ledger;
+    // 3,000 rows, each with an answer over 3,000: nine million reads, if not once.
+    let started = std::time::Instant::now();
+    let rows = sparql_rows(
+        &fluree,
+        &ledger,
+        "PREFIX ex: <http://example.org/>
+         SELECT ?t WHERE { ?t ex:in ?g ; ex:n ?n .
+           OPTIONAL { SELECT ?g (MAX(?m) AS ?most) WHERE { ?o ex:in ?g ; ex:n ?m } GROUP BY ?g }
+           FILTER(?n = ?most) }",
+    )
+    .await;
+    assert_eq!(rows.as_array().unwrap().len(), 1500);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}

@@ -3178,6 +3178,26 @@ pub fn build_where_operators_seeded_with_needed(
                         }
                     }
 
+                    // A sub-SELECT alone, whose answer is the same for every row.
+                    let child = match &inner_patterns[..] {
+                        [Pattern::Subquery(sq)] => {
+                            match SubqueryOperator::optional(
+                                child,
+                                sq,
+                                stats.clone(),
+                                inner_planning,
+                            ) {
+                                Ok(op) => {
+                                    operator = Some(Box::new(op.with_out_schema(augmented_ref)));
+                                    i += 1;
+                                    continue;
+                                }
+                                Err(child) => child,
+                            }
+                        }
+                        _ => child,
+                    };
+
                     let required_schema = Arc::from(child.schema().to_vec().into_boxed_slice());
 
                     let (grouped_optional_triples, grouped_end) =
