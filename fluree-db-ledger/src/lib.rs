@@ -338,9 +338,9 @@ pub(crate) async fn window_lifecycles<C: ContentStore + ?Sized>(
 }
 
 /// The commits of `record`'s ledger after `since_t`, as `ns` lists them, for
-/// a load to read ahead. None listed when only one is due, or the list can't
-/// be read: the load then reads them one at a time.
-pub(crate) async fn listed_commits(
+/// a load or a catch-up to read ahead. None listed when only one is due, or
+/// the list can't be read: they are then read one at a time.
+pub async fn listed_commits(
     ns: &dyn NameServiceLookup,
     record: &NsRecord,
     since_t: i64,
