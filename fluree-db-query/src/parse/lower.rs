@@ -2041,6 +2041,9 @@ fn lower_function_name(name: &str) -> Function {
         "geof:intersection" | "http://www.opengis.net/def/function/geosparql/intersection" => {
             Function::GeofIntersection
         }
+        "geof:metriclength" | "http://www.opengis.net/def/function/geosparql/metriclength" => {
+            Function::GeofMetricLength
+        }
         "geof:metricarea" | "http://www.opengis.net/def/function/geosparql/metricarea" => {
             Function::GeofMetricArea
         }

@@ -6,7 +6,7 @@
 use crate::cells::{parse_wkt, point};
 use fluree_db_core::GeoPointBits;
 use geo::coordinate_position::{CoordPos, CoordinatePosition};
-use geo::{BooleanOps, BoundingRect, Euclidean, Intersects, Length, LinesIter, Relate};
+use geo::{BooleanOps, BoundingRect, Euclidean, Geodesic, Intersects, Length, LinesIter, Relate};
 use geo_types::{Coord, Geometry, Line, LineString, MultiLineString, MultiPolygon, Polygon, Rect};
 use rstar::{RTree, AABB};
 use std::sync::{Arc, OnceLock};
@@ -175,6 +175,19 @@ impl Shape {
             }
         }
         *self.area.get_or_init(|| of(&self.geometry))
+    }
+
+    /// `geof:metricLength`: how long its lines are, in meters, along the
+    /// WGS 84 ellipsoid; none, of points. Not told of what has an area.
+    pub fn length(&self) -> Option<f64> {
+        fn of(geometry: &Geometry<f64>) -> Option<f64> {
+            match geometry {
+                Geometry::GeometryCollection(all) => all.iter().map(of).sum(),
+                Geometry::Point(_) | Geometry::MultiPoint(_) => Some(0.0),
+                other => Some(lines(other)?.iter().map(Length::length::<Geodesic>).sum()),
+            }
+        }
+        of(&self.geometry)
     }
 
     fn areas(&self) -> Option<&[Polygon<f64>]> {

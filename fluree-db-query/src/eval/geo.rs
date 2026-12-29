@@ -1,7 +1,8 @@
 //! Geospatial function implementations
 //!
 //! Implements OGC GeoSPARQL functions: geof:distance, geof:sfContains,
-//! geof:sfWithin, geof:sfIntersects, geof:intersection, geof:metricArea
+//! geof:sfWithin, geof:sfIntersects, geof:intersection, geof:metricArea,
+//! geof:metricLength
 
 use crate::binding::{Binding, RowAccess};
 use crate::context::ExecutionContext;
@@ -124,11 +125,12 @@ pub(crate) fn relates(func: &Function, a: &Shape, b: &Shape) -> Result<bool> {
     }
 }
 
-/// `geof:intersection`, a `geo:wktLiteral`, and `geof:metricArea`, in square
-/// meters on the WGS 84 ellipsoid.
+/// `geof:intersection`, a `geo:wktLiteral`, `geof:metricArea`, in square
+/// meters on the WGS 84 ellipsoid, and `geof:metricLength`, in meters along it.
 ///
 /// No answer where an argument has none, as in [`eval_geof_relation`], and
-/// for the intersection of two lines, which is not supported.
+/// for the intersection of two lines and the length of what has an area,
+/// which are not supported.
 pub fn eval_geof_shape<R: RowAccess>(
     func: &Function,
     args: &[Expression],
@@ -150,6 +152,12 @@ pub fn eval_geof_shape<R: RowAccess>(
         Function::GeofMetricArea => {
             check_arity(args, 1, "geof:metricArea")?;
             geometry_of(&args[0], row, ctx)?.map(|shape| ComparableValue::Double(shape.area()))
+        }
+        Function::GeofMetricLength => {
+            check_arity(args, 1, "geof:metricLength")?;
+            geometry_of(&args[0], row, ctx)?
+                .and_then(|shape| shape.length())
+                .map(ComparableValue::Double)
         }
         other => {
             return Err(QueryError::Internal(format!(
@@ -329,6 +337,21 @@ mod tests {
             None => None,
             other => panic!("a shape is WKT or no answer, not {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_length_is_along_the_earth() {
+        let length = |wkt: &str| match shape(Function::GeofMetricLength, &[wkt]) {
+            Some(ComparableValue::Double(meters)) => Some(meters.round()),
+            _ => None,
+        };
+        // A degree of the equator, and the first one north of it.
+        assert_eq!(length("LINESTRING(0 0, 1 0)"), Some(111_319.0));
+        assert_eq!(length("LINESTRING(0 0, 0 1)"), Some(110_574.0));
+        let both = "MULTILINESTRING((0 0, 1 0), (0 0, 0 1))";
+        assert_eq!(length(both), Some(221_894.0));
+        assert_eq!(length("POINT(1 1)"), Some(0.0));
+        assert_eq!(length("POLYGON((0 0, 1 0, 1 1, 0 0))"), None);
     }
 
     #[test]

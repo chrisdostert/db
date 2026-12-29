@@ -533,6 +533,7 @@ pub(crate) fn function_supported_for_bool_cache(func: &Function) -> bool {
             | Function::GeofSfIntersects
             | Function::GeofIntersection
             | Function::GeofMetricArea
+            | Function::GeofMetricLength
             | Function::T
             | Function::Op
             | Function::Custom(_)

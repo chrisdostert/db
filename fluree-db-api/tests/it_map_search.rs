@@ -373,10 +373,12 @@ async fn a_place_is_in_what_holds_a_share_of_it() {
         area("sliver", "City", [0.8, 0.6, 1.0001, 0.8]),
         area("spreads", "City", [0.9, 0.4, 1.2, 0.5]),
     ];
+    let streets = r#"ex:crosses ex:line "LINESTRING(0.5 0.5, 1.5 0.5)"^^geo:wktLiteral .
+        ex:ends ex:line "MULTILINESTRING((0.5 0.6, 1 0.6), (0.5 0.7, 0.6 0.7))"^^geo:wktLiteral ."#;
     update(
         &fluree,
         LEDGER,
-        &format!("INSERT DATA {{ {} }}", data.concat()),
+        &format!("INSERT DATA {{ {} {streets} }}", data.concat()),
     )
     .await;
     let meet = "?city a ex:City ; ex:area ?c . ?county a ex:County ; ex:area ?k . FILTER(geof:sfIntersects(?k, ?c)) ";
@@ -405,6 +407,18 @@ async fn a_place_is_in_what_holds_a_share_of_it() {
             let found = rows(&fluree, &db, "?city ?county", patterns).await;
             assert_eq!(serde_json::json!(found), expected, "{when}: {patterns}");
         }
+        // The same of a street, by how much of its length is there: the one
+        // that ends at the line between them is of one county only.
+        let runs = "?street ex:line ?line . ?county a ex:County ; ex:area ?k . FILTER(geof:sfIntersects(?k, ?line)) FILTER(geof:metricLength(geof:intersection(?line, ?k)) > 0.05 * geof:metricLength(?line))";
+        assert_eq!(
+            serde_json::json!(rows(&fluree, &db, "?street ?county", runs).await),
+            serde_json::json!([
+                ["ex:crosses", "ex:east"],
+                ["ex:crosses", "ex:west"],
+                ["ex:ends", "ex:west"]
+            ]),
+            "{when}"
+        );
         rebuild_and_publish_index(&fluree, LEDGER).await;
     }
 }

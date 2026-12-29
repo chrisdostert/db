@@ -394,6 +394,9 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                     "http://www.opengis.net/def/function/geosparql/intersection" => {
                         Function::GeofIntersection
                     }
+                    "http://www.opengis.net/def/function/geosparql/metricLength" => {
+                        Function::GeofMetricLength
+                    }
                     "http://www.opengis.net/def/function/geosparql/metricArea" => {
                         Function::GeofMetricArea
                     }

@@ -182,7 +182,7 @@ impl Function {
                 }
                 geo::eval_geof_relation(self, args, row, ctx)
             }
-            Function::GeofIntersection | Function::GeofMetricArea => {
+            Function::GeofIntersection | Function::GeofMetricArea | Function::GeofMetricLength => {
                 if let Some(ctx) = ctx {
                     ctx.tracker.consume_fuel(5)?;
                 }

@@ -502,6 +502,27 @@ Any geometry can be the value of any property:
 }
 ```
 
+## What Two Geometries Share
+
+| Function | Answers |
+|----------|---------|
+| `geof:intersection(?a, ?b)` | the part of `?a` that is also in `?b`: two areas, or a line and an area |
+| `geof:metricArea(?a)` | how much of the earth it covers, in square meters |
+| `geof:metricLength(?a)` | how long its lines are, in meters |
+
+Areas and lengths are measured on the WGS 84 ellipsoid. Two places that only border each other also intersect; compare the size of what they share to tell the two apart.
+
+**Which cities does each street run through, and not only touch?**
+```sparql
+SELECT ?street ?city
+WHERE {
+  ?street ex:line ?line .
+  ?city ex:boundary ?boundary .
+  FILTER(geof:sfIntersects(?boundary, ?line))
+  FILTER(geof:metricLength(geof:intersection(?line, ?boundary)) > 0.05 * geof:metricLength(?line))
+}
+```
+
 ## GeoSPARQL Support
 
 | Feature | Status |
@@ -509,6 +530,8 @@ Any geometry can be the value of any property:
 | `geo:wktLiteral`: points, lines, polygons, multi-geometries, collections | Supported, indexed |
 | `geof:distance` between points, in meters | Supported, indexed (haversine, about 0.3% accuracy) |
 | `geof:sfContains`, `geof:sfWithin`, `geof:sfIntersects` | Supported, indexed |
+| `geof:intersection` of two areas, or of a line and an area | Supported. Of two lines: not supported |
+| `geof:metricArea`, `geof:metricLength` | Supported (WGS 84 ellipsoid) |
 | Nearest K | `ORDER BY` the distance, with `LIMIT`; give a radius to use the index |
 | Distance to a line or polygon | Not supported |
 | Coordinate systems | CRS84 (longitude, latitude). A geometry named in another one matches nothing |

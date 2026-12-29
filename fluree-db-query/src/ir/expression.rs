@@ -1264,6 +1264,8 @@ pub enum Function {
     GeofIntersection,
     /// `geof:metricArea`: a geometry's area, in square meters.
     GeofMetricArea,
+    /// `geof:metricLength`: how long a geometry's lines are, in meters.
+    GeofMetricLength,
 
     // =========================================================================
     // Fulltext scoring functions
@@ -1477,6 +1479,7 @@ impl Function {
             | Function::GeofSfIntersects
             | Function::GeofIntersection
             | Function::GeofMetricArea
+            | Function::GeofMetricLength
             | Function::Bound
             | Function::If
             | Function::Coalesce
