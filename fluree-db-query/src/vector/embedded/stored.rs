@@ -2,10 +2,11 @@
 //!
 //! The head ([`Head`], JSON) names the index's segments, oldest first; a
 //! segment is some documents' vectors, and the documents gone since the ones
-//! before it. An update writes one, merged with those before it no larger
-//! than itself twice over, so there are never many, and a vector is written
-//! again only as often as the index doubles. Once the updates since are half
-//! the index, it is written whole, a new line of files.
+//! before it, [`SEGMENT`] at most: what bounds the memory it takes to read or
+//! write an index of any size. An update writes one, merged with those before
+//! it no larger than itself twice over while they fit one, so there are never
+//! many small ones, and a vector is written again only a few times. Once the
+//! updates since are half the index, it is written whole, a new line of files.
 //!
 //! An index held in memory ([`VectorIndex`]) reads only the segments newer
 //! than it ([`newer`]): each has the updates it covers, numbered along its
@@ -28,14 +29,14 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{Result, VectorError};
 use super::index::{
-    ChangesOf, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
+    ChangesOf, Document, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
 };
 use crate::bm25::index::GraphSourceWatermark;
 
 /// The files' format.
 const FORMAT: u32 = 2;
-/// The most documents in a segment of an index written whole.
-const SEGMENT: usize = 16_384;
+/// The most documents in a segment.
+const SEGMENT: usize = if cfg!(test) { 256 } else { 4_096 };
 /// Segments read or written at a time.
 const AT_ONCE: usize = 8;
 
@@ -159,35 +160,26 @@ impl VectorIndex {
         let (line, segments) = match &self.saved {
             Some(saved) if 2 * (since(saved) + changes.len()) <= self.len() => {
                 let mut segments = saved.segments.clone();
-                if !changes.is_empty() {
-                    let to = updates(&segments) + 1;
-                    let mut from = to;
-                    let mut merged: BTreeMap<_, _> = changes
-                        .of
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    while let Some(before) =
-                        segments.pop_if(|s| s.to > 0 && s.documents <= 2 * merged.len())
-                    {
-                        let older = read(store, &before.id, self.dimensions()).await?;
-                        from = before.from;
-                        for (document, vector) in older.of {
-                            merged.entry(document).or_insert(vector);
-                        }
-                    }
-                    let documents = merged
-                        .iter()
-                        .map(|((l, i), v)| ((&**l, &**i), v.as_deref()));
-                    let id = write(store, documents).await?;
-                    written.push(id.clone());
-                    segments.push(Segment {
-                        id,
-                        from,
-                        to,
-                        documents: merged.len(),
-                    });
+                let next = updates(&segments) + 1;
+                let mut from = next;
+                let mut before = vec![];
+                let mut documents = changes.len();
+                while let Some(segment) = segments.pop_if(|s| {
+                    s.to > 0 && s.documents <= 2 * documents && s.documents + documents <= SEGMENT
+                }) {
+                    documents += segment.documents;
+                    from = segment.from;
+                    before.push(read(store, &segment.id, self.dimensions()).await?);
                 }
+                let mut merged = BTreeMap::new();
+                for changes in before.iter().rev().chain([changes]) {
+                    merged.extend(changes.of.iter().map(|(d, v)| (named(d), v.as_deref())));
+                }
+                let merged: Vec<_> = merged.into_iter().collect();
+                let covers = |part| (if part == 0 { from } else { next + part }, next + part);
+                let new = write_all(store, &merged, covers).await?;
+                written.extend(new.iter().map(|s| s.id.clone()));
+                segments.extend(new);
                 (saved.line.clone(), segments)
             }
             _ => {
@@ -199,22 +191,9 @@ impl VectorIndex {
                 });
                 let new = changed
                     .iter()
-                    .filter_map(|((l, i), v)| Some(((&**l, &**i), v.as_deref()?)));
-                let all: Vec<_> = kept.chain(new).collect();
-                let mut writes: Vec<BoxFuture<'_, Result<Segment>>> = vec![];
-                for part in all.chunks(SEGMENT) {
-                    writes.push(Box::pin(async move {
-                        let id = write(store, part.iter().map(|(d, v)| (*d, Some(*v)))).await?;
-                        Ok(Segment {
-                            id,
-                            from: 0,
-                            to: 0,
-                            documents: part.len(),
-                        })
-                    }));
-                }
-                let segments: Vec<Segment> =
-                    stream::iter(writes).buffered(AT_ONCE).try_collect().await?;
+                    .filter_map(|(d, v)| Some((named(d), v.as_deref()?)));
+                let all: Vec<_> = kept.chain(new).map(|(d, v)| (d, Some(v))).collect();
+                let segments = write_all(store, &all, |_| (0, 0)).await?;
                 written.extend(segments.iter().map(|s| s.id.clone()));
                 (uuid::Uuid::new_v4().to_string(), segments)
             }
@@ -408,33 +387,57 @@ struct Documents<'a> {
     gone: Vec<(&'a str, &'a str)>,
 }
 
+fn named((ledger, iri): &Document) -> (&str, &str) {
+    (ledger, iri)
+}
+
+/// A document's names, and its vector unless it is gone.
+type Entry<'a> = ((&'a str, &'a str), Option<&'a [f32]>);
+
+/// Write `documents` as segments, several at a time: the `n`th covers the
+/// updates `covers(n)` says.
+async fn write_all(
+    store: &dyn ContentStore,
+    documents: &[Entry<'_>],
+    covers: impl Fn(u64) -> (u64, u64),
+) -> Result<Vec<Segment>> {
+    let mut writes: Vec<BoxFuture<'_, Result<Segment>>> = vec![];
+    for (n, part) in documents.chunks(SEGMENT).enumerate() {
+        let (from, to) = covers(n as u64);
+        writes.push(Box::pin(async move {
+            Ok(Segment {
+                id: write(store, part).await?,
+                from,
+                to,
+                documents: part.len(),
+            })
+        }));
+    }
+    stream::iter(writes).buffered(AT_ONCE).try_collect().await
+}
+
 /// Write a segment: its [`Documents`]' length (u32) and theirs, then every
 /// vector, little-endian.
-async fn write<'a>(
-    store: &dyn ContentStore,
-    documents: impl Iterator<Item = ((&'a str, &'a str), Option<&'a [f32]>)>,
-) -> Result<ContentId> {
-    let mut all = Documents {
-        name: uuid::Uuid::new_v4().to_string(),
-        ..Documents::default()
+async fn write(store: &dyn ContentStore, documents: &[Entry<'_>]) -> Result<ContentId> {
+    let vectors = || documents.iter().filter_map(|(_, v)| *v);
+    let named = |held: bool| {
+        let these = documents.iter().filter(move |(_, v)| v.is_some() == held);
+        these.map(|(document, _)| *document).collect()
     };
-    let mut vectors = vec![];
-    for (document, vector) in documents {
-        match vector {
-            Some(vector) => {
-                all.held.push(document);
-                vectors.extend(vector.iter().flat_map(|x| x.to_le_bytes()));
-            }
-            None => all.gone.push(document),
-        }
-    }
-    let all = postcard::to_allocvec(&all)?;
+    let all = postcard::to_allocvec(&Documents {
+        name: uuid::Uuid::new_v4().to_string(),
+        held: named(true),
+        gone: named(false),
+    })?;
     let length =
         u32::try_from(all.len()).map_err(|e| VectorError::SerializeError(e.to_string()))?;
-    let mut bytes = Vec::with_capacity(4 + all.len() + vectors.len());
+    let numbers: usize = vectors().map(<[f32]>::len).sum();
+    let mut bytes = Vec::with_capacity(4 + all.len() + 4 * numbers);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&all);
-    bytes.extend_from_slice(&vectors);
+    for vector in vectors() {
+        bytes.extend(vector.iter().flat_map(|x| x.to_le_bytes()));
+    }
     store
         .put(ContentKind::GraphSourceSnapshot, &bytes)
         .await
@@ -563,11 +566,9 @@ mod tests {
                 .filter(|s| stored.written.contains(&s.id))
                 .map(|s| s.documents)
                 .sum::<usize>();
-            assert!(
-                stored.saved.segments.len() <= 14,
-                "{}",
-                stored.saved.segments.len()
-            );
+            let segments = &stored.saved.segments;
+            assert!(segments.iter().all(|s| s.documents <= SEGMENT));
+            assert!(segments.len() <= 26, "{}", segments.len());
             index.saved(stored, changes);
             // What the last ten minutes' heads name is there, and little else.
             let files = every_file_of(&store, index.head().unwrap()).await.unwrap();
@@ -605,6 +606,49 @@ mod tests {
             documents < 8 * changed,
             "{documents} written for {changed} changed"
         );
+    }
+
+    /// More changes at once than a segment holds are as many segments, and
+    /// one that follows reads them all.
+    #[tokio::test]
+    async fn an_update_larger_than_a_segment_is_several() {
+        let store = MemoryContentStore::new();
+        let mut index = VectorIndex::new(3, DistanceMetric::Dot).unwrap();
+        for i in 0..8 * SEGMENT {
+            index
+                .add("l:main", &format!("d{i}"), &[1.0, 2.0, 3.0])
+                .unwrap();
+        }
+        let none = VectorChanges::default();
+        let stored = index.save(&none, at(0), None, &store).await.unwrap();
+        index.saved(stored, none);
+        let mut follows = VectorIndex::load(&store, index.head().unwrap())
+            .await
+            .unwrap();
+        for (t, new) in [(1, 10), (2, 2 * SEGMENT + 1), (3, 10)] {
+            let of = (0..new).map(|i| {
+                let document = (Arc::from("l:main"), Arc::from(format!("d{}", i * t)));
+                (
+                    document,
+                    (i % 2 == 0).then(|| vec![t as f32, i as f32, 0.0]),
+                )
+            });
+            let changes = VectorChanges { of: of.collect() };
+            let stored = index
+                .save(&changes, at(t as i64), None, &store)
+                .await
+                .unwrap();
+            index.saved(stored, changes);
+            let head = index.head().unwrap().clone();
+            let newer = follows.newer(&store, &head).await.unwrap();
+            follows.catch_up(newer.expect("the same line"));
+            assert_eq!(all(&follows), all(&index));
+            let afresh = VectorIndex::load(&store, &head).await.unwrap();
+            assert_eq!(all(&afresh), all(&index));
+        }
+        let segments = &index.saved.as_ref().unwrap().segments;
+        let updates: Vec<_> = segments.iter().skip(8).map(|s| (s.from, s.to)).collect();
+        assert_eq!(updates, [(1, 1), (2, 2), (3, 3), (4, 5)]);
     }
 
     /// An index built anew under an index's name is another line: one that
