@@ -1854,6 +1854,43 @@ mod tests {
         );
     }
 
+    /// A nested group that only joins, its filters of what it binds itself,
+    /// says the same where it stands, so its patterns are ordered among the
+    /// others; one its scope tells something of stays apart.
+    #[test]
+    fn a_nested_group_whose_scope_changes_nothing_joins_in_place() {
+        let apart = |inner: &str| {
+            let query = format!(
+                "PREFIX ex: <http://example.org/> SELECT * WHERE {{ ?s ex:p ?v . {{ {inner} }} }}"
+            );
+            let lowered = lower_query(&query).unwrap();
+            lowered
+                .patterns
+                .iter()
+                .any(|p| matches!(p, Pattern::Subquery(_)))
+        };
+        for same in [
+            "?s a ?k . FILTER(?k IN (ex:A, ex:B))",
+            "?s ex:q ?w . ?w ex:r ?x",
+            "VALUES ?w { ex:a ex:b } ?s ex:q ?w",
+            "{ ?s ex:q ?w } UNION { ?s ex:r ?w } FILTER(?w > 1)",
+        ] {
+            assert!(!apart(same), "{same}");
+        }
+        for scoped in [
+            "?s ex:q ?w . FILTER(?v > 1)",
+            "FILTER(?v > 1)",
+            "?s ex:q ?w . BIND(?w + 1 AS ?x)",
+            "?s ex:q ?w . OPTIONAL { ?w ex:r ?x }",
+            "?s ex:q ?w . FILTER NOT EXISTS { ?w ex:r ?x }",
+            "{ ?s ex:q ?w } UNION { ?s ex:r ?x } FILTER(?w > 1)",
+            "VALUES (?s ?w) { (ex:a UNDEF) } FILTER(?w > 1)",
+            "?s ex:q ?w . FILTER(RAND() < 0.5)",
+        ] {
+            assert!(apart(scoped), "{scoped}");
+        }
+    }
+
     #[test]
     fn test_bind10_scoping() {
         // W3C bind10: BIND(4 AS ?z) { ?s :p ?v . FILTER(?v = ?z) }

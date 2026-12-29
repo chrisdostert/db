@@ -85,7 +85,8 @@ fn pattern(p: &Pattern) -> Option<&'static str> {
     }
 }
 
-fn expression(e: &Expression) -> Option<&'static str> {
+/// What of `e` may answer otherwise each time it is asked.
+pub(crate) fn expression(e: &Expression) -> Option<&'static str> {
     match e {
         Expression::Var(_) | Expression::Const(_) | Expression::Resolved(_) => None,
         Expression::Call { func, args } => {
