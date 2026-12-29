@@ -4567,8 +4567,11 @@ impl NestedLoopJoinOperator {
     }
 }
 
+/// Whether an object read on a batched lane is the pattern's term, which names
+/// an IRI by the snapshot's namespaces: the store's lack one written since its
+/// index.
 fn term_matches_probe_value(
-    store: &BinaryIndexStore,
+    ctx: &ExecutionContext<'_>,
     term: &Term,
     decoded: &fluree_db_core::FlakeValue,
 ) -> bool {
@@ -4576,8 +4579,8 @@ fn term_matches_probe_value(
         Term::Var(_) => true,
         Term::Sid(sid) => matches!(decoded, fluree_db_core::FlakeValue::Ref(found) if found == sid),
         Term::Iri(iri) => {
-            let sid = store.encode_iri(iri);
-            matches!(decoded, fluree_db_core::FlakeValue::Ref(found) if *found == sid)
+            let sid = ctx.encode_iri(iri);
+            matches!(decoded, fluree_db_core::FlakeValue::Ref(found) if Some(found) == sid.as_ref())
         }
         Term::Value(value) => decoded == value,
     }
@@ -4799,12 +4802,10 @@ fn decode_overlay_object(
     };
     Ok(
         match (OType::from_u16(o_type).decode_kind(), dict_overlay) {
-            (DecodeKind::IriRef, Some(ov)) => {
-                let iri = ov
-                    .resolve_subject_iri(o_key)
-                    .map_err(|e| decode_err("resolve_subject_iri", &e))?;
-                FlakeValue::Ref(store.encode_iri(&iri))
-            }
+            (DecodeKind::IriRef, Some(ov)) => FlakeValue::Ref(
+                ov.resolve_subject_sid(o_key)
+                    .map_err(|e| decode_err("resolve_subject_sid", &e))?,
+            ),
             (DecodeKind::StringDict, Some(ov)) => FlakeValue::String(
                 ov.resolve_string_value(o_key as u32)
                     .map_err(|e| decode_err("resolve_string_value", &e))?,
@@ -5227,7 +5228,7 @@ fn subject_probe_row_object(
                 .is_none_or(|bounds| bounds.matches_encoded(&decoded, OType::from_u16(o_type)))
                 && params
                     .bound_object
-                    .is_none_or(|term| term_matches_probe_value(store, term, &decoded)))
+                    .is_none_or(|term| term_matches_probe_value(ctx, term, &decoded)))
         })?;
         if !passes {
             return Ok(None);
@@ -5862,7 +5863,7 @@ fn batched_subject_probe_binary_uncharged(
                         }
                     }
                     if let Some(term) = params.bound_object {
-                        if !term_matches_probe_value(store, term, &decoded) {
+                        if !term_matches_probe_value(ctx, term, &decoded) {
                             return Ok(());
                         }
                     }
@@ -6288,7 +6289,7 @@ fn batched_subject_star_spot_uncharged(
                             }
                         }
                         if let Some(term) = predicate.bound_object {
-                            if !term_matches_probe_value(store, term, &decoded) {
+                            if !term_matches_probe_value(ctx, term, &decoded) {
                                 continue;
                             }
                         }
@@ -6351,7 +6352,7 @@ fn batched_subject_star_spot_uncharged(
                         }
                     }
                     if let Some(term) = predicate.bound_object {
-                        if !term_matches_probe_value(store, term, &decoded) {
+                        if !term_matches_probe_value(ctx, term, &decoded) {
                             return Ok(());
                         }
                     }

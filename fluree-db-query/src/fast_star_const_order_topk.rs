@@ -87,7 +87,7 @@ pub fn star_const_ordered_limit_operator(
                     Planned::Decline => return Ok(None),
                 };
                 // An object IRI no dictionary holds is the object of no fact.
-                let Some(o_s_id) = ref_object_id(ctx, store, &dicts, obj)? else {
+                let Some(o_s_id) = ref_object_id(ctx, &dicts, obj)? else {
                     return empty();
                 };
                 let Some(subjects) =
@@ -260,19 +260,19 @@ impl<'a> PredicateRead<'a> {
 /// novelty's. `None` when it is no IRI or no dictionary holds it.
 fn ref_object_id(
     ctx: &ExecutionContext<'_>,
-    store: &BinaryIndexStore,
     dicts: &TermDicts<'_>,
     object: &Term,
 ) -> Result<Option<u64>> {
-    let iri: Arc<str> = match object {
-        Term::Sid(sid) => match ctx.decode_sid(sid) {
-            Some(iri) => Arc::from(iri),
+    // By the snapshot's namespaces, as novelty's dictionary is keyed: the
+    // store's lack one written since its index.
+    let sid = match object {
+        Term::Sid(sid) => sid.clone(),
+        Term::Iri(iri) => match ctx.encode_iri(iri) {
+            Some(sid) => sid,
             None => return Ok(None),
         },
-        Term::Iri(iri) => Arc::clone(iri),
         _ => return Ok(None),
     };
-    let sid = store.encode_iri(iri.as_ref());
     dicts
         .subject_id(sid.namespace_code, &sid.name)
         .map_err(|e| QueryError::from_io("subject id lookup", e))
