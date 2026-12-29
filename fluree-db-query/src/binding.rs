@@ -344,6 +344,21 @@ impl UnmatchedOptional {
 }
 
 impl Binding {
+    /// The constant term this stands for in a pattern, when it is a reference.
+    ///
+    /// Only references convert: a literal would have to reproduce the
+    /// datatype/language matching rules that `TriplePattern::dtc` and the scan
+    /// layer apply to `Term::Value`, and getting that subtly wrong changes
+    /// results rather than timings.
+    pub(crate) fn as_ref_term(&self) -> Option<crate::ir::triple::Term> {
+        use crate::ir::triple::Term;
+        match self {
+            Binding::Sid { sid, .. } => Some(Term::Sid(sid.clone())),
+            Binding::IriMatch { iri, .. } => Some(Term::Iri(iri.clone())),
+            _ => None,
+        }
+    }
+
     /// A triple term's object as a binding: a node, or a literal with the
     /// term's datatype or language tag, which `"chat"@fr` and `"5"^^xsd:int`
     /// must keep (a nested term is such a literal).

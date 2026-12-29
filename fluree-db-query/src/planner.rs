@@ -7,6 +7,7 @@
 //! The main entry point is `reorder_patterns_with_seed`, called from
 //! `build_where_operators_seeded_with_needed` in `execute/where_plan.rs`.
 
+use crate::binding::Binding;
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{CompareOp, Function, Grouping, OrderRole, Pattern, SubqueryPattern};
 use crate::var_registry::VarId;
@@ -1294,7 +1295,7 @@ pub fn estimate_pattern(
         Pattern::Union(branches) => {
             let total: f64 = branches
                 .iter()
-                .map(|branch| estimate_branch_cardinality(branch, stats))
+                .map(|branch| estimate_branch_cardinality_from(branch, bound_vars, stats))
                 .sum();
             PatternEstimate::Source {
                 row_count: total.max(HIGHLY_SELECTIVE),
@@ -1336,7 +1337,7 @@ pub fn estimate_pattern(
         },
 
         Pattern::Graph { name, patterns } => PatternEstimate::Source {
-            row_count: estimate_graph_block(name, patterns, stats),
+            row_count: estimate_graph_block(name, patterns, bound_vars, stats),
         },
 
         // A bound term is one dictionary decode; a bound subject or object is
@@ -1550,18 +1551,19 @@ fn graph_block_commutes(patterns: &[Pattern]) -> bool {
 fn estimate_graph_block(
     name: &crate::ir::GraphName,
     patterns: &[Pattern],
+    bound_vars: &HashSet<VarId>,
     stats: Option<&StatsView>,
 ) -> f64 {
     if let Some(scope) = graph_scope_stats(name, stats) {
-        return estimate_branch_cardinality(patterns, Some(scope));
+        return estimate_branch_cardinality_from(patterns, bound_vars, Some(scope));
     }
     let spans_ledgers = stats.is_some_and(|s| s.graph_scopes.is_some());
-    let with_stats = estimate_branch_cardinality(patterns, stats);
+    let with_stats = estimate_branch_cardinality_from(patterns, bound_vars, stats);
     let demote = matches!(name, crate::ir::GraphName::Iri(_)) || spans_ledgers;
     if !demote || with_stats > HIGHLY_SELECTIVE {
         with_stats
     } else {
-        estimate_branch_cardinality(patterns, None)
+        estimate_branch_cardinality_from(patterns, bound_vars, None)
     }
 }
 
@@ -2134,6 +2136,29 @@ pub(crate) fn must_bind_vars(pattern: &Pattern, bind_targets: BindTargets) -> Ha
         | Pattern::GeoSearch(_)
         | Pattern::S2Search(_) => pattern.produced_vars().into_iter().collect(),
     }
+}
+
+/// Whether a group `{ .. }` of `patterns` says the same with them written in
+/// the group around it, where each may be read in whatever order is cheapest:
+/// it only joins, and its filters ask of what it binds itself in every
+/// solution, so nothing around it can change what they see (`Join(P,
+/// Filter(e, G))` is `Filter(e, Join(P, G))` when `G` always binds what `e`
+/// reads). Anything else (a BIND, a left join, a MINUS, a filter that reads
+/// a variable of outside) is told apart by the group's own scope.
+pub fn joins_in_place(patterns: &[Pattern]) -> bool {
+    let bound: HashSet<VarId> = patterns
+        .iter()
+        .flat_map(|p| must_bind_vars(p, BindTargets::MayBeUnbound))
+        .collect();
+    patterns.iter().all(|p| match p {
+        Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::Values { .. } => true,
+        Pattern::Union(branches) => branches.iter().all(|branch| joins_in_place(branch)),
+        Pattern::Filter(e) => {
+            crate::ir::result_cache::expression(e).is_none()
+                && e.referenced_vars().iter().all(|v| bound.contains(v))
+        }
+        _ => false,
+    })
 }
 
 /// Variables a **left join** inside `pattern` can introduce — bound in some of
@@ -3345,6 +3370,91 @@ fn scans(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
     }
 }
 
+/// Seed-candidate pool, phase 3: of the `VALUES` tables that join nothing bound
+/// yet, the one that leads to the least ([`table_leads_to`]). Their own lengths
+/// tell nothing of that: one class leads to every Thing of it, a hundred
+/// subjects to what is said of a hundred.
+fn keep_table_that_leads_to_least(
+    pool: Vec<usize>,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> Vec<usize> {
+    let leads: HashMap<usize, f64> = pool
+        .iter()
+        .filter(|&&k| !pattern_shares_variables(&remaining[k].pattern, bound_vars))
+        .filter_map(|&k| Some((k, table_leads_to(k, remaining, bound_vars, stats)?)))
+        .collect();
+    let least = leads.values().copied().fold(f64::INFINITY, f64::min);
+    pool.into_iter()
+        .filter(|k| leads.get(k).is_none_or(|rows| *rows <= least))
+        .collect()
+}
+
+/// Constants of a `VALUES` table estimated one by one; those of a longer one
+/// are taken to be alike.
+const TABLE_ESTIMATED_BY_ROW: usize = 64;
+
+/// The rows the `VALUES` table `remaining[k]` leads to as the seed. It reads
+/// nothing itself, so it costs what the cheapest pattern it joins reads with
+/// its rows bound: over `?s ?p ?o`, a hundred subjects are a hundred lookups,
+/// two predicates are read whole, and one class is as many as are of it. A
+/// table nothing joins is its own rows, and another table or a sub-select,
+/// evaluated once whichever seeds, tells nothing.
+fn table_leads_to(
+    k: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    stats: Option<&StatsView>,
+) -> Option<f64> {
+    let Pattern::Values { vars, rows } = &remaining[k].pattern else {
+        return None;
+    };
+    let own: HashSet<VarId> = vars.iter().copied().collect();
+    let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
+    let read = |rp: &RankedPattern| -> Option<f64> {
+        if let (Pattern::Triple(tp), true) = (&rp.pattern, rows.len() <= TABLE_ESTIMATED_BY_ROW) {
+            let of_row = |row: &Vec<Binding>| {
+                estimate_triple_row_count(&with_constants(tp, vars, row), &bound, stats)
+            };
+            return Some(rows.iter().map(of_row).sum());
+        }
+        match rp.estimate(&bound, stats) {
+            PatternEstimate::Source { row_count } => Some(rows.len() as f64 * row_count),
+            _ => None,
+        }
+    };
+    remaining
+        .iter()
+        .filter(|rp| {
+            !matches!(rp.pattern, Pattern::Values { .. } | Pattern::Subquery(_))
+                && pattern_shares_variables(&rp.pattern, &own)
+        })
+        .filter_map(read)
+        .min_by(f64::total_cmp)
+        .map(|read| read.max(rows.len() as f64))
+}
+
+/// `tp` with each of `vars` that `row` names a node for, that node.
+fn with_constants(tp: &TriplePattern, vars: &[VarId], row: &[Binding]) -> TriplePattern {
+    let node = |var: Option<VarId>| {
+        let cell = vars.iter().position(|v| Some(*v) == var)?;
+        row.get(cell)?.as_ref_term()
+    };
+    let mut tp = tp.clone();
+    for part in [&mut tp.s, &mut tp.p] {
+        match node(part.as_var()) {
+            Some(Term::Sid(sid)) => *part = Ref::Sid(sid),
+            Some(Term::Iri(iri)) => *part = Ref::Iri(iri),
+            _ => {}
+        }
+    }
+    if let Some(term) = node(tp.o.as_var()) {
+        tp.o = term;
+    }
+    tp
+}
+
 /// Rank two seed candidates `i`/`j` (lower = better). The whole tie-break chain
 /// lives here, one level per `then_with`, in strict priority order:
 ///   1. **search-source priority** — only at seed time (no bound vars), so a
@@ -3575,10 +3685,12 @@ fn is_annotation_chain_triple(pattern: &Pattern) -> bool {
 
 /// Try to place the best source. Returns true if one was placed.
 ///
-/// Three phases (each a named helper): build the connected/fallback candidate
+/// Four phases (each a named helper): build the connected/fallback candidate
 /// pool, demote broad-index sources — disconnected `rdf:type <const>` class
 /// anchors and RDF-star annotation sidecars — when a connected alternative
-/// exists (see [`demote_disconnected_class_anchors`]), then pick the best by
+/// exists (see [`demote_disconnected_class_anchors`]), leave out the `VALUES`
+/// tables that lead to more than another
+/// ([`keep_table_that_leads_to_least`]), then pick the best by
 /// [`rank_seed_candidates`]. `anchor_vars` are the outputs
 /// of uncorrelated WITH-subquery producers (see `reorder_patterns`) — a
 /// pseudo-bound pipeline component for both the connectivity test and the
@@ -3599,6 +3711,7 @@ fn try_place_source(
     let has_bound = !bound_vars.is_empty();
     let base_pool = connected_or_fallback_pool(remaining, bound_vars);
     let pool = demote_disconnected_class_anchors(base_pool, remaining, bound_vars, anchor_vars);
+    let pool = keep_table_that_leads_to_least(pool, remaining, bound_vars, stats);
 
     let best_idx = pool.into_iter().min_by(|&i, &j| {
         rank_seed_candidates(i, j, remaining, bound_vars, stats, has_bound, deferred)
@@ -4520,6 +4633,63 @@ mod tests {
             matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![s]),
             "the Things seed: {ordered:?}"
         );
+    }
+
+    /// Whose messages are now whose: the one who changed, their addresses, and
+    /// what was sent from those. Beside a `VALUES` of the messages' class,
+    /// which names one class and leads to every message, the one who changed
+    /// seeds, and the union of their addresses is read for them alone: from
+    /// the messages it was read once for each, 526 s of a query.
+    #[test]
+    fn values_seed_by_what_they_lead_to() {
+        let (who, this, class, at) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for (p, count, ndv_values, ndv_subjects) in [
+            (sid("email"), 1_000, 1_000, 1_000),
+            (sid("phone"), 1_000, 1_000, 1_000),
+            (sid("sentFrom"), 80_000, 1_000, 80_000),
+            (rdf_type(), 100_000, 400, 100_000),
+        ] {
+            let data = PropertyStatData {
+                count,
+                ndv_values,
+                ndv_subjects,
+            };
+            stats.properties.insert(p, data);
+        }
+        stats.classes.insert(sid("Tapback0"), 20_000);
+        let triple =
+            |s, p, o| Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Sid(p), Term::Var(o)));
+        let classes = values_of(class, "Tapback", 1);
+        let typed = triple(this, rdf_type(), class);
+        let sent = triple(this, sid("sentFrom"), at);
+        let addresses = Pattern::Union(vec![
+            vec![triple(who, sid("email"), at)],
+            vec![triple(who, sid("phone"), at)],
+        ]);
+        for changed in [1, 1_000] {
+            let query = [
+                typed.clone(),
+                classes.clone(),
+                sent.clone(),
+                addresses.clone(),
+                values_of(who, "who", changed),
+            ];
+            let ordered = reorder_patterns(&query, Some(&stats), &HashSet::new());
+            assert!(
+                matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![who]),
+                "the {changed} who changed seed: {ordered:?}"
+            );
+            assert!(
+                matches!(&ordered[1], Pattern::Union(_)),
+                "then their addresses: {ordered:?}"
+            );
+            assert!(
+                matches!(&ordered[2], Pattern::Triple(tp) if tp.o == Term::Var(at)),
+                "then what was sent from those: {ordered:?}"
+            );
+        }
     }
 
     fn rdf_type() -> Sid {

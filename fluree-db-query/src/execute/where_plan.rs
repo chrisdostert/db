@@ -2354,20 +2354,6 @@ fn elide_redundant_type_filters(
     )
 }
 
-/// The constant term a single-row VALUES cell stands for, when it is a reference.
-///
-/// Only reference bindings convert: a literal cell would have to reproduce the
-/// datatype/language matching rules that `TriplePattern::dtc` and the scan layer
-/// apply to `Term::Value`, and getting that subtly wrong changes results rather
-/// than timings.
-fn values_cell_as_ref_term(binding: &crate::binding::Binding) -> Option<Term> {
-    match binding {
-        crate::binding::Binding::Sid { sid, .. } => Some(Term::Sid(sid.clone())),
-        crate::binding::Binding::IriMatch { iri, .. } => Some(Term::Iri(iri.clone())),
-        _ => None,
-    }
-}
-
 /// Drop a reified-edge component nobody reads: a `TermComponents` position
 /// (or a `BIND(SUBJECT|PREDICATE|OBJECT(?term) AS ?v)`) whose variable no
 /// other pattern, the seed, the post-WHERE pipeline or the projection reads.
@@ -2541,7 +2527,7 @@ fn drop_undef_values_columns(patterns: &[Pattern]) -> Option<Vec<Pattern>> {
 ///
 /// Deliberately narrow, because each relaxation reaches code with its own gates:
 /// - **one row only** — a multi-row VALUES is a set, not a constant;
-/// - **reference cells only** — see [`values_cell_as_ref_term`];
+/// - **reference cells only** — see [`Binding::as_ref_term`](crate::binding::Binding::as_ref_term);
 /// - **object position only** — a var used as subject or predicate keeps today's
 ///   behaviour ([`split_values_seeding_star`] already seeds the subject case, and
 ///   the fixed-subject scan fast paths carry their own absent-subject gates);
@@ -2609,7 +2595,7 @@ fn inline_singleton_values_objects(patterns: &[Pattern]) -> Option<Vec<Pattern>>
                 let [row] = rows.as_slice() else { continue };
                 for (var, cell) in vars.iter().zip(row) {
                     if !non_object_vars.contains(var) {
-                        if let Some(term) = values_cell_as_ref_term(cell) {
+                        if let Some(term) = cell.as_ref_term() {
                             constants.insert(*var, term);
                         }
                     }

@@ -13,6 +13,7 @@ use fluree_db_query::ir::{
     SubqueryPattern,
 };
 use fluree_db_query::parse::encode::IriEncoder;
+use fluree_db_query::planner::joins_in_place;
 use fluree_db_query::var_registry::VarId;
 
 use super::{LoweringContext, Result};
@@ -67,7 +68,15 @@ impl<E: IriEncoder> LoweringContext<'_, E> {
                         // Invariant: the parser only produces nested Group nodes for
                         // explicitly braced `{ }` blocks inside a WHERE clause, not
                         // for the outer WHERE group itself.  See parse_group_graph_pattern().
+                        //
+                        // One whose scope changes nothing joins its patterns
+                        // where it stands, for the planner to order among the
+                        // others: evaluated apart, it is read whole.
                         let inner = self.lower_graph_pattern(p)?;
+                        if joins_in_place(&inner) {
+                            result.extend(inner);
+                            continue;
+                        }
                         let vars = collect_bound_variables(&inner);
                         result.push(Pattern::Subquery(
                             SubqueryPattern::new(vars, inner).with_uncorrelated(),
