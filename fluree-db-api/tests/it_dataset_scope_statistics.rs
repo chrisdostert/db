@@ -379,3 +379,71 @@ async fn values_join_over_minted_iris_keys_by_iri() {
         assert!(iri_lane_ran(&report), "{query:?}: {report:#}");
     }
 }
+
+/// The instances of each class are counted from the index and what novelty
+/// changed beside it, of a ledger's own graph and of another's alike.
+#[tokio::test]
+async fn instances_are_counted_by_class_beside_novelty_in_either_ledger() {
+    assert_index_defaults();
+    let _on = crate::support::FAST_PATH_SWITCH.read().await;
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let update = |sparql: String| {
+        let fluree = &fluree;
+        async move {
+            fluree
+                .graph(LABELS)
+                .transact()
+                .sparql_update(&format!("PREFIX ex: <{EX}> {sparql}"))
+                .commit()
+                .await
+                .unwrap_or_else(|e| panic!("{sparql}: {e}"));
+        }
+    };
+    let towns: String = (0..30).map(|i| format!("ex:c{i} a ex:Town . ")).collect();
+    let cities: String = (0..N).map(|i| format!("ex:c{i} a ex:City . ")).collect();
+    update(format!(
+        "INSERT DATA {{ {towns} {cities} ex:m a ex:Mill . }}"
+    ))
+    .await;
+    crate::support::build_and_publish_index(&fluree, LABELS).await;
+
+    let ask = |body: &str, from: &str| {
+        format!(
+            "PREFIX ex: <{EX}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             SELECT ?c (STR(?n) AS ?x) {from} WHERE {{ {body} }}"
+        )
+    };
+    let count = "SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s rdf:type ?c } GROUP BY ?c";
+    let own = ask(&format!("{{ {count} }}"), &format!("FROM <{LABELS}>"));
+    let other = ask(
+        &format!("GRAPH <{LABELS}> {{ {{ {count} }} }}"),
+        &format!("FROM <{CASES}> FROM NAMED <{LABELS}>"),
+    );
+    let check = |expected: &[(&str, usize)]| {
+        let expected: BTreeSet<(String, String)> = expected
+            .iter()
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .collect();
+        let (fluree, own, other) = (&fluree, own.clone(), other.clone());
+        async move {
+            for query in [own, other] {
+                let (rows, report) = run(fluree, &Query::Sparql(&query)).await;
+                assert_eq!(rows, expected, "{query}");
+                let report = report.to_string();
+                assert!(
+                    report.contains("PredicateGroupCountFirstsOperator")
+                        && !report.contains("\"edge\":\"fallback\""),
+                    "{query}: {report}"
+                );
+            }
+        }
+    };
+    check(&[("City", N), ("Town", 30), ("Mill", 1)]).await;
+
+    // Asserted again, retracted, asserted and retracted, a new class, and a
+    // class with none left.
+    update("INSERT DATA { ex:c0 a ex:Town . ex:c30 a ex:Town . ex:n1 a ex:Hamlet , ex:City . ex:n2 a ex:Town }".into()).await;
+    update("DELETE DATA { ex:c1 a ex:City . ex:n2 a ex:Town . ex:m a ex:Mill }".into()).await;
+    check(&[("City", N), ("Town", 31), ("Hamlet", 1)]).await;
+}

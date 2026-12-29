@@ -953,6 +953,15 @@ impl SubqueryOperator {
     /// Preserve the scope and the complete modifier tail in every execution
     /// mode. Streaming does not push an outer seed or LIMIT through this tree.
     fn build_inner_plan(&self, seed: BoxedOperator) -> Result<BoxedOperator> {
+        // Alone, with no row of the parent to seed it.
+        if self.join_mode || self.join_keys.is_empty() {
+            if let Some(counted) = crate::execute::operator_tree::instances_by_class_operator(
+                &self.subquery,
+                &self.planning,
+            ) {
+                return Ok(counted);
+            }
+        }
         let where_op = build_where_operators_seeded(
             Some(seed),
             &self.subquery.patterns,
