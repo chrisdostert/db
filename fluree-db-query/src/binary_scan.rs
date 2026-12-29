@@ -246,6 +246,9 @@ pub struct BinaryScanOperator {
     index: IndexType,
     /// The planner's index choice.
     planned_index: IndexType,
+    /// The pattern as planned, while `pattern` is as another ledger codes it
+    /// ([`pattern_in_snapshot`]); reset from it on every open.
+    planned_pattern: Option<TriplePattern>,
     /// Read the pooled tree across all its graphs, for
     /// [`Self::drain_probe_graphs`] (see [`Self::into_pool_probe`]).
     pool_probe: bool,
@@ -932,6 +935,7 @@ impl BinaryScanOperator {
             pattern,
             index,
             planned_index: index,
+            planned_pattern: None,
             pool_probe: false,
             quad: None,
             schema,
@@ -2465,6 +2469,37 @@ fn build_match_val_for_snapshot(
     Ok(match_val)
 }
 
+/// `pattern`, coded in the primary snapshot's namespace space, in
+/// `snapshot`'s, when that is another ledger's. A term it cannot code stays as
+/// it is.
+fn pattern_in_snapshot(
+    ctx: &ExecutionContext<'_>,
+    snapshot: &fluree_db_core::LedgerSnapshot,
+    pattern: &TriplePattern,
+) -> Option<TriplePattern> {
+    if snapshot.ledger_id == ctx.original_snapshot.ledger_id {
+        return None;
+    }
+    let coded = |sid: &mut Sid| {
+        if let Some(there) = crate::context::reencode_sid(ctx, snapshot, sid) {
+            *sid = there;
+        }
+    };
+    let mut pattern = pattern.clone();
+    for term in [&mut pattern.s, &mut pattern.p] {
+        if let Ref::Sid(sid) = term {
+            coded(sid);
+        }
+    }
+    if let Term::Sid(sid) | Term::Value(FlakeValue::Ref(sid)) = &mut pattern.o {
+        coded(sid);
+    }
+    if let Some(fluree_db_core::DatatypeConstraint::Explicit(dt)) = &mut pattern.dtc {
+        *dt = datatype_in_snapshot(ctx, snapshot, dt);
+    }
+    Some(pattern)
+}
+
 /// A pattern's datatype, coded in the primary snapshot's namespace space, in
 /// `snapshot`'s. A built-in namespace codes it the same in every ledger, and a
 /// snapshot of the primary's ledger codes it as the primary does, so only a
@@ -2539,6 +2574,9 @@ impl Operator for BinaryScanOperator {
         // The same operator reopens per graph (GRAPH ?g, per-row probes), and
         // a pooled graph remaps the index below.
         self.index = self.planned_index;
+        if let Some(planned) = self.planned_pattern.take() {
+            self.pattern = planned;
+        }
         if let Some(bounds) = self.object_bounds.as_mut() {
             resolve_bound_datatype(bounds, ctx, self.store.as_deref());
         }
@@ -2611,6 +2649,10 @@ impl Operator for BinaryScanOperator {
                 .extend_from_slice(store_ref.scan_hidden_p_ids());
         }
 
+        // The pattern's terms are coded as the query's own ledger codes them.
+        if let Some(coded) = pattern_in_snapshot(ctx, ctx.active_snapshot, &self.pattern) {
+            self.planned_pattern = Some(std::mem::replace(&mut self.pattern, coded));
+        }
         // Extract bound terms in snapshot namespace space and build the persisted-ID filter
         // by translating through full IRIs into store namespace space.
         let (s_sid, p_sid, o_val) =
