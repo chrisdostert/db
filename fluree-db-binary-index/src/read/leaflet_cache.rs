@@ -182,7 +182,7 @@ impl CachedV3Batch {
 /// resolved or `to_t`-filtered; `untranslated` are the `@vector`/unsupported
 /// flakes; `ephemeral_preds` maps novelty-only predicate Sids to their stable
 /// (dictionary-backed) ids. Produced by the segment-aware overlay path.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CachedOverlaySegment {
     pub ops: Arc<[OverlayOp]>,
     pub untranslated: Arc<[Flake]>,
@@ -1243,6 +1243,17 @@ impl LeafletCache {
         xxhash_rust::xxh3::xxh3_128(&bytes)
     }
 
+    /// Where it is noted that a dictionary of this frontier could not
+    /// translate the segment of `segment_ops_key`.
+    pub fn failed_segment_key(segment_ops_key: u128, dictionary: [usize; 3]) -> u128 {
+        let mut bytes = [b'f'; 41];
+        bytes[1..17].copy_from_slice(&segment_ops_key.to_le_bytes());
+        for (at, held) in dictionary.iter().enumerate() {
+            bytes[17 + at * 8..25 + at * 8].copy_from_slice(&(*held as u64).to_le_bytes());
+        }
+        xxhash_rust::xxh3::xxh3_128(&bytes)
+    }
+
     /// [`Self::segment_ops_key`] for one predicate's flakes in the segment.
     /// The leading tag and the length keep it apart from a whole segment's.
     pub fn segment_predicate_ops_key(
@@ -1265,6 +1276,22 @@ impl LeafletCache {
     /// Get a segment's cached translated ops (read-only, no insertion).
     pub fn get_segment_ops(&self, key: u128) -> Option<Arc<CachedOverlaySegment>> {
         self.segments.get(&key)
+    }
+
+    /// A segment's translated ops, made by one of those who ask for them at
+    /// once while the others wait: a query probes every segment, so each
+    /// index installed has all its readers miss the same ones together.
+    /// `make` answering `None` keeps nothing; it must not ask for segment ops
+    /// itself.
+    pub fn get_or_make_segment_ops(
+        &self,
+        key: u128,
+        make: impl FnOnce() -> Option<Arc<CachedOverlaySegment>>,
+    ) -> Option<Arc<CachedOverlaySegment>> {
+        if let Some(kept) = self.get_segment_ops(key) {
+            return Some(kept);
+        }
+        in_blocking_region(|| self.segments.try_get_with(key, || make().ok_or(())).ok())
     }
 
     /// Keep a segment's translated ops ([`segment_pool`]).
@@ -1579,6 +1606,32 @@ mod tests {
         );
         cache.run_pending_tasks();
         assert!(cache.get_segment_ops(2).is_some());
+    }
+
+    /// Readers that miss a segment together have it translated once, and one
+    /// that cannot be is kept as nothing.
+    #[test]
+    fn a_segment_missed_by_many_at_once_is_translated_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = LeafletCache::with_max_bytes(64 << 20);
+        let made = AtomicUsize::new(0);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    together.wait();
+                    let kept = cache.get_or_make_segment_ops(1, || {
+                        made.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Some(Arc::default())
+                    });
+                    assert!(kept.is_some());
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert!(cache.get_or_make_segment_ops(2, || None).is_none());
+        assert!(cache.get_segment_ops(2).is_none());
     }
 
     /// Clearing drops what every pool holds, after a stage move as before.

@@ -4296,11 +4296,17 @@ pub fn translate_overlay_flakes_in_range(
 /// `next_ephemeral_p_id` counter moving) — so the caller falls back to the
 /// whole-graph path for the whole assembly.
 ///
+/// A segment holds the same flakes in every order, and looking their terms up
+/// is nearly all a translation costs, so it is translated once, in subject
+/// order, and every other order is that one sorted again.
+///
 /// Caching uses a share of the `LeafletCache` byte budget,
 /// keyed by `segment_ops_key(store_id, seg_id, index)`. `store_id`
 /// (process-unique per store instance) is what makes the key sound: a dictionary
 /// rebuild constructs a fresh store (new id → no stale reuse), while ordinary
-/// commits reuse the same store (cross-commit reuse preserved). With no leaflet
+/// commits reuse the same store (cross-commit reuse preserved). Readers that
+/// miss together wait for one of them
+/// ([`LeafletCache::get_or_make_segment_ops`]). With no leaflet
 /// cache attached, the segment is translated fresh (no cross-query reuse) but
 /// still correct.
 #[allow(clippy::too_many_arguments)]
@@ -4315,14 +4321,70 @@ fn translate_segment_cached(
     seg_id: u64,
     seg_idx: usize,
 ) -> Option<Arc<CachedOverlaySegment>> {
-    let cache = store.leaflet_cache();
-    let cache_key = LeafletCache::segment_ops_key(store.store_id(), seg_id, index);
-    if let Some(c) = cache {
-        if let Some(hit) = c.get_segment_ops(cache_key) {
-            return Some(hit);
-        }
+    let translate = |index, order| {
+        translate_segment(
+            overlay,
+            store,
+            dict_novelty,
+            runtime_small_dicts,
+            g_id,
+            index,
+            order,
+            seg_id,
+            seg_idx,
+        )
+    };
+    let Some(cache) = store.leaflet_cache() else {
+        return translate(index, order);
+    };
+    let key = |index| LeafletCache::segment_ops_key(store.store_id(), seg_id, index);
+    if let Some(kept) = cache.get_segment_ops(key(index)) {
+        return Some(kept);
     }
+    // One these dictionaries cannot translate stays so until a commit adds to
+    // them: each probe would else find that out again, a segment at a time.
+    let failed =
+        LeafletCache::failed_segment_key(key(IndexType::Spot), dictionary_of(dict_novelty));
+    if cache.get_segment_ops(failed).is_some() {
+        return None;
+    }
+    let Some(by_subject) = cache.get_or_make_segment_ops(key(IndexType::Spot), || {
+        translate(IndexType::Spot, RunSortOrder::Spot)
+    }) else {
+        cache.insert_segment_ops(failed, Arc::default());
+        return None;
+    };
+    if index == IndexType::Spot {
+        return Some(by_subject);
+    }
+    cache.get_or_make_segment_ops(key(index), || {
+        let mut ops = by_subject.ops.to_vec();
+        sort_overlay_ops(&mut ops, order);
+        let mut untranslated = by_subject.untranslated.to_vec();
+        untranslated.sort_by(index.comparator());
+        Some(Arc::new(CachedOverlaySegment {
+            ops: ops.into(),
+            untranslated: untranslated.into(),
+            ephemeral_preds: Arc::clone(&by_subject.ephemeral_preds),
+            dictionary: by_subject.dictionary,
+            segments: Arc::from([]),
+        }))
+    })
+}
 
+/// [`translate_segment_cached`]'s translation, kept nowhere.
+#[allow(clippy::too_many_arguments)]
+fn translate_segment(
+    overlay: &dyn OverlayProvider,
+    store: &Arc<BinaryIndexStore>,
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+    runtime_small_dicts: Option<&RuntimeSmallDicts>,
+    g_id: GraphId,
+    index: IndexType,
+    order: RunSortOrder,
+    seg_id: u64,
+    seg_idx: usize,
+) -> Option<Arc<CachedOverlaySegment>> {
     let base_p_id = runtime_small_dicts
         .map(|d| d.predicate_count().max(store.predicate_count()))
         .unwrap_or_else(|| store.predicate_count());
@@ -4362,17 +4424,19 @@ fn translate_segment_cached(
 
     sort_overlay_ops(&mut ops, order);
 
-    let entry = Arc::new(CachedOverlaySegment {
+    Some(Arc::new(CachedOverlaySegment {
         ops: ops.into(),
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
-        dictionary: dict_novelty.map_or([0; 3], |dn| dn.frontier()),
+        dictionary: dictionary_of(dict_novelty),
         segments: Arc::from([]),
-    });
-    if let Some(c) = cache {
-        c.insert_segment_ops(cache_key, Arc::clone(&entry));
-    }
-    Some(entry)
+    }))
+}
+
+fn dictionary_of(
+    dict_novelty: Option<&Arc<fluree_db_core::dict_novelty::DictNovelty>>,
+) -> [usize; 3] {
+    dict_novelty.map_or([0; 3], |dn| dn.frontier())
 }
 
 /// Assemble the overlay's merged ops from per-segment caches, mirroring the
