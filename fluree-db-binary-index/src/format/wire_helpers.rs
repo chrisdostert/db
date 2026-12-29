@@ -336,7 +336,8 @@ pub struct GraphArenaRefs {
     pub numbig: Vec<NumBigArenaRef>,
     /// Per-predicate vector arenas, sorted by p_id.
     pub vectors: Vec<VectorDictRef>,
-    /// Per-predicate fulltext BoW arena refs, sorted by p_id.
+    /// Per-predicate and language fulltext segment refs, sorted by both; an
+    /// arena's segments oldest first.
     pub fulltext: Vec<FulltextArenaRef>,
 }
 
@@ -386,7 +387,7 @@ pub struct VectorDictRef {
     pub shards: Vec<ContentId>,
 }
 
-/// Fulltext arena ref for one (graph, predicate, language) triple.
+/// One segment of the fulltext arena of a (graph, predicate, language) triple.
 ///
 /// `lang_id` is the ordinary dict-assigned ID for the bucket's BCP-47 tag.
 /// `@fulltext`-datatype arenas and config-driven English content both resolve
@@ -396,8 +397,8 @@ pub struct VectorDictRef {
 pub struct FulltextArenaRef {
     pub p_id: u32,
     pub lang_id: u16,
-    /// CID of the FTA1 blob.
-    pub arena_cid: ContentId,
+    /// CID of the segment.
+    pub segment_cid: ContentId,
 }
 
 // ============================================================================

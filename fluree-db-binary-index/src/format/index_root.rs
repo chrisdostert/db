@@ -1805,7 +1805,7 @@ impl IndexRoot {
                 ids.extend(vdr.shards.iter().cloned());
             }
             for ftr in &ga.fulltext {
-                ids.push(ftr.arena_cid.clone());
+                ids.push(ftr.segment_cid.clone());
             }
         }
 
@@ -1895,7 +1895,7 @@ fn write_graph_arenas_v5(buf: &mut Vec<u8>, ga: &GraphArenaRefs, wide: bool) {
     for ftr in &ga.fulltext {
         buf.extend_from_slice(&ftr.p_id.to_le_bytes());
         buf.extend_from_slice(&ftr.lang_id.to_le_bytes());
-        write_cid(buf, &ftr.arena_cid);
+        write_cid(buf, &ftr.segment_cid);
     }
 }
 
@@ -1959,11 +1959,11 @@ fn read_graph_arenas_v5(data: &[u8], pos: &mut usize, wide: bool) -> io::Result<
     for _ in 0..ft_count {
         let p_id = read_u32_at(data, pos)?;
         let lang_id = read_u16_at(data, pos)?;
-        let arena_cid = read_cid(data, pos)?;
+        let segment_cid = read_cid(data, pos)?;
         fulltext.push(FulltextArenaRef {
             p_id,
             lang_id,
-            arena_cid,
+            segment_cid,
         });
     }
     Ok(GraphArenaRefs {
@@ -2978,7 +2978,7 @@ mod tests {
         let fulltext = |p_id, lang_id| FulltextArenaRef {
             p_id,
             lang_id,
-            arena_cid: cid(&format!("ft-{p_id}-{lang_id}")),
+            segment_cid: cid(&format!("ft-{p_id}-{lang_id}")),
         };
         let numbig = |p_id| NumBigArenaRef {
             p_id,

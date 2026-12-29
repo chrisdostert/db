@@ -1,848 +1,559 @@
-//! Per-predicate fulltext Bag-of-Words arena for BM25 scoring.
+//! A property's full-text index in one language: its [segments](super::segment),
+//! read as one, and its top-k search.
 //!
-//! ## Document model
+//! The document BM25 counts is a fact: a text two subjects share counts twice
+//! in the statistics, and scores once.
 //!
-//! The "document" unit for BM25 is a single asserted `(s, p, o)` triple at
-//! head. A string shared by N subjects contributes N documents, tracked via
-//! `triple_count` on each `DocBoW` entry.
+//! Top-k search is Block-Max WAND (Ding and Suel, SIGIR 2011), as Lucene
+//! searches: each block of a term's postings says its highest frequency and
+//! shortest text, which bound any score it can give for any average length
+//! (BM25's saturation rises with the one and falls with the other), so a
+//! block that cannot enter the top k is not read.
 //!
-//! ## On-disk format (FTA1)
-//!
-//! ```text
-//! Header (28 bytes):
-//!   magic:      [u8; 4]   = "FTA1"
-//!   version:    u8        = 1
-//!   pad:        [u8; 3]   = 0
-//!   term_count: u32 LE
-//!   doc_count:  u32 LE    (number of DocBoW entries, not N)
-//!   n:          u32 LE    (total triples = Σ triple_count)
-//!   sum_dl:     u64 LE    (Σ triple_count × doc_len for avgdl)
-//!
-//! Term dictionary:
-//!   for each term: term_len(u16 LE), term_bytes([u8; term_len])
-//!   Terms are sorted lexicographically.
-//!
-//! Document BoW section:
-//!   for each doc: string_id(u32 LE), triple_count(u32 LE), doc_len(u32 LE),
-//!                 bow_count(u16 LE),
-//!                 [(term_id(u32 LE), tf(u16 LE)); bow_count]
-//!   Sorted by string_id.
-//!
-//! DF section:
-//!   [df(u32 LE); term_count]
-//! ```
-//!
-//! One content-addressed FTA1 blob per `(g_id, p_id)`.
+//! A term's IDF and the average length are the caller's, who merges the
+//! arena's statistics with what has not been indexed, so a text scores here
+//! what it scores row by row.
 
-use std::collections::BTreeMap;
-
-use super::postings::Postings;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io;
+use std::sync::Arc;
 
-/// Magic bytes for the fulltext arena.
-const FTA_MAGIC: [u8; 4] = *b"FTA1";
+use fluree_db_core::ContentId;
 
-/// Wire format version.
-const FTA_VERSION: u8 = 1;
+use super::segment::{List, Posting, Segment};
 
-/// Header size: magic(4) + version(1) + pad(3) + term_count(4) + doc_count(4) + n(4) + sum_dl(8) = 28.
-const FTA_HEADER_LEN: usize = 28;
-
-/// BM25 parameters (Okapi BM25, standard defaults).
+/// BM25 parameters, as the query side scores.
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// The bag of words of one string dictionary entry.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DocBoW<'a> {
-    /// Number of asserted triples using this string_id at head.
-    pub triple_count: u32,
-    /// Document length: sum of all TF counts (total tokens after analysis).
-    pub doc_len: u32,
-    /// The terms it holds, in order, and how often it holds each.
-    pub term_ids: &'a [u32],
-    pub tfs: &'a [u16],
+/// The BM25 saturation of `tf` occurrences in a text of `dl` words, against
+/// an average of `avgdl`.
+#[inline]
+pub fn tf_norm(tf: f64, dl: f64, avgdl: f64) -> f64 {
+    (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl))
 }
 
-impl<'a> DocBoW<'a> {
-    /// How often it holds `term_id`, if it does.
-    pub fn tf(&self, term_id: u32) -> Option<u16> {
-        self.term_ids
-            .binary_search(&term_id)
-            .ok()
-            .map(|i| self.tfs[i])
-    }
-
-    /// Its terms, each with how often it holds it.
-    pub fn terms(&self) -> impl Iterator<Item = (u32, u16)> + 'a {
-        self.term_ids.iter().copied().zip(self.tfs.iter().copied())
-    }
+/// A property's texts in one language, by their words.
+#[derive(Debug, Default)]
+pub struct FulltextArena {
+    /// Oldest first, each with the content id it is stored under.
+    segments: Vec<(ContentId, Arc<Segment>)>,
 }
 
-/// Every document's bag of words, end to end in string-id order: a name is a
-/// few words, so what a map keeps for an entry is several times the entry.
-#[derive(Debug, Clone, Default)]
-struct Docs {
-    ids: Vec<u32>,
-    triple_counts: Vec<u32>,
-    lens: Vec<u32>,
-    /// Where each document's terms end; they begin where the one before ends.
-    ends: Vec<u32>,
-    term_ids: Vec<u32>,
-    tfs: Vec<u16>,
+/// A term of an arena: how many facts hold it, and its postings by segment.
+#[derive(Debug, Default)]
+pub struct Term {
+    pub df: i64,
+    lists: Vec<List>,
 }
 
-impl Docs {
-    fn with_capacity(docs: usize) -> Self {
-        Self {
-            ids: Vec::with_capacity(docs),
-            triple_counts: Vec::with_capacity(docs),
-            lens: Vec::with_capacity(docs),
-            ends: Vec::with_capacity(docs),
-            ..Self::default()
-        }
-    }
-
-    fn at(&self, n: usize) -> DocBoW<'_> {
-        let from = n.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
-        let terms = from..self.ends[n] as usize;
-        DocBoW {
-            triple_count: self.triple_counts[n],
-            doc_len: self.lens[n],
-            term_ids: &self.term_ids[terms.clone()],
-            tfs: &self.tfs[terms],
-        }
-    }
-
-    fn get(&self, string_id: u32) -> Option<DocBoW<'_>> {
-        self.ids.binary_search(&string_id).ok().map(|n| self.at(n))
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (u32, DocBoW<'_>)> {
-        self.ids.iter().enumerate().map(|(n, &id)| (id, self.at(n)))
-    }
-
-    /// Append a document past every one held.
-    fn push(&mut self, string_id: u32, doc: DocBoW<'_>) {
-        self.ids.push(string_id);
-        self.triple_counts.push(doc.triple_count);
-        self.lens.push(doc.doc_len);
-        self.term_ids.extend_from_slice(doc.term_ids);
-        self.tfs.extend_from_slice(doc.tfs);
-        self.ends.push(self.term_ids.len() as u32);
-    }
-
-    /// Give back what growing took and nothing uses.
-    fn settle(&mut self) {
-        self.term_ids.shrink_to_fit();
-        self.tfs.shrink_to_fit();
-    }
-}
-
-/// A sorted term dictionary, end to end: a term's id is its place.
-#[derive(Debug, Clone, Default)]
-struct Terms {
-    text: String,
-    ends: Vec<u32>,
-}
-
-impl Terms {
-    fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    fn start(&self, n: usize) -> usize {
-        n.checked_sub(1).map_or(0, |before| self.ends[before]) as usize
-    }
-
-    fn get(&self, n: usize) -> &str {
-        &self.text[self.start(n)..self.ends[n] as usize]
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &str> {
-        (0..self.len()).map(|n| self.get(n))
-    }
-
-    /// The first term, of those from `low` on, that `before` does not hold
-    /// for: as a slice's own, `before` holds for a run of them, then for none.
-    fn partition_point(&self, mut low: usize, before: impl Fn(&str) -> bool) -> usize {
-        let mut high = self.len();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if before(self.get(mid)) {
-                low = mid + 1;
-            } else {
-                high = mid;
+impl Term {
+    /// The posting of the text `id`, if it holds the term.
+    pub fn posting(&self, id: u32) -> io::Result<Option<Posting>> {
+        for list in &self.lists {
+            if let Some(posting) = list.posting(id)? {
+                return Ok(Some(posting));
             }
         }
-        low
-    }
-
-    /// Where `term` is, or where it would go.
-    fn find(&self, term: &str) -> Result<usize, usize> {
-        let n = self.partition_point(0, |t| t < term);
-        if n < self.len() && self.get(n) == term {
-            Ok(n)
-        } else {
-            Err(n)
-        }
-    }
-
-    fn insert(&mut self, n: usize, term: &str) {
-        let start = self.start(n);
-        self.text.insert_str(start, term);
-        for end in &mut self.ends[n..] {
-            *end += term.len() as u32;
-        }
-        self.ends.insert(n, (start + term.len()) as u32);
+        Ok(None)
     }
 }
 
-/// A document while its arena is built: how many triples hold it, and its
-/// bag of words.
-#[derive(Debug, Clone)]
-struct Edit {
-    triple_count: u32,
-    term_ids: Vec<u32>,
-    tfs: Vec<u16>,
-}
-
-/// Corpus-level statistics for BM25 scoring.
-#[derive(Debug, Clone)]
-pub struct CorpusStats {
-    /// Total triple count: Σ triple_count across all docs.
-    pub n: u32,
-    /// Sum of (triple_count × doc_len) for avgdl computation.
-    pub sum_dl: u64,
-    /// Document frequency per term_id: Σ triple_count for strings containing the term.
-    pub df: Vec<u32>,
-}
-
-/// In-memory fulltext arena for one `(g_id, p_id)` pair.
-#[derive(Debug, Clone)]
-pub struct FulltextArena {
-    /// Term dictionary: term_id → term string (sorted lexicographically).
-    terms: Terms,
-    /// Per-string BoW: string_id → DocBoW.
-    docs: Docs,
-    /// What has changed since [`Self::finalize_stats`], by string_id: it
-    /// merges them into `docs`. Empty in an arena being read.
-    edits: BTreeMap<u32, Edit>,
-    /// Corpus-level BM25 statistics.
-    stats: CorpusStats,
-    /// Its inverted index, derived once read ([`Self::postings`]).
-    postings: std::sync::OnceLock<std::sync::Arc<Postings>>,
+/// A term searched for, and what it weighs.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryTerm<'a> {
+    pub term: &'a Term,
+    pub idf: f64,
 }
 
 impl FulltextArena {
-    /// Create a new empty arena.
-    pub fn new() -> Self {
-        Self {
-            terms: Terms::default(),
-            docs: Docs::default(),
-            edits: BTreeMap::new(),
-            stats: CorpusStats {
-                n: 0,
-                sum_dl: 0,
-                df: Vec::new(),
-            },
-            postings: std::sync::OnceLock::new(),
+    pub fn new(segments: Vec<(ContentId, Arc<Segment>)>) -> Self {
+        Self { segments }
+    }
+
+    pub fn segments(&self) -> &[(ContentId, Arc<Segment>)] {
+        &self.segments
+    }
+
+    fn each(&self) -> impl Iterator<Item = &Arc<Segment>> {
+        self.segments.iter().map(|(_, segment)| segment)
+    }
+
+    /// How many facts it holds.
+    pub fn facts(&self) -> i64 {
+        self.each().map(|s| s.facts).sum()
+    }
+
+    /// How many words those facts hold.
+    pub fn words(&self) -> i64 {
+        self.each().map(|s| s.words).sum()
+    }
+
+    /// The term `term`: held by no fact if it has none.
+    pub fn term(&self, term: &str) -> io::Result<Term> {
+        let mut found = Term::default();
+        for segment in self.each() {
+            if let Some((df, list)) = segment.find(term)? {
+                found.df += df;
+                found.lists.push(list);
+            }
         }
+        Ok(found)
     }
 
-    /// Its inverted index, for top-k search: derived from its documents the
-    /// first time it is asked for, then kept with it.
-    pub fn postings(&self) -> &Postings {
-        self.postings
-            .get_or_init(|| std::sync::Arc::new(Postings::build(self)))
-    }
-
-    /// Look up or insert a term, returning its term_id.
-    ///
-    /// Terms must be inserted in sorted order during the build phase.
-    /// After building, use `term_id()` for read-only lookups.
-    pub fn get_or_insert_term(&mut self, term: &str) -> u32 {
-        self.postings = std::sync::OnceLock::new();
-        let found = self.terms.find(term);
-        if let Err(n) = found {
-            self.terms.insert(n, term);
+    /// The terms that begin with `prefix`, in order, each with how many facts
+    /// hold it.
+    pub fn with_prefix(&self, prefix: &str) -> io::Result<BTreeMap<String, i64>> {
+        let mut terms: BTreeMap<String, i64> = BTreeMap::new();
+        for segment in self.each() {
+            segment.each_with_prefix(prefix, |term, df| match terms.get_mut(term) {
+                Some(held) => *held += df,
+                None => {
+                    terms.insert(term.to_string(), df);
+                }
+            })?;
         }
-        let (Ok(n) | Err(n)) = found;
-        n as u32
+        terms.retain(|_, df| *df > 0);
+        Ok(terms)
     }
 
-    /// This arena with `terms` in its dictionary too, its documents saying
-    /// their terms by the ids those then have.
-    pub fn with_terms(&self, terms: std::collections::BTreeSet<String>) -> Self {
-        let mut all = Terms::default();
-        let mut ids = Vec::with_capacity(self.terms.len());
-        let mut add = |term: &str| {
-            all.text.push_str(term);
-            all.ends.push(all.text.len() as u32);
-            all.ends.len() as u32 - 1
-        };
-        let mut new = terms
+    /// Whether an index has read the words of the text `id`.
+    pub fn holds(&self, id: u32) -> io::Result<bool> {
+        for segment in self.each() {
+            if segment.holds(id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The `k` highest-scoring texts for `query`, best first, as
+    /// `(string_id, score)`; a tie goes to the lower id. Only a text with a
+    /// positive score is one. One no fact holds any more may be among them,
+    /// until its segments are merged. `avgdl` is the average length to score
+    /// against.
+    pub fn top_k(
+        &self,
+        query: &[QueryTerm<'_>],
+        avgdl: f64,
+        k: usize,
+    ) -> io::Result<Vec<(u32, f64)>> {
+        let mut best: Vec<(u32, f64)> = Vec::new();
+        if k == 0 || avgdl <= 0.0 {
+            return Ok(best);
+        }
+        for segment in self.each() {
+            // What a text must reach to be among the best of those before.
+            let floor = best.get(k - 1).map_or(0.0, |(_, score)| *score);
+            best.extend(top_of(segment, query, avgdl, k, floor)?);
+            best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            // A text of two segments scores the same in both.
+            best.dedup_by_key(|(id, _)| *id);
+            best.truncate(k);
+        }
+        Ok(best)
+    }
+}
+
+/// The best `k` texts of one segment that score at least `floor`.
+fn top_of(
+    segment: &Arc<Segment>,
+    query: &[QueryTerm<'_>],
+    avgdl: f64,
+    k: usize,
+    floor: f64,
+) -> io::Result<Vec<(u32, f64)>> {
+    let mut cursors = Vec::new();
+    for (order, q) in query.iter().enumerate().filter(|(_, q)| q.idf > 0.0) {
+        if let Some(list) = q
+            .term
+            .lists
             .iter()
-            .map(String::as_str)
-            .filter(|t| self.terms.find(t).is_err())
-            .peekable();
-        for held in self.terms.iter() {
-            while let Some(term) = new.next_if(|t| *t < held) {
-                add(term);
-            }
-            ids.push(add(held));
-        }
-        new.for_each(|term| {
-            add(term);
-        });
-        // Both dictionaries are sorted, so a document's terms stay in order.
-        let mut docs = self.docs.clone();
-        for id in &mut docs.term_ids {
-            *id = ids[*id as usize];
-        }
-        Self {
-            terms: all,
-            docs,
-            edits: self.edits.clone(),
-            stats: self.stats.clone(),
-            postings: std::sync::OnceLock::new(),
+            .find(|l| Arc::ptr_eq(&l.segment, segment))
+        {
+            cursors.extend(Cursor::open(list, order, q.idf, avgdl)?);
         }
     }
-
-    /// The document `string_id`, to change it: as it is held, if it is.
-    fn edit(&mut self, string_id: u32) -> std::collections::btree_map::Entry<'_, u32, Edit> {
-        self.postings = std::sync::OnceLock::new();
-        if !self.edits.contains_key(&string_id) {
-            if let Some(doc) = self.docs.get(string_id) {
-                let held = Edit {
-                    triple_count: doc.triple_count,
-                    term_ids: doc.term_ids.to_vec(),
-                    tfs: doc.tfs.to_vec(),
-                };
-                self.edits.insert(string_id, held);
-            }
-        }
-        self.edits.entry(string_id)
-    }
-
-    /// Insert or increment a string's BoW on assertion.
-    ///
-    /// `bow` is the analyzed term frequencies: `(term_id, tf)` pairs,
-    /// sorted by term_id. Call `get_or_insert_term()` first for each term.
-    pub fn inc_string(&mut self, string_id: u32, bow: &[(u32, u16)]) {
-        self.edit(string_id)
-            .and_modify(|d| d.triple_count += 1)
-            .or_insert_with(|| {
-                let (term_ids, tfs) = bow.iter().copied().unzip();
-                Edit {
-                    triple_count: 1,
-                    term_ids,
-                    tfs,
-                }
-            });
-    }
-
-    /// Decrement a string's triple count on retraction. One no triple holds
-    /// is no document.
-    pub fn dec_string(&mut self, string_id: u32) {
-        self.edit(string_id)
-            .and_modify(|d| d.triple_count = d.triple_count.saturating_sub(1));
-    }
-
-    /// Merge what has changed into the documents, and recompute corpus-level
-    /// stats from them.
-    ///
-    /// Must be called after all inc/dec operations are complete
-    /// (i.e., after processing all entries from the commit chain): a read
-    /// sees the documents as they were at the last call.
-    pub fn finalize_stats(&mut self) {
-        let edits = std::mem::take(&mut self.edits);
-        if !edits.is_empty() {
-            let held = std::mem::take(&mut self.docs);
-            let mut docs = Docs::with_capacity(held.ids.len() + edits.len());
-            let push = |docs: &mut Docs, id: u32, edit: &Edit| {
-                if edit.triple_count > 0 {
-                    docs.push(
-                        id,
-                        DocBoW {
-                            triple_count: edit.triple_count,
-                            doc_len: edit.tfs.iter().map(|&tf| u32::from(tf)).sum(),
-                            term_ids: &edit.term_ids,
-                            tfs: &edit.tfs,
-                        },
-                    );
-                }
-            };
-            let mut edits = edits.iter().peekable();
-            for (n, &id) in held.ids.iter().enumerate() {
-                while let Some((&new, edit)) = edits.next_if(|(&e, _)| e < id) {
-                    push(&mut docs, new, edit);
-                }
-                match edits.next_if(|(&e, _)| e == id) {
-                    Some((_, edit)) => push(&mut docs, id, edit),
-                    None => docs.push(id, held.at(n)),
-                }
-            }
-            for (&new, edit) in edits {
-                push(&mut docs, new, edit);
-            }
-            docs.settle();
-            self.docs = docs;
-        }
-
-        let mut n: u32 = 0;
-        let mut sum_dl: u64 = 0;
-        let mut df = vec![0u32; self.terms.len()];
-        for (_, doc) in self.docs.iter() {
-            n += doc.triple_count;
-            sum_dl += u64::from(doc.triple_count) * u64::from(doc.doc_len);
-            for &term_id in doc.term_ids {
-                if let Some(df) = df.get_mut(term_id as usize) {
-                    *df += doc.triple_count;
-                }
-            }
-        }
-
-        self.stats = CorpusStats { n, sum_dl, df };
-    }
-
-    /// Look up a term_id by string (binary search).
-    pub fn term_id(&self, term: &str) -> Option<u32> {
-        self.terms.find(term).ok().map(|n| n as u32)
-    }
-
-    /// Get the BoW for a given string_id.
-    pub fn doc_bow(&self, string_id: u32) -> Option<DocBoW<'_>> {
-        self.docs.get(string_id)
-    }
-
-    /// Corpus stats.
-    pub fn stats(&self) -> &CorpusStats {
-        &self.stats
-    }
-
-    /// The term whose id is `id`.
-    pub fn term(&self, id: u32) -> &str {
-        self.terms.get(id as usize)
-    }
-
-    /// The ids of the terms that begin with `prefix`: a range, as the term
-    /// dictionary is sorted.
-    pub fn terms_with_prefix(&self, prefix: &str) -> std::ops::Range<u32> {
-        let start = self.terms.partition_point(0, |t| t < prefix);
-        let end = self.terms.partition_point(start, |t| t.starts_with(prefix));
-        start as u32..end as u32
-    }
-
-    /// How many terms its dictionary holds.
-    pub fn term_count(&self) -> usize {
-        self.terms.len()
-    }
-
-    /// Number of document entries (unique string_ids with triple_count > 0).
-    pub fn doc_count(&self) -> usize {
-        self.docs.ids.len()
-    }
-
-    /// Whether the arena has any documents.
-    pub fn is_empty(&self) -> bool {
-        self.docs.ids.is_empty()
-    }
-
-    /// Iterator over all (string_id, DocBoW) entries.
-    pub fn docs(&self) -> impl Iterator<Item = (u32, DocBoW<'_>)> {
-        self.docs.iter()
-    }
-
-    /// Compute BM25 score for a string given query term IDs.
-    ///
-    /// Returns 0.0 if the string_id is not in the arena or has no matching terms.
-    pub fn score_bm25(&self, string_id: u32, query_term_ids: &[u32]) -> f64 {
-        let doc = match self.docs.get(string_id) {
-            Some(d) => d,
-            None => return 0.0,
+    let mut best = BinaryHeap::<Ranked>::new();
+    loop {
+        cursors.retain(|c| c.doc != END);
+        cursors.sort_by_key(|c| c.doc);
+        let theta = match best.peek() {
+            Some(worst) if best.len() == k => floor.max(worst.score),
+            _ => floor,
         };
-
-        let n = self.stats.n as f64;
-        if n == 0.0 {
-            return 0.0;
+        // The pivot: the first cursor whose bound, with the bounds of those
+        // before it, could reach the threshold (a text at it with a lower id
+        // still enters).
+        let mut sum = 0.0;
+        let Some(pivot) = cursors.iter().position(|c| {
+            sum += c.bound;
+            sum >= theta
+        }) else {
+            break;
+        };
+        let doc = cursors[pivot].doc;
+        // The pivot's peers: every cursor at the pivot's text.
+        let through = cursors.partition_point(|c| c.doc <= doc);
+        // What the blocks holding the text can give, at most.
+        let (mut block_sum, mut next) = (0.0, END);
+        for c in &mut cursors[..through] {
+            c.shallow(doc);
+            let b = c.blocks[c.shallow];
+            block_sum += c.idf * tf_norm(b.max_tf.into(), b.min_len.into(), avgdl);
+            next = next.min(u64::from(b.last) + 1);
         }
-        let avgdl = self.stats.sum_dl as f64 / n;
-        let dl = doc.doc_len as f64;
-
-        let mut score = 0.0;
-        for &qt_id in query_term_ids {
-            // Look up term frequency in this document
-            let Some(tf) = doc.tf(qt_id).map(f64::from) else {
-                continue;
-            };
-            // Document frequency for this term
-            let df = self.stats.df.get(qt_id as usize).copied().unwrap_or(0) as f64;
-            // IDF: ln((N - df + 0.5) / (df + 0.5) + 1)
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-            // TF saturation
-            let tf_norm = (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-            score += idf * tf_norm;
-        }
-        score
-    }
-
-    // ========================================================================
-    // Serialization (FTA1 format)
-    // ========================================================================
-
-    /// Encode to the binary FTA1 wire format.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(FTA_HEADER_LEN + self.terms.len() * 16);
-
-        // Header
-        buf.extend_from_slice(&FTA_MAGIC);
-        buf.push(FTA_VERSION);
-        buf.extend_from_slice(&[0u8; 3]); // pad
-        buf.extend_from_slice(&(self.terms.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.docs.ids.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&self.stats.n.to_le_bytes());
-        buf.extend_from_slice(&self.stats.sum_dl.to_le_bytes());
-
-        // Term dictionary (sorted)
-        for term in self.terms.iter() {
-            let bytes = term.as_bytes();
-            buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            buf.extend_from_slice(bytes);
-        }
-
-        // Document BoW (sorted by string_id)
-        for (string_id, doc) in self.docs.iter() {
-            buf.extend_from_slice(&string_id.to_le_bytes());
-            buf.extend_from_slice(&doc.triple_count.to_le_bytes());
-            buf.extend_from_slice(&doc.doc_len.to_le_bytes());
-            buf.extend_from_slice(&(doc.term_ids.len() as u16).to_le_bytes());
-            for (term_id, tf) in doc.terms() {
-                buf.extend_from_slice(&term_id.to_le_bytes());
-                buf.extend_from_slice(&tf.to_le_bytes());
+        if block_sum < theta {
+            // Nothing in these blocks passes: on past the nearest block end.
+            let peer = cursors.get(through).map_or(END, |c| c.doc);
+            let target = next.min(peer).max(doc + 1);
+            for c in &mut cursors[..through] {
+                c.seek(target)?;
+            }
+        } else if cursors[0].doc == doc {
+            // Every cursor up to the pivot is at the text: score it. Summed
+            // in the query's order, as row-by-row scoring sums: the same
+            // score to the last bit, so ties rank alike.
+            let mut parts: Vec<(usize, f64)> = cursors[..through]
+                .iter()
+                .map(|c| {
+                    let p = c.held[c.at];
+                    let part = c.idf * tf_norm(p.tf.into(), p.len.into(), avgdl);
+                    (c.order, part)
+                })
+                .collect();
+            parts.sort_unstable_by_key(|&(order, _)| order);
+            let score: f64 = parts.iter().map(|&(_, part)| part).sum();
+            for c in &mut cursors[..through] {
+                c.seek(doc + 1)?;
+            }
+            let id = doc as u32;
+            if score > 0.0 && score >= floor {
+                let ranked = Ranked { score, id };
+                if best.len() < k {
+                    best.push(ranked);
+                } else if best.peek().is_some_and(|worst| ranked < *worst) {
+                    best.pop();
+                    best.push(ranked);
+                }
+            }
+        } else {
+            // Those before the pivot catch up to it.
+            for c in &mut cursors[..pivot] {
+                c.seek(doc)?;
             }
         }
+    }
+    Ok(best.into_iter().map(|r| (r.id, r.score)).collect())
+}
 
-        // DF section
-        for &df in &self.stats.df {
-            buf.extend_from_slice(&df.to_le_bytes());
+/// Past every text.
+const END: u64 = u64::MAX;
+
+/// A term's place in its postings during a search.
+struct Cursor<'a> {
+    list: &'a List,
+    blocks: &'a [super::segment::Block],
+    /// Its place in the query: what orders a score's sum.
+    order: usize,
+    idf: f64,
+    /// The most the term can give any text.
+    bound: f64,
+    /// The text it is at.
+    doc: u64,
+    /// The block read, its postings, and which of them it is at.
+    block: usize,
+    held: std::borrow::Cow<'a, [Posting]>,
+    at: usize,
+    /// The block a shallow move reached.
+    shallow: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn open(list: &'a List, order: usize, idf: f64, avgdl: f64) -> io::Result<Option<Self>> {
+        let blocks = list.blocks()?;
+        if blocks.is_empty() {
+            return Ok(None);
         }
-
-        buf
+        let max_tf = blocks.iter().map(|b| b.max_tf).max().unwrap_or(0);
+        let min_len = blocks.iter().map(|b| b.min_len).min().unwrap_or(0);
+        let held = list.block(0)?;
+        Ok(Some(Self {
+            list,
+            blocks,
+            order,
+            idf,
+            bound: idf * tf_norm(max_tf.into(), min_len.into(), avgdl),
+            doc: u64::from(held[0].id),
+            block: 0,
+            held,
+            at: 0,
+            shallow: 0,
+        }))
     }
 
-    /// Decode from the binary FTA1 wire format.
-    pub fn decode(data: &[u8]) -> Result<Self, io::Error> {
-        if data.len() < FTA_HEADER_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "FTA1: data too short for header",
-            ));
+    /// To the block that would hold the text `doc`, or the last, without
+    /// moving from where it is.
+    fn shallow(&mut self, doc: u64) {
+        self.shallow = self.shallow.max(self.block);
+        while self.shallow + 1 < self.blocks.len()
+            && u64::from(self.blocks[self.shallow].last) < doc
+        {
+            self.shallow += 1;
         }
-        if data[0..4] != FTA_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("FTA1: bad magic {:?}", &data[0..4]),
-            ));
-        }
-        let version = data[4];
-        if version != FTA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("FTA1: unsupported version {version}"),
-            ));
-        }
+    }
 
-        let mut pos = 8; // skip magic(4) + version(1) + pad(3)
-        let term_count = read_u32(data, &mut pos)? as usize;
-        let doc_count = read_u32(data, &mut pos)? as usize;
-        let n = read_u32(data, &mut pos)?;
-        let sum_dl = read_u64(data, &mut pos)?;
-
-        // Term dictionary
-        let mut terms = Terms::default();
-        for _ in 0..term_count {
-            let len = read_u16(data, &mut pos)? as usize;
-            if pos + len > data.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FTA1: term data truncated",
-                ));
-            }
-            let s = std::str::from_utf8(&data[pos..pos + len])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            terms.text.push_str(s);
-            terms.ends.push(terms.text.len() as u32);
-            pos += len;
+    /// To its first text at or past `doc`.
+    fn seek(&mut self, doc: u64) -> io::Result<()> {
+        self.shallow(doc);
+        if u64::from(self.blocks[self.shallow].last) < doc {
+            self.doc = END;
+            return Ok(());
         }
-
-        // Document BoW
-        let mut docs = Docs::with_capacity(doc_count.min(data.len()));
-        for _ in 0..doc_count {
-            docs.ids.push(read_u32(data, &mut pos)?);
-            docs.triple_counts.push(read_u32(data, &mut pos)?);
-            docs.lens.push(read_u32(data, &mut pos)?);
-            for _ in 0..read_u16(data, &mut pos)? {
-                docs.term_ids.push(read_u32(data, &mut pos)?);
-                docs.tfs.push(read_u16(data, &mut pos)?);
-            }
-            docs.ends.push(docs.term_ids.len() as u32);
+        if self.block != self.shallow {
+            self.block = self.shallow;
+            self.held = self.list.block(self.block)?;
+            self.at = 0;
         }
-        terms.text.shrink_to_fit();
-        terms.ends.shrink_to_fit();
-        docs.settle();
-
-        // DF section
-        let mut df = Vec::with_capacity(term_count);
-        for _ in 0..term_count {
-            df.push(read_u32(data, &mut pos)?);
-        }
-
-        Ok(Self {
-            terms,
-            docs,
-            edits: BTreeMap::new(),
-            stats: CorpusStats { n, sum_dl, df },
-            postings: std::sync::OnceLock::new(),
-        })
+        self.at += self.held[self.at..].partition_point(|p| u64::from(p.id) < doc);
+        self.doc = u64::from(self.held[self.at].id);
+        Ok(())
     }
 }
 
-impl Default for FulltextArena {
-    fn default() -> Self {
-        Self::new()
-    }
+/// A text in the running top k: the heap's top is the worst of them.
+#[derive(Debug, Clone, Copy)]
+struct Ranked {
+    score: f64,
+    id: u32,
 }
 
-// ============================================================================
-// Wire helpers
-// ============================================================================
-
-fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, io::Error> {
-    if *pos + 2 > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "FTA1: unexpected EOF reading u16",
-        ));
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
     }
-    let v = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-    *pos += 2;
-    Ok(v)
 }
-
-fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, io::Error> {
-    if *pos + 4 > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "FTA1: unexpected EOF reading u32",
-        ));
+impl Eq for Ranked {}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
-    let v = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-    *pos += 4;
-    Ok(v)
 }
-
-fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, io::Error> {
-    if *pos + 8 > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "FTA1: unexpected EOF reading u64",
-        ));
+impl Ord for Ranked {
+    /// Worse is greater: a lower score, or, as high, a higher id.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let by_score = other.score.total_cmp(&self.score);
+        by_score.then(self.id.cmp(&other.id))
     }
-    let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
-    Ok(v)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::segment::{merge, SegmentBuilder};
     use super::*;
+    use crate::read::leaflet_cache::LeafletCache;
+    use fluree_db_core::{ContentKind, ContentStore, MemoryContentStore};
+    use std::collections::HashMap;
 
-    #[test]
-    fn test_empty_arena() {
-        let arena = FulltextArena::new();
-        assert!(arena.is_empty());
-        assert_eq!(arena.doc_count(), 0);
-        assert_eq!(arena.score_bm25(42, &[0]), 0.0);
-    }
-
-    #[test]
-    fn test_build_and_score() {
-        let mut arena = FulltextArena::new();
-
-        // Insert terms in sorted order to avoid term_id shifting.
-        let hello = arena.get_or_insert_term("hello");
-        let rust = arena.get_or_insert_term("rust");
-        let world = arena.get_or_insert_term("world");
-
-        // Doc 1: "hello world" (string_id=10, 2 triples)
-        arena.inc_string(10, &[(hello, 1), (world, 1)]);
-        arena.inc_string(10, &[(hello, 1), (world, 1)]); // second triple
-
-        // Doc 2: "hello rust" (string_id=20, 1 triple)
-        arena.inc_string(20, &[(hello, 1), (rust, 1)]);
-
-        arena.finalize_stats();
-
-        // N = 3 (2 + 1)
-        assert_eq!(arena.stats().n, 3);
-        assert_eq!(arena.doc_count(), 2);
-
-        // Score for "hello" query on doc 10
-        let score10 = arena.score_bm25(10, &[hello]);
-        // Score for "hello" query on doc 20
-        let score20 = arena.score_bm25(20, &[hello]);
-        // Both docs contain "hello" with same TF, so scores should be similar
-        assert!(score10 > 0.0);
-        assert!(score20 > 0.0);
-
-        // Score for "rust" query — doc 20 has it, doc 10 doesn't
-        let score10_rust = arena.score_bm25(10, &[rust]);
-        let score20_rust = arena.score_bm25(20, &[rust]);
-        assert_eq!(score10_rust, 0.0);
-        assert!(score20_rust > 0.0);
-    }
-
-    #[test]
-    fn test_dec_string() {
-        let mut arena = FulltextArena::new();
-        let hello = arena.get_or_insert_term("hello");
-
-        arena.inc_string(10, &[(hello, 1)]);
-        arena.inc_string(10, &[(hello, 1)]);
-        arena.finalize_stats();
-        assert_eq!(arena.doc_bow(10).unwrap().triple_count, 2);
-
-        arena.dec_string(10);
-        arena.finalize_stats();
-        assert_eq!(arena.doc_bow(10).unwrap().triple_count, 1);
-
-        arena.dec_string(10);
-        arena.finalize_stats();
-        assert!(arena.doc_bow(10).is_none());
-        assert!(arena.is_empty());
-    }
-
-    /// What an index pass does: the arena takes new terms among its own, and
-    /// what changed, and is as one built of it all at once.
-    #[test]
-    fn an_arena_added_to_is_the_one_built_at_once() {
-        let build = |terms: &[&str], docs: &[(u32, &[&str])]| {
-            let mut arena = FulltextArena::new();
-            for term in terms {
-                arena.get_or_insert_term(term);
+    fn segment(texts: &[(u32, String)]) -> Vec<u8> {
+        let mut builder = SegmentBuilder::default();
+        for (id, text) in texts {
+            let mut terms: HashMap<String, u32> = HashMap::new();
+            for word in text.split_whitespace() {
+                *terms.entry(word.to_string()).or_default() += 1;
             }
-            (add(arena, docs)).encode()
-        };
-        fn add(mut arena: FulltextArena, docs: &[(u32, &[&str])]) -> FulltextArena {
-            for (id, words) in docs {
-                let bow: Vec<(u32, u16)> = words
-                    .iter()
-                    .map(|w| (arena.term_id(w).unwrap(), 1))
-                    .collect();
-                arena.inc_string(*id, &bow);
-            }
-            arena.finalize_stats();
-            arena
+            builder.add(*id, 1, &terms);
         }
-        let prior = FulltextArena::decode(&build(
-            &["mango", "plum"],
-            &[(20, &["mango"]), (30, &["plum"]), (50, &["mango", "plum"])],
-        ))
-        .unwrap();
-        let terms = ["apple", "nut", "plum", "zest"].map(String::from);
-        let mut arena = add(
-            prior.with_terms(terms.into()),
-            &[(10, &["apple", "zest"]), (20, &["mango"]), (40, &["nut"])],
+        builder.finish()
+    }
+
+    fn arena(segments: Vec<Vec<u8>>) -> FulltextArena {
+        let held = |bytes: Vec<u8>| {
+            let cid = ContentId::new(ContentKind::IndexLeaf, &bytes);
+            (cid, Arc::new(Segment::held(bytes).unwrap()))
+        };
+        FulltextArena::new(segments.into_iter().map(held).collect())
+    }
+
+    /// Texts of `words`, the first ones rare and the last common.
+    fn corpus(texts: u32, words: &[&str], longest: u64) -> Vec<(u32, String)> {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let most = (words.len() * words.len()) as u64;
+        (0..texts)
+            .map(|i| {
+                let len = 1 + next() % longest;
+                let word = |_| words[((next() % most) as f64).sqrt() as usize];
+                let text: Vec<&str> = (0..len).map(word).collect();
+                (i * 7 + 3, text.join(" "))
+            })
+            .collect()
+    }
+
+    const WORDS: [&str; 10] = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+    ];
+
+    fn idf(arena: &FulltextArena, term: &Term) -> f64 {
+        let (n, df) = (arena.facts() as f64, term.df as f64);
+        ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+    }
+
+    /// Every text scored, best first, ties to the lower id.
+    fn every(ids: &[u32], q: &[QueryTerm<'_>], avgdl: f64, k: usize) -> Vec<(u32, f64)> {
+        let score = |id: u32| -> f64 {
+            let part = |q: &QueryTerm<'_>| {
+                let p = q.term.posting(id).unwrap()?;
+                Some(q.idf * tf_norm(p.tf.into(), p.len.into(), avgdl))
+            };
+            q.iter().filter_map(part).sum()
+        };
+        let mut all: Vec<_> = ids.iter().map(|&id| (id, score(id))).collect();
+        all.retain(|(_, score)| *score > 0.0);
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(k);
+        all
+    }
+
+    fn the_best_are_those_of_every_text_scored(arena: &FulltextArena, ids: &[u32]) {
+        let average = arena.words() as f64 / arena.facts() as f64;
+        for query in [
+            vec!["alpha"],
+            vec!["kappa"],
+            vec!["alpha", "kappa", "absent"],
+            vec!["beta", "theta", "iota"],
+            WORDS.to_vec(),
+        ] {
+            let terms: Vec<Term> = query.iter().map(|w| arena.term(w).unwrap()).collect();
+            let weigh = |term| QueryTerm {
+                term,
+                idf: idf(arena, term),
+            };
+            let q: Vec<_> = terms.iter().map(weigh).collect();
+            for k in [1, 10, 100, 5000] {
+                for avgdl in [average, average * 0.5, average * 3.0] {
+                    let got = arena.top_k(&q, avgdl, k).unwrap();
+                    let want = every(ids, &q, avgdl, k);
+                    let bits = |found: &[(u32, f64)]| -> Vec<_> {
+                        found.iter().map(|(id, s)| (*id, s.to_bits())).collect()
+                    };
+                    assert_eq!(bits(&got), bits(&want), "{query:?} k={k} avgdl={avgdl}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_top_k_is_every_text_scored_and_the_best_kept() {
+        let texts = corpus(3000, &WORDS, 12);
+        let ids: Vec<u32> = texts.iter().map(|(id, _)| *id).collect();
+        the_best_are_those_of_every_text_scored(&arena(vec![segment(&texts)]), &ids);
+        // Of three segments, the last with texts of the first again.
+        let mut last = texts[2200..].to_vec();
+        last.splice(0..0, texts[100..400].to_vec());
+        let parts = vec![
+            segment(&texts[..2000]),
+            segment(&texts[2000..2200]),
+            segment(&last),
+        ];
+        the_best_are_those_of_every_text_scored(&arena(parts.clone()), &ids);
+        let held = |bytes| Segment::held(bytes).unwrap();
+        let parts: Vec<_> = parts.into_iter().map(held).collect();
+        let merged = arena(vec![merge(&parts).unwrap().unwrap()]);
+        assert_eq!(merged.facts(), 3300);
+        the_best_are_those_of_every_text_scored(&merged, &ids);
+    }
+
+    /// A segment opened from storage reads as the one held whole, and holds
+    /// only what was read of it.
+    #[tokio::test]
+    async fn a_stored_segment_reads_as_the_one_held() {
+        let words: Vec<String> = (0..4000).map(|n| format!("word{n:04}")).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let bytes = segment(&corpus(20_000, &words, 8));
+        assert!(bytes.len() > 200_000, "{}", bytes.len());
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryContentStore::new());
+        let cid = store.put(ContentKind::IndexLeaf, &bytes).await.unwrap();
+        let cache = Arc::new(LeafletCache::with_max_mb(8));
+        let open = Segment::open(store, &cid, cache).await.unwrap();
+        let (stored, held) = (
+            FulltextArena::new(vec![(cid, Arc::new(open))]),
+            arena(vec![bytes]),
         );
-        arena.dec_string(30);
-        arena.dec_string(99);
-        arena.finalize_stats();
         assert_eq!(
-            arena.encode(),
-            build(
-                &["apple", "mango", "nut", "plum", "zest"],
-                &[
-                    (50, &["mango", "plum"]),
-                    (20, &["mango"]),
-                    (40, &["nut"]),
-                    (20, &["mango"]),
-                    (10, &["apple", "zest"]),
-                ],
-            )
+            stored.with_prefix("word39").unwrap(),
+            held.with_prefix("word39").unwrap()
         );
+        assert_eq!(stored.with_prefix("word39").unwrap().len(), 100);
+        for word in ["word0000", "word3999", "word2500", "word", "x", "a"] {
+            let (a, b) = (stored.term(word).unwrap(), held.term(word).unwrap());
+            assert_eq!(a.df, b.df, "{word}");
+            let top = |arena: &FulltextArena, term: &Term| {
+                let q = [QueryTerm { term, idf: 1.0 }];
+                arena.top_k(&q, 4.0, 50).unwrap()
+            };
+            assert_eq!(top(&stored, &a), top(&held, &b), "{word}");
+        }
+        for id in [0, 3, 10, 11, 7 * 19_999 + 3, u32::MAX] {
+            assert_eq!(stored.holds(id).unwrap(), held.holds(id).unwrap(), "{id}");
+        }
+        assert!(stored.holds(10).unwrap() && !stored.holds(11).unwrap());
     }
 
     #[test]
-    fn test_encode_decode_roundtrip() {
-        let mut arena = FulltextArena::new();
-        let apple = arena.get_or_insert_term("apple");
-        let banana = arena.get_or_insert_term("banana");
-        let cherry = arena.get_or_insert_term("cherry");
-
-        arena.inc_string(5, &[(apple, 2), (banana, 1)]);
-        arena.inc_string(10, &[(banana, 3), (cherry, 1)]);
-        arena.inc_string(10, &[(banana, 3), (cherry, 1)]); // 2nd triple
-        arena.finalize_stats();
-
-        let bytes = arena.encode();
-        assert_eq!(&bytes[0..4], b"FTA1");
-
-        let decoded = FulltextArena::decode(&bytes).unwrap();
-        assert_eq!(decoded.term_count(), 3);
-        assert_eq!(decoded.doc_count(), 2);
-        assert_eq!(decoded.stats().n, arena.stats().n);
-        assert_eq!(decoded.stats().sum_dl, arena.stats().sum_dl);
-        assert_eq!(decoded.stats().df, arena.stats().df);
-
-        // Verify docs match
-        let d5 = decoded.doc_bow(5).unwrap();
-        assert_eq!(d5.triple_count, 1);
-        assert_eq!(d5.doc_len, 3); // apple(2) + banana(1)
-        assert_eq!(
-            d5.terms().collect::<Vec<_>>(),
-            vec![(apple, 2), (banana, 1)]
-        );
-
-        let d10 = decoded.doc_bow(10).unwrap();
-        assert_eq!(d10.triple_count, 2);
-
-        // BM25 scores should be identical
-        let orig_score = arena.score_bm25(5, &[apple, banana]);
-        let decoded_score = decoded.score_bm25(5, &[apple, banana]);
-        assert!((orig_score - decoded_score).abs() < 1e-10);
+    fn a_prefix_names_the_terms_that_begin_with_it() {
+        let text = |id, text: &str| (id, text.to_string());
+        let a = arena(vec![
+            segment(&[text(1, "australia austria austin")]),
+            segment(&[text(2, "aus aut zed austria")]),
+        ]);
+        let names = |prefix| {
+            a.with_prefix(prefix)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let term = |term: &str, df| (term.to_string(), df);
+        assert_eq!(names("austr"), [term("australia", 1), term("austria", 2)]);
+        assert_eq!(names("aus").len(), 4);
+        assert!(names("b").is_empty());
+        assert_eq!(names("").len(), 6);
     }
 
+    /// The search against scoring every text, on 200k texts of a Zipfian
+    /// vocabulary: run by hand (`--ignored --nocapture`).
     #[test]
-    fn test_term_ordering() {
-        let mut arena = FulltextArena::new();
-        // Insert out of order — terms should be stored in sorted order.
-        // Note: get_or_insert_term returns position-at-insertion-time, which
-        // may shift as more terms are inserted. Use term_id() for final lookup.
-        arena.get_or_insert_term("zebra");
-        arena.get_or_insert_term("alpha");
-        arena.get_or_insert_term("mango");
-
-        let terms: Vec<&str> = (0..3).map(|id| arena.term(id)).collect();
-        assert_eq!(terms, ["alpha", "mango", "zebra"]);
-        assert_eq!(arena.term_id("alpha"), Some(0));
-        assert_eq!(arena.term_id("mango"), Some(1));
-        assert_eq!(arena.term_id("zebra"), Some(2));
-        assert_eq!(arena.term_id("banana"), None);
-    }
-
-    #[test]
-    fn test_decode_bad_magic() {
-        let bad = b"BAD1rest_of_data_here_padding__";
-        let result = FulltextArena::decode(bad);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("bad magic"));
-    }
-
-    #[test]
-    fn test_decode_too_short() {
-        let result = FulltextArena::decode(&[0u8; 10]);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("too short"));
+    #[ignore = "a measurement, run by hand"]
+    fn the_search_skips_what_cannot_enter_the_top_k() {
+        let words: Vec<String> = (0..20_000).map(|i| format!("w{i}")).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let texts = corpus(200_000, &words, 20);
+        let ids: Vec<u32> = texts.iter().map(|(id, _)| *id).collect();
+        let bytes = segment(&texts);
+        println!("{} bytes for {} texts", bytes.len(), texts.len());
+        let a = arena(vec![bytes]);
+        let avgdl = a.words() as f64 / a.facts() as f64;
+        for query in [vec!["w19990"], vec!["w19990", "w15000", "w9"]] {
+            let t = std::time::Instant::now();
+            let terms: Vec<Term> = query.iter().map(|w| a.term(w).unwrap()).collect();
+            let weigh = |term| QueryTerm {
+                term,
+                idf: idf(&a, term),
+            };
+            let q: Vec<_> = terms.iter().map(weigh).collect();
+            let got = a.top_k(&q, avgdl, 10).unwrap();
+            let search = t.elapsed();
+            let t = std::time::Instant::now();
+            assert_eq!(got, every(&ids, &q, avgdl, 10));
+            println!(
+                "{query:?}: top 10 in {search:?}, every text in {:?}",
+                t.elapsed()
+            );
+        }
     }
 }

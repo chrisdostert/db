@@ -1,17 +1,16 @@
-//! Fulltext arena building (per-predicate BoW + BM25 stats).
+//! Fulltext arena building: the words of each property's texts.
 //!
-//! Groups fulltext entries by `(g_id, p_id, lang_id)`, builds one
-//! `FulltextArena` per bucket using the appropriate per-language analyzer,
-//! and uploads FTA1 blobs to CAS.
+//! Groups fulltext entries by `(g_id, p_id, lang_id)`, and writes each
+//! group's words, by its language's analyzer, as segments of that arena.
 //!
 //! Text analysis uses the shared pipeline from `fluree_db_binary_index::analyzer`
 //! to ensure scoring consistency between index-time and query-time.
 
 use fluree_db_binary_index::analyzer::{Analyzer, Language};
-use fluree_db_binary_index::arena::fulltext::FulltextArena;
+use fluree_db_binary_index::arena::segment::{self, Segment, SegmentBuilder};
 use fluree_db_binary_index::FulltextArenaRef;
-use fluree_db_core::{ContentKind, ContentStore, GraphId};
-use std::collections::HashMap;
+use fluree_db_core::{ContentId, ContentKind, ContentStore, GraphId};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{IndexerError, Result};
 use crate::fulltext_hook::{FulltextEntry, FulltextSource};
@@ -23,9 +22,8 @@ use crate::run_index::resolve::global_dict::LanguageTagDict;
 
 /// Build fulltext arenas from collected entries and upload to CAS.
 ///
-/// Groups entries by `(g_id, p_id, bucket_lang_id)`, builds one
-/// `FulltextArena` per bucket using the appropriate per-language analyzer,
-/// and uploads FTA1 blobs to CAS.
+/// Groups entries by `(g_id, p_id, bucket_lang_id)`, and builds one arena per
+/// group by its language's analyzer.
 ///
 /// Bucket assignment:
 /// - `FulltextSource::DatatypeFulltext` → English bucket, keyed by the
@@ -43,8 +41,6 @@ pub(crate) async fn build_and_upload_fulltext_arenas<C: ContentStore + ?Sized>(
     _ledger_id: &str,
     content_store: &C,
 ) -> Result<Vec<(GraphId, Vec<FulltextArenaRef>)>> {
-    use std::collections::BTreeMap;
-
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -75,108 +71,38 @@ pub(crate) async fn build_and_upload_fulltext_arenas<C: ContentStore + ?Sized>(
     let mut per_graph: BTreeMap<GraphId, Vec<FulltextArenaRef>> = BTreeMap::new();
 
     for ((g_id, p_id, lang_id), group_entries) in grouped {
-        // Per-bucket analyzer: resolve the bucket's BCP-47 tag from the lang
-        // dict and pick the matching language. Missing tag falls back to
-        // English so the arena side matches the query side's `english_lang_id`
-        // fallback for untagged values.
-        let bucket_tag = languages
-            .resolve(lang_id)
-            .map(std::string::ToString::to_string)
-            .unwrap_or_else(|| "en".to_string());
-        let bucket_language = Language::from_bcp47(&bucket_tag);
-        let analyzer = Analyzer::for_language(bucket_language);
-
-        // Two-pass build to avoid term_id shifting.
-        //
-        // Pass 1: Analyze all assertion texts, collect the union of all terms,
-        // and cache per-entry BoWs (keyed by string_id) to avoid re-analysis.
-        use std::collections::BTreeSet;
-
-        let mut all_terms: BTreeSet<String> = BTreeSet::new();
-        // Cache: string_id → analyzed term frequencies (only for assertions).
-        let mut analyzed: HashMap<u32, HashMap<String, u32>> = HashMap::new();
-
-        for entry in &group_entries {
-            if !entry.is_assert {
-                continue;
-            }
-            // Only analyze each string_id once (dedup).
-            if analyzed.contains_key(&entry.string_id) {
-                continue;
-            }
-            let text = match string_dict.lookup_string(entry.string_id) {
-                Some(t) => t,
-                None => {
-                    tracing::warn!(
-                        string_id = entry.string_id,
-                        p_id = p_id,
-                        "fulltext: string_id not found in dict, skipping"
-                    );
-                    continue;
-                }
-            };
-            let term_freqs = analyzer.analyze_to_term_freqs(&text);
-            for term in term_freqs.keys() {
-                all_terms.insert(term.clone());
-            }
-            analyzed.insert(entry.string_id, term_freqs);
-        }
-
-        // Build arena with complete sorted term dictionary (no shifting).
-        let mut arena = FulltextArena::new();
-        for term in &all_terms {
-            arena.get_or_insert_term(term);
-        }
-
-        // Pass 2: Build BoWs with stable term_ids and apply assert/retract stream.
-        for entry in &group_entries {
-            if entry.is_assert {
-                if let Some(term_freqs) = analyzed.get(&entry.string_id) {
-                    let mut bow: Vec<(u32, u16)> = term_freqs
-                        .iter()
-                        .map(|(term, &tf)| {
-                            let tid = arena
-                                .term_id(term)
-                                .expect("all terms were pre-inserted in Pass 1");
-                            (tid, tf.min(u16::MAX as u32) as u16)
-                        })
-                        .collect();
-                    bow.sort_by_key(|(tid, _)| *tid);
-                    arena.inc_string(entry.string_id, &bow);
-                }
-                // else: string_id lookup failed in Pass 1, already warned
-            } else {
-                arena.dec_string(entry.string_id);
-            }
-        }
-
-        arena.finalize_stats();
-        if arena.is_empty() {
-            continue;
-        }
-
-        // Encode FTA1 and upload to CAS.
-        let blob = arena.encode();
-        let arena_cid = content_store
-            .put(ContentKind::IndexLeaf, &blob)
-            .await
-            .map_err(|e| IndexerError::StorageWrite(format!("fulltext CAS write: {e}")))?;
-
-        per_graph.entry(g_id).or_default().push(FulltextArenaRef {
-            p_id,
-            lang_id,
-            arena_cid,
-        });
-
+        // The bucket's analyzer, by its BCP-47 tag; a missing one is English,
+        // as the query side has it for untagged values.
+        let tag = languages.resolve(lang_id).unwrap_or("en");
+        let analyzer = Analyzer::for_language(Language::from_bcp47(tag));
+        let built = add_texts(
+            content_store,
+            Vec::new(),
+            &group_entries,
+            string_dict,
+            &analyzer,
+        )
+        .await?;
         tracing::info!(
             g_id,
             p_id,
             lang_id,
-            docs = arena.doc_count(),
-            terms = arena.term_count(),
-            bytes = blob.len(),
+            segments = built.segments.len(),
             "fulltext arena built for (graph, predicate, language)"
         );
+        let refs = built
+            .segments
+            .into_iter()
+            .map(|segment_cid| FulltextArenaRef {
+                p_id,
+                lang_id,
+                segment_cid,
+            });
+        let held = per_graph.entry(g_id).or_default();
+        held.extend(refs);
+        if held.is_empty() {
+            per_graph.remove(&g_id);
+        }
     }
 
     Ok(per_graph.into_iter().collect())
@@ -186,7 +112,7 @@ pub(crate) async fn build_and_upload_fulltext_arenas<C: ContentStore + ?Sized>(
 ///
 /// Abstracts over the string dict implementation (disk-backed or in-memory)
 /// so the fulltext builder doesn't depend on specific dict internals.
-pub(crate) trait StringLookup {
+pub(crate) trait StringLookup: Sync {
     fn lookup_string(&self, string_id: u32) -> Option<String>;
 }
 
@@ -209,68 +135,101 @@ impl StringLookup for HashMap<u32, Vec<u8>> {
     }
 }
 
-/// Build an incremental fulltext arena by merging a prior FTA1 arena with novelty entries.
-///
-/// The caller is responsible for selecting the appropriate `analyzer` for
-/// the bucket's language (via `Analyzer::for_language(Language::from_bcp47(tag))`).
-/// All `entries` passed here must share the same language — the caller is
-/// expected to group by `(g_id, p_id, lang_id)` upstream.
-///
-/// The prior arena takes the new text's terms ([`FulltextArena::with_terms`]),
-/// then each assertion and retraction, and is merged once at the end.
-pub(crate) fn build_incremental_fulltext_arena(
-    prior: &FulltextArena,
+/// Postings held in memory before they are written as a segment.
+const SEGMENT_POSTINGS: usize = 4_000_000;
+
+/// An arena's segments once texts are added to it.
+pub(crate) struct Added {
+    /// Oldest first.
+    pub segments: Vec<ContentId>,
+    /// Those held before that were merged into others.
+    pub merged: Vec<ContentId>,
+}
+
+/// Add what `entries` assert and retract to the arena of these segments: as
+/// one of its own, the newest merged ([`segment::merged_from`]). All are of
+/// one graph, property and language, `analyzer` that language's.
+pub(crate) async fn add_texts<C: ContentStore + ?Sized>(
+    content_store: &C,
+    segments: Vec<ContentId>,
     entries: &[&FulltextEntry],
     string_lookup: &dyn StringLookup,
     analyzer: &Analyzer,
-) -> FulltextArena {
-    use std::collections::BTreeSet;
-
-    // The terms the new text holds.
-    let mut terms: BTreeSet<String> = BTreeSet::new();
-    for entry in entries {
-        if !entry.is_assert {
+) -> Result<Added> {
+    // How many more facts hold each text, or fewer.
+    let mut counts: BTreeMap<u32, i64> = BTreeMap::new();
+    for entry in entries.iter().filter(|e| e.string_id != u32::MAX) {
+        *counts.entry(entry.string_id).or_default() += if entry.is_assert { 1 } else { -1 };
+    }
+    let mut arena = Added {
+        segments,
+        merged: Vec::new(),
+    };
+    let mut texts = SegmentBuilder::default();
+    for (string_id, count) in counts.into_iter().filter(|(_, count)| *count != 0) {
+        let Some(text) = string_lookup.lookup_string(string_id) else {
+            tracing::warn!(string_id, "fulltext: string not found, skipping");
             continue;
-        }
-        if let Some(text) = string_lookup.lookup_string(entry.string_id) {
-            terms.extend(analyzer.analyze_to_term_freqs(&text).into_keys());
+        };
+        texts.add(string_id, count, &analyzer.analyze_to_term_freqs(&text));
+        if texts.postings() >= SEGMENT_POSTINGS {
+            arena
+                .push(content_store, std::mem::take(&mut texts).finish())
+                .await?;
         }
     }
-    let mut arena = prior.with_terms(terms);
+    if !texts.is_empty() {
+        arena.push(content_store, texts.finish()).await?;
+    }
+    Ok(arena)
+}
 
-    for entry in entries {
-        if entry.is_assert {
-            if let Some(text) = string_lookup.lookup_string(entry.string_id) {
-                let term_freqs = analyzer.analyze_to_term_freqs(&text);
-                let mut bow: Vec<(u32, u16)> = term_freqs
-                    .into_iter()
-                    .map(|(term, tf)| {
-                        let tid = arena
-                            .term_id(&term)
-                            .expect("the arena was given every term");
-                        (tid, tf.min(u16::MAX as u32) as u16)
-                    })
-                    .collect();
-                bow.sort_by_key(|(tid, _)| *tid);
-                arena.inc_string(entry.string_id, &bow);
-            } else {
-                tracing::warn!(
-                    string_id = entry.string_id,
-                    "fulltext incremental: string not found, skipping assertion"
-                );
-            }
+impl Added {
+    /// Write `bytes` as the newest segment, with those it is due to be merged
+    /// with.
+    async fn push<C: ContentStore + ?Sized>(&mut self, store: &C, bytes: Vec<u8>) -> Result<()> {
+        let unread = |e: String| IndexerError::StorageRead(format!("fulltext segment: {e}"));
+        let mut sizes = Vec::with_capacity(self.segments.len() + 1);
+        for cid in &self.segments {
+            let head = store.get_range(cid, 0..segment::HEADER as u64).await;
+            let head = head.map_err(|e| unread(e.to_string()))?;
+            sizes.push(segment::stored_len(&head).map_err(|e| unread(e.to_string()))?);
+        }
+        sizes.push(bytes.len() as u64);
+        let due = self.segments.split_off(segment::merged_from(&sizes));
+        let bytes = if due.is_empty() {
+            Some(bytes)
         } else {
-            arena.dec_string(entry.string_id);
+            let mut merging = Vec::with_capacity(due.len() + 1);
+            for cid in &due {
+                let held = store.get(cid).await.map_err(|e| unread(e.to_string()))?;
+                merging.push(held.into_vec());
+            }
+            merging.push(bytes);
+            let merging = merging.into_iter().map(Segment::held);
+            let merging = merging.collect::<std::io::Result<Vec<_>>>();
+            merging
+                .and_then(|merging| segment::merge(&merging))
+                .map_err(|e| unread(e.to_string()))?
+        };
+        self.merged.extend(due);
+        if let Some(bytes) = bytes {
+            let cid = store
+                .put(ContentKind::IndexLeaf, &bytes)
+                .await
+                .map_err(|e| IndexerError::StorageWrite(format!("fulltext CAS write: {e}")))?;
+            store.keep_local(&cid, &bytes);
+            self.segments.push(cid);
         }
+        Ok(())
     }
-
-    arena.finalize_stats();
-    arena
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_binary_index::{FulltextArena, LeafletCache};
+    use std::sync::Arc;
 
     fn english() -> Analyzer {
         Analyzer::english_default()
@@ -336,146 +295,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_incremental_from_empty_prior() {
-        let prior = FulltextArena::new();
-        let entries = [make_entry(0, 1, 10, 1, true), make_entry(0, 1, 20, 1, true)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings = make_string_map(&[(10, "hello world rust"), (20, "rust programming")]);
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        assert_eq!(arena.doc_count(), 2);
-        assert!(arena.doc_bow(10).is_some());
-        assert!(arena.doc_bow(20).is_some());
-        assert_eq!(arena.stats().n, 2); // 2 triples total
+    /// The arena of these segments, read back.
+    async fn arena(store: &Arc<dyn ContentStore>, segments: &[ContentId]) -> FulltextArena {
+        let cache = Arc::new(LeafletCache::with_max_mb(8));
+        let mut open = Vec::new();
+        for cid in segments {
+            let segment = Segment::open(store.clone(), cid, cache.clone()).await;
+            open.push((cid.clone(), Arc::new(segment.unwrap())));
+        }
+        FulltextArena::new(open)
     }
 
-    #[test]
-    fn test_incremental_adds_to_existing() {
-        // Build a prior arena with one doc.
-        let mut prior = FulltextArena::new();
-        let hello = prior.get_or_insert_term("hello");
-        let world = prior.get_or_insert_term("world");
-        prior.inc_string(10, &[(hello, 1), (world, 1)]);
-        prior.finalize_stats();
-        assert_eq!(prior.stats().n, 1);
-
-        // Add a new doc via incremental update.
-        let entries = [make_entry(0, 1, 20, 2, true)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings = make_string_map(&[(20, "hello rust")]);
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        assert_eq!(arena.doc_count(), 2);
-        assert_eq!(arena.stats().n, 2);
-        // Old doc preserved.
-        let doc10 = arena.doc_bow(10).unwrap();
-        assert_eq!(doc10.triple_count, 1);
-        // New doc added.
-        let doc20 = arena.doc_bow(20).unwrap();
-        assert_eq!(doc20.triple_count, 1);
-        // New term "rust" was added alongside old terms.
-        assert!(arena.term_id("rust").is_some());
-        assert!(arena.term_id("hello").is_some());
-        assert!(arena.term_id("world").is_some());
+    /// An arena added to, build by build, reads as the one built at once:
+    /// texts new, held by more facts, by fewer, and by none.
+    #[tokio::test]
+    async fn an_arena_added_to_is_the_one_built_at_once() {
+        let store: Arc<dyn ContentStore> = Arc::new(fluree_db_core::MemoryContentStore::new());
+        let texts: Vec<(u32, String)> = (0..600u32)
+            .map(|n| (n, format!("place{} harbor{} town", n % 7, n % 100)))
+            .collect();
+        let texts: Vec<(u32, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let strings = make_string_map(&texts);
+        let (mut added, mut all) = (Vec::new(), Vec::new());
+        for build in 0..30u32 {
+            let mut entries: Vec<_> = (0..20)
+                .map(|n| make_entry(0, 1, build * 20 + n, 1, true))
+                .collect();
+            if build > 0 {
+                entries.push(make_entry(0, 1, (build - 1) * 20, 2, false));
+                entries.push(make_entry(0, 1, (build - 1) * 20 + 1, 2, true));
+            }
+            let of: Vec<&FulltextEntry> = entries.iter().collect();
+            let built = add_texts(store.as_ref(), added, &of, &strings, &english()).await;
+            added = built.unwrap().segments;
+            all.extend(entries);
+        }
+        assert!(added.len() > 1 && added.len() < 8, "{}", added.len());
+        let of: Vec<&FulltextEntry> = all.iter().collect();
+        let once = add_texts(store.as_ref(), Vec::new(), &of, &strings, &english()).await;
+        let (added, once) = (
+            arena(&store, &added).await,
+            arena(&store, &once.unwrap().segments).await,
+        );
+        assert_eq!((added.facts(), added.words()), (once.facts(), once.words()));
+        assert_eq!(added.facts(), 600);
+        assert_eq!(
+            added.with_prefix("").unwrap(),
+            once.with_prefix("").unwrap()
+        );
+        for text in ["place3", "harbor41", "town"] {
+            let (a, b) = (added.term(text).unwrap(), once.term(text).unwrap());
+            assert_eq!(a.df, b.df, "{text}");
+            for id in (0..600).filter(|id| id % 20 != 0) {
+                assert_eq!(
+                    a.posting(id).unwrap(),
+                    b.posting(id).unwrap(),
+                    "{text} {id}"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn test_incremental_retraction_removes_doc() {
-        // Build a prior arena with two docs.
-        let mut prior = FulltextArena::new();
-        let hello = prior.get_or_insert_term("hello");
-        let world = prior.get_or_insert_term("world");
-        prior.inc_string(10, &[(hello, 1), (world, 1)]);
-        prior.inc_string(20, &[(hello, 1)]);
-        prior.finalize_stats();
-        assert_eq!(prior.stats().n, 2);
-
-        // Retract doc 20.
-        let entries = [make_entry(0, 1, 20, 2, false)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings: HashMap<u32, Vec<u8>> = HashMap::new();
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        assert_eq!(arena.doc_count(), 1);
-        assert_eq!(arena.stats().n, 1);
-        assert!(arena.doc_bow(10).is_some());
-        assert!(arena.doc_bow(20).is_none());
-    }
-
-    #[test]
-    fn test_incremental_existing_string_gets_more_triples() {
-        // Prior arena: string_id=10 has 1 triple.
-        let mut prior = FulltextArena::new();
-        let hello = prior.get_or_insert_term("hello");
-        prior.inc_string(10, &[(hello, 1)]);
-        prior.finalize_stats();
-
-        // Another triple asserts the same string_id.
-        let entries = [make_entry(0, 1, 10, 2, true)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings = make_string_map(&[(10, "hello")]);
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        assert_eq!(arena.doc_count(), 1);
-        let doc = arena.doc_bow(10).unwrap();
-        assert_eq!(doc.triple_count, 2); // 1 prior + 1 novelty
-        assert_eq!(arena.stats().n, 2);
-    }
-
-    #[test]
-    fn test_incremental_term_remap_preserves_scoring() {
-        // Prior arena has terms ["cherry", "dog"].
-        let mut prior = FulltextArena::new();
-        let cherry = prior.get_or_insert_term("cherri"); // stemmed
-        let dog = prior.get_or_insert_term("dog");
-        prior.inc_string(10, &[(cherry, 2), (dog, 1)]);
-        prior.finalize_stats();
-
-        // Novelty adds a term "banana" which sorts BEFORE "cherry",
-        // forcing a term_id remap.
-        let entries = [make_entry(0, 1, 20, 2, true)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings = make_string_map(&[(20, "banana cherry")]);
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        // Verify old doc's terms still resolve correctly after remap.
-        let doc10 = arena.doc_bow(10).unwrap();
-        assert_eq!(doc10.triple_count, 1);
-        // The "cherri" term should still have tf=2 in doc10.
-        let cherri_id = arena.term_id("cherri").unwrap();
-        assert_eq!(doc10.tf(cherri_id), Some(2));
-
-        // New doc should have both "banana" (stemmed: "banana") and "cherri" (stemmed: "cherri").
-        let doc20 = arena.doc_bow(20).unwrap();
-        assert_eq!(doc20.triple_count, 1);
-    }
-
-    #[test]
-    fn test_incremental_encode_decode_roundtrip() {
-        // Build a prior arena.
-        let mut prior = FulltextArena::new();
-        let hello = prior.get_or_insert_term("hello");
-        prior.inc_string(10, &[(hello, 1)]);
-        prior.finalize_stats();
-
-        // Incremental update.
-        let entries = [make_entry(0, 1, 20, 2, true)];
-        let entry_refs: Vec<&FulltextEntry> = entries.iter().collect();
-        let strings = make_string_map(&[(20, "world")]);
-
-        let arena = build_incremental_fulltext_arena(&prior, &entry_refs, &strings, &english());
-
-        // Encode and decode should roundtrip.
-        let bytes = arena.encode();
-        let decoded = FulltextArena::decode(&bytes).unwrap();
-        assert_eq!(decoded.doc_count(), arena.doc_count());
-        assert_eq!(decoded.term_count(), arena.term_count());
-        assert_eq!(decoded.stats().n, arena.stats().n);
+    /// What a build adds to an arena costs what it adds: the segments before
+    /// it stay as they are.
+    #[tokio::test]
+    async fn a_large_segment_stays_as_a_small_one_is_added() {
+        let store: Arc<dyn ContentStore> = Arc::new(fluree_db_core::MemoryContentStore::new());
+        let texts: Vec<(u32, String)> = (0..200).map(|n| (n, format!("harbor{n}"))).collect();
+        let mut texts: Vec<(u32, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        texts.push((900, "ferry"));
+        let strings = make_string_map(&texts);
+        let entries: Vec<_> = (0..200).map(|n| make_entry(0, 1, n, 1, true)).collect();
+        let of: Vec<&FulltextEntry> = entries.iter().collect();
+        let first = add_texts(store.as_ref(), Vec::new(), &of, &strings, &english()).await;
+        let first = first.unwrap().segments;
+        let entry = make_entry(0, 1, 900, 2, true);
+        let second = add_texts(
+            store.as_ref(),
+            first.clone(),
+            &[&entry],
+            &strings,
+            &english(),
+        )
+        .await;
+        let second = second.unwrap();
+        assert_eq!((second.segments.len(), second.merged.len()), (2, 0));
+        assert_eq!(second.segments[0], first[0]);
+        // A text taken away again, merged with where it was added, leaves nothing.
+        let gone = make_entry(0, 1, 900, 3, false);
+        let third = add_texts(
+            store.as_ref(),
+            second.segments,
+            &[&gone],
+            &strings,
+            &english(),
+        )
+        .await;
+        let third = third.unwrap();
+        assert_eq!((third.segments.len(), third.merged.len()), (1, 1));
+        assert_eq!(third.segments, first);
     }
 }

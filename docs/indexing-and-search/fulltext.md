@@ -547,13 +547,15 @@ For the `@fulltext` datatype, the analyzer is always English. For properties dec
 
 ### Automatic arena construction
 
-During background binary index builds, Fluree automatically constructs a **FulltextArena** (FTA1 format) for each `(graph, predicate)` combination that has `@fulltext` values. Each arena stores:
+During background binary index builds, Fluree automatically builds a **full-text arena** for each `(graph, predicate, language)` that has full-text values: an inverted index, stored as **segments** (FTS1 format) that never change. Each segment holds:
 
-- A sorted **term dictionary** of stemmed tokens
-- Per-document **bag-of-words** (BoW) entries: `(term_id, tf)` pairs sorted by term ID
-- **Corpus-level statistics**: document count (*N*), sum of document lengths (*sum_dl*), and per-term document frequency (*df*)
+- A sorted **term dictionary** of stemmed tokens, each with its document frequency (*df*)
+- Per-term **postings**: the texts that hold it, how often, and their length, in blocks of 128 that say the most any of their texts can score
+- **Corpus-level statistics**: document count (*N*) and sum of document lengths (*sum_dl*)
 
-This precomputed representation enables fast scoring at query time -- the indexed path avoids per-row text analysis entirely, reading precomputed BoW entries via binary search.
+A build writes the texts that changed as a new segment, and merges the newest segments once they come to as much as the one before them (up to 64 MB a segment), so what it costs follows what changed, not the size of the corpus. A server holds each segment's directory; dictionary and postings are read as searches ask for them, 32 KB at a time, through the shared index cache.
+
+At query time a text scores from its terms' postings, with no text analysis, and a top-k search skips the blocks that cannot reach the page.
 
 ### No-index fallback
 
@@ -571,7 +573,7 @@ This ensures that indexed documents and novelty documents produce comparable, co
 
 ### Retraction handling
 
-When a `@fulltext` value is retracted, it is removed from the arena at the next index build. The retracted document no longer appears in fulltext query results and its statistics are excluded from corpus-level calculations.
+When a `@fulltext` value is retracted, the next index build takes it out of the arena's statistics, and its postings go when their segment is next merged. The retracted document no longer appears in fulltext query results.
 
 ## Performance
 
@@ -590,15 +592,15 @@ All benchmarks measure the full end-to-end query path: JSON-LD parse, query plan
 
 **Novelty throughput: ~85,000 docs/sec** -- 50K documents in ~600ms (no index required).
 
-The indexed path is 7-7.5x faster because it reads precomputed BoW entries via binary search on sorted `(term_id, tf)` arrays, avoiding per-row text analysis and HashMap allocation.
+The indexed path is 7-7.5x faster because it reads each query term's postings, avoiding per-row text analysis and HashMap allocation.
 
 Scaling is near-linear. Extrapolating, the indexed path handles approximately 625K documents within a 1-second query budget.
 
 **The numbers hold with unindexed commits present.** Scoring uses prepared
-per-query state (analyzer choice, query stems, term ids, IDF weights, and
+per-query state (analyzer choice, query stems, their postings, IDF weights, and
 corpus stats are computed once per query, not per row), and materialized rows
 — the norm whenever a ledger carries any novelty — resolve their `string_id`
-and score from the precomputed arena BoW rather than re-analyzing document
+and score from the arena's postings rather than re-analyzing document
 text. A ledger that is a few commits ahead of its index scores at the same
 ~1-2 µs/row as one that is exactly caught up; only genuinely unindexed
 documents pay per-row text analysis, proportional to the novelty footprint.
@@ -635,7 +637,7 @@ Both `@fulltext` and `@vector` follow the same architectural pattern: annotate, 
 | | `@vector` | `@fulltext` |
 |---|---|---|
 | **Annotation** | `"@type": "@vector"` | `"@type": "@fulltext"` |
-| **Index artifact** | VAS1 arena (raw vectors) | FTA1 arena (BoW + corpus stats) |
+| **Index artifact** | VAS1 arena (raw vectors) | FTS1 segments (inverted index + corpus stats) |
 | **Scoring function** | `dotProduct`, `cosineSimilarity`, `euclideanDistance` | `fulltext(?var, "query")` |
 | **Query input** | Vector literal | Natural language string |
 | **Per-row cost** | O(dims) float math | O(query_terms) integer lookups |

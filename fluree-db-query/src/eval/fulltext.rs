@@ -12,7 +12,7 @@
 //! **Scoring strategy**:
 //! - When a `FulltextArena` is available for `(g_id, p_id)`, uses unified BM25
 //!   scoring with **effective corpus stats** = arena stats + novelty delta.
-//!   Both indexed docs (from arena BoW) and novelty docs (analyzed on the fly)
+//!   Both indexed docs (from the arena) and novelty docs (analyzed on the fly)
 //!   are scored with the same formula, ensuring consistent ranking.
 //! - Falls back to per-document TF-saturation when no arena is available
 //!   (e.g., novelty-only data not yet indexed, or Binding::Lit without p_id).
@@ -39,7 +39,7 @@ use super::helpers::check_arity;
 use super::value::ComparableValue;
 
 use fluree_db_binary_index::analyzer::{Analyzer, Language};
-use fluree_db_binary_index::arena::fulltext::DocBoW;
+use fluree_db_binary_index::arena::fulltext::{tf_norm, Term};
 use fluree_db_binary_index::FulltextArena;
 use fluree_db_core::ids::DatatypeDictId;
 use fluree_db_core::value_id::ObjKind;
@@ -155,8 +155,8 @@ struct EffectiveStats {
 }
 
 fn compute_effective_stats(arena: &FulltextArena, novel: &Novel<'_>) -> EffectiveStats {
-    let n = (arena.stats().n as i64 + novel.n()).max(1) as f64;
-    let sum_dl = (arena.stats().sum_dl as i64 + novel.sum_dl()).max(1) as f64;
+    let n = (arena.facts() + novel.n()).max(1) as f64;
+    let sum_dl = (arena.words() + novel.sum_dl()).max(1) as f64;
     EffectiveStats {
         n,
         avgdl: sum_dl / n,
@@ -164,14 +164,9 @@ fn compute_effective_stats(arena: &FulltextArena, novel: &Novel<'_>) -> Effectiv
 }
 
 /// The facts that hold a query term, the arena's and novelty's.
-fn effective_df(term: &str, arena: &FulltextArena, novel: &Novel<'_>, n_prime: f64) -> f64 {
-    let arena_df = arena
-        .term_id(term)
-        .map(|tid| arena.stats().df[tid as usize] as i64)
-        .unwrap_or(0);
-
+fn effective_df(term: &str, indexed: i64, novel: &Novel<'_>, n_prime: f64) -> f64 {
     // Clamp to [0, N']
-    let df = (arena_df + novel.df(term)).max(0) as f64;
+    let df = (indexed + novel.df(term)).max(0) as f64;
     df.min(n_prime)
 }
 
@@ -223,7 +218,7 @@ fn query_stems(
     arena: &FulltextArena,
     novel: &Novel<'_>,
     query_text: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let (words, prefixes) = words_and_prefixes(query_text);
     let mut stems = analyze_and_dedup_query_with(analyzer, &words);
     for prefix in prefixes {
@@ -235,33 +230,29 @@ fn query_stems(
                 .into_iter()
                 .filter(|f| *f != prefix),
         );
-        let mut terms: Vec<(i64, &str)> = Vec::new();
+        let mut terms: HashMap<String, i64> = HashMap::new();
         for form in &forms {
-            terms.extend(
-                arena
-                    .terms_with_prefix(form)
-                    .map(|id| (arena.stats().df[id as usize] as i64, arena.term(id))),
-            );
-            terms.extend(
-                novel
-                    .with_prefix(form)
-                    .into_iter()
-                    .filter(|(t, df)| *df > 0 && arena.term_id(t).is_none())
-                    .map(|(t, df)| (df, t)),
-            );
+            terms.extend(arena.with_prefix(form).map_err(unread)?);
         }
-        terms.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-        terms.dedup_by(|a, b| a.1 == b.1);
-        stems.extend(
-            terms
-                .into_iter()
-                .take(PREFIX_TERMS)
-                .map(|(_, t)| t.to_string()),
-        );
+        for form in &forms {
+            for (term, df) in novel.with_prefix(form) {
+                if df > 0 && !terms.contains_key(term) {
+                    terms.insert(term.to_string(), df);
+                }
+            }
+        }
+        let mut terms: Vec<(String, i64)> = terms.into_iter().collect();
+        terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        stems.extend(terms.into_iter().take(PREFIX_TERMS).map(|(t, _)| t));
     }
     stems.sort();
     stems.dedup();
-    stems
+    Ok(stems)
+}
+
+/// A read of an arena that failed.
+fn unread(e: std::io::Error) -> crate::error::QueryError {
+    crate::error::QueryError::from_io("full-text index", e)
 }
 
 // =============================================================================
@@ -272,8 +263,8 @@ fn query_stems(
 pub(crate) struct PreparedTerm {
     /// The analyzed stem — used to probe novelty-doc term freqs.
     pub(crate) stem: String,
-    /// Arena term id, if the stem is indexed — used to probe DocBoW.
-    pub(crate) arena_term_id: Option<u32>,
+    /// The arena's postings of the stem: none if it is not indexed.
+    pub(crate) indexed: Term,
     /// Effective-IDF weight: `ln((N' - df' + 0.5) / (df' + 0.5) + 1)`,
     /// where `N'`/`df'` are arena stats merged with what novelty changes.
     pub(crate) idf: f64,
@@ -282,10 +273,10 @@ pub(crate) struct PreparedTerm {
 /// Query-invariant scoring state for one `(arena bucket, query string)` pair.
 ///
 /// `eval_fulltext` runs once per bound row; everything here — bucket
-/// analyzer choice, query tokenize+stem, per-term arena term ids, IDF
+/// analyzer choice, query tokenize+stem, per-term arena postings, IDF
 /// weights, effective corpus stats — depends only on the bucket and the
 /// query string. Computed once and cached (`PREPARED_CACHE`), so scoring a
-/// row reduces to a `doc_bow` probe plus one binary search per query term.
+/// row reduces to a probe of each query term's postings.
 pub(crate) struct PreparedFulltextQuery {
     /// Bucket language — needed again only on the fallback path where an
     /// unindexed document's text must be analyzed per row.
@@ -308,48 +299,48 @@ impl PreparedFulltextQuery {
         novel: &Novel<'_>,
         language: Language,
         stems: Vec<String>,
-    ) -> Self {
+    ) -> Result<Self> {
         let stats = compute_effective_stats(arena, novel);
         let terms = stems
             .into_iter()
             .map(|stem| {
-                let df = effective_df(&stem, arena, novel, stats.n);
+                let indexed = arena.term(&stem).map_err(unread)?;
+                let df = effective_df(&stem, indexed.df, novel, stats.n);
                 let idf = ((stats.n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                PreparedTerm {
-                    arena_term_id: arena.term_id(&stem),
-                    idf,
-                    stem,
-                }
+                Ok(PreparedTerm { stem, indexed, idf })
             })
-            .collect();
-        Self {
+            .collect::<Result<_>>()?;
+        Ok(Self {
             language,
             terms,
             avgdl: stats.avgdl,
-        }
+        })
     }
 
     /// BM25 TF-saturation component for one term occurrence count.
     #[inline]
     fn tf_norm(&self, tf: f64, dl: f64) -> f64 {
-        (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / self.avgdl))
+        tf_norm(tf, dl, self.avgdl)
     }
 
-    /// Score an indexed doc from its arena BoW — no text analysis, no
-    /// string hashing: one `u32` binary search per query term.
-    pub(crate) fn score_indexed(&self, doc_bow: DocBoW<'_>) -> f64 {
-        let dl = doc_bow.doc_len as f64;
-        let mut score = 0.0;
+    /// Score the text `string_id` from the arena's postings, with no text
+    /// analysis. None if no index has read it.
+    pub(crate) fn score_indexed(
+        &self,
+        arena: &FulltextArena,
+        string_id: u32,
+    ) -> Result<Option<f64>> {
+        let mut score = None;
         for term in &self.terms {
-            let tf = term
-                .arena_term_id
-                .and_then(|tid| doc_bow.tf(tid))
-                .map_or(0.0, f64::from);
-            if tf > 0.0 {
-                score += term.idf * self.tf_norm(tf, dl);
+            if let Some(p) = term.indexed.posting(string_id).map_err(unread)? {
+                let part = term.idf * self.tf_norm(p.tf.into(), p.len.into());
+                score = Some(score.unwrap_or(0.0) + part);
             }
         }
-        score
+        if score.is_none() && arena.holds(string_id).map_err(unread)? {
+            score = Some(0.0);
+        }
+        Ok(score)
     }
 
     /// Score an unindexed text from its words' postings, each with the place
@@ -382,7 +373,7 @@ impl PreparedFulltextQuery {
 }
 
 /// Cache key for prepared per-query scoring state: the read state names the
-/// arena whose term ids it holds and the novelty baked into its IDF weights.
+/// arena whose postings it holds and the novelty baked into its IDF weights.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PreparedKey {
     state: fluree_db_core::ReadState,
@@ -515,16 +506,15 @@ fn prepare_bucket(
     };
     let novel = words.or(read.as_deref()).map(|w| w.of_arena(bucket_tag));
     let novel = novel.unwrap_or_default();
-    let stems = query_stems(Analyzer::shared(language), arena, &novel, query_str);
-    Ok(Arc::new(PreparedFulltextQuery::compute(
-        arena, &novel, language, stems,
-    )))
+    let stems = query_stems(Analyzer::shared(language), arena, &novel, query_str)?;
+    let prepared = PreparedFulltextQuery::compute(arena, &novel, language, stems)?;
+    Ok(Arc::new(prepared))
 }
 
 /// The arena of a configured property no index has held a value of in a
 /// language: none of its words, so its values score from novelty's alone.
 pub(crate) fn empty_arena() -> &'static FulltextArena {
-    static EMPTY: Lazy<FulltextArena> = Lazy::new(FulltextArena::new);
+    static EMPTY: Lazy<FulltextArena> = Lazy::new(FulltextArena::default);
     &EMPTY
 }
 
@@ -619,7 +609,7 @@ pub fn eval_fulltext<R: RowAccess>(
             let is_fulltext_dt = *dt_id == DatatypeDictId::FULL_TEXT.as_u16();
 
             // Arena-based unified BM25 scoring.
-            // Guard on LEX_ID: the arena maps string_id → BoW.
+            // Guard on LEX_ID: the arena is by string_id.
             if ObjKind::from_u8(*o_kind) == ObjKind::LEX_ID {
                 if let Some(ctx) = ctx {
                     let g_id = ctx.binary_g_id;
@@ -654,9 +644,8 @@ pub fn eval_fulltext<R: RowAccess>(
                             return Ok(Some(ComparableValue::Double(0.0)));
                         }
 
-                        if let Some(bow) = arena.doc_bow(*o_key as u32) {
-                            // Indexed doc: score directly from arena BoW
-                            return Ok(Some(ComparableValue::Double(prepared.score_indexed(bow))));
+                        if let Some(score) = prepared.score_indexed(arena, *o_key as u32)? {
+                            return Ok(Some(ComparableValue::Double(score)));
                         }
 
                         // Doc not in arena (novelty doc appearing as EncodedLit — rare).
@@ -785,16 +774,15 @@ pub fn eval_fulltext<R: RowAccess>(
 
                     // Indexed fast path: a materialized row usually carries a
                     // value that IS in the arena — resolve its string_id and
-                    // score from the precomputed BoW instead of re-analyzing
+                    // score from the arena's postings instead of re-analyzing
                     // the document text per row.
-                    if let Some(bow) = ctx
-                        .binary_store()
-                        .and_then(|store| {
-                            resolve_string_id(store, ctx.dict_novelty().map(Arc::as_ref), text)
-                        })
-                        .and_then(|string_id| arena.doc_bow(string_id))
-                    {
-                        return Ok(Some(ComparableValue::Double(prepared.score_indexed(bow))));
+                    let string_id = ctx.binary_store().and_then(|store| {
+                        resolve_string_id(store, ctx.dict_novelty().map(Arc::as_ref), text)
+                    });
+                    if let Some(string_id) = string_id {
+                        if let Some(score) = prepared.score_indexed(arena, string_id)? {
+                            return Ok(Some(ComparableValue::Double(score)));
+                        }
                     }
 
                     // Genuinely unindexed value (novelty doc): analyze and
@@ -920,50 +908,25 @@ mod tests {
     /// Prepared English-bucket scoring state for `query` against `arena`.
     fn prepare(arena: &FulltextArena, novel: &Novel<'_>, query: &str) -> PreparedFulltextQuery {
         let stems = analyze_and_dedup_query_with(Analyzer::shared(Language::English), query);
-        PreparedFulltextQuery::compute(arena, novel, Language::English, stems)
+        PreparedFulltextQuery::compute(arena, novel, Language::English, stems).unwrap()
     }
 
-    /// Helper to build a FulltextArena from text strings (analyze + insert).
-    ///
-    /// Uses two-pass approach to avoid term_id shifting:
-    /// 1. Collect all unique terms from all documents
-    /// 2. Build BoWs with stable term_ids
+    /// An arena of these texts.
     fn build_test_arena(docs: &[(u32, &str)]) -> FulltextArena {
+        use fluree_db_binary_index::arena::segment::{Segment, SegmentBuilder};
         let analyzer = Analyzer::shared(Language::English);
-        let mut arena = FulltextArena::new();
-
-        // Pass 1: collect all unique terms across all documents
-        let mut all_terms = std::collections::BTreeSet::new();
-        let per_doc: Vec<_> = docs
-            .iter()
-            .map(|&(string_id, text)| {
-                let term_freqs = analyzer.analyze_to_term_freqs(text);
-                for term in term_freqs.keys() {
-                    all_terms.insert(term.clone());
-                }
-                (string_id, term_freqs)
-            })
-            .collect();
-
-        // Insert all terms in sorted order (stable IDs)
-        for term in &all_terms {
-            arena.get_or_insert_term(term);
+        let mut segment = SegmentBuilder::default();
+        for (string_id, text) in docs {
+            segment.add(*string_id, 1, &analyzer.analyze_to_term_freqs(text));
         }
+        let bytes = segment.finish();
+        let kind = fluree_db_core::ContentKind::IndexLeaf;
+        let cid = fluree_db_core::ContentId::new(kind, &bytes);
+        FulltextArena::new(vec![(cid, Arc::new(Segment::held(bytes).unwrap()))])
+    }
 
-        // Pass 2: build BoWs using stable term_ids
-        for (string_id, term_freqs) in per_doc {
-            let mut bow: Vec<(u32, u16)> = term_freqs
-                .iter()
-                .map(|(term, &tf)| {
-                    let tid = arena.term_id(term).unwrap();
-                    (tid, tf as u16)
-                })
-                .collect();
-            bow.sort_by_key(|(tid, _)| *tid);
-            arena.inc_string(string_id, &bow);
-        }
-        arena.finalize_stats();
-        arena
+    fn indexed(prepared: &PreparedFulltextQuery, arena: &FulltextArena, id: u32) -> f64 {
+        prepared.score_indexed(arena, id).unwrap().expect("indexed")
     }
 
     #[test]
@@ -977,13 +940,10 @@ mod tests {
         let prepared = prepare(&arena, &Novel::default(), "cargo");
 
         // Indexed scoring with no delta
-        let bow_10 = arena.doc_bow(10).unwrap();
-        let bow_20 = arena.doc_bow(20).unwrap();
-        let bow_30 = arena.doc_bow(30).unwrap();
-
-        let score_10 = prepared.score_indexed(bow_10);
-        let score_20 = prepared.score_indexed(bow_20);
-        let score_30 = prepared.score_indexed(bow_30);
+        let score_10 = indexed(&prepared, &arena, 10);
+        let score_20 = indexed(&prepared, &arena, 20);
+        let score_30 = indexed(&prepared, &arena, 30);
+        assert!(prepared.score_indexed(&arena, 40).unwrap().is_none());
 
         assert!(score_10 > 0.0, "Doc with 'cargo' should score > 0");
         assert!(score_20 > 0.0, "Doc with 'cargo' should score > 0");
@@ -997,33 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unified_scoring_no_delta_matches_pure_arena() {
-        let arena = build_test_arena(&[
-            (10, "cargo nextest runner"),
-            (20, "database performance tuning"),
-        ]);
-
-        let prepared = prepare(&arena, &Novel::default(), "cargo runner");
-
-        // Score with unified (no delta) should produce same result as arena.score_bm25
-        let bow = arena.doc_bow(10).unwrap();
-        let unified_score = prepared.score_indexed(bow);
-
-        // Compare with arena's own scoring
-        let arena_term_ids: Vec<u32> = prepared
-            .terms
-            .iter()
-            .filter_map(|t| t.arena_term_id)
-            .collect();
-        let arena_score = arena.score_bm25(10, &arena_term_ids);
-
-        assert!(
-            (unified_score - arena_score).abs() < 1e-10,
-            "Unified scoring (no delta) should match arena.score_bm25: {unified_score} vs {arena_score}"
-        );
-    }
-
-    #[test]
     fn test_unified_scoring_with_delta() {
         let arena = build_test_arena(&[
             (10, "cargo nextest runner"),
@@ -1033,9 +966,9 @@ mod tests {
         // Create a delta simulating one novelty assertion with "cargo" in it
         let delta = Words::of_texts(&[(30, 1, "cargo ship sails")]);
 
-        let bow = arena.doc_bow(10).unwrap();
-        let score_no_delta = prepare(&arena, &Novel::default(), "cargo").score_indexed(bow);
-        let score_with_delta = prepare(&arena, &Novel(vec![&delta]), "cargo").score_indexed(bow);
+        let score_no_delta = indexed(&prepare(&arena, &Novel::default(), "cargo"), &arena, 10);
+        let with_delta = prepare(&arena, &Novel(vec![&delta]), "cargo");
+        let score_with_delta = indexed(&with_delta, &arena, 10);
 
         // With an extra doc containing "cargo", the IDF of "cargo" should decrease
         // (it's now present in more documents), so the score should be lower
@@ -1059,7 +992,7 @@ mod tests {
             Analyzer::shared(Language::English).analyze_to_term_freqs("cargo nextest runner");
         let doc_len = doc_term_freqs.values().sum::<u32>();
 
-        let indexed_score = prepared.score_indexed(arena.doc_bow(10).unwrap());
+        let indexed_score = indexed(&prepared, &arena, 10);
         let novelty_score = prepared.score_novelty_doc(&doc_term_freqs, doc_len);
 
         assert!(
@@ -1076,7 +1009,7 @@ mod tests {
         let delta = Words::of_texts(&[(10, -100, "cargo")]);
 
         let stats = compute_effective_stats(&arena, &Novel(vec![&delta]));
-        let df = effective_df("cargo", &arena, &Novel(vec![&delta]), stats.n);
+        let df = effective_df("cargo", 1, &Novel(vec![&delta]), stats.n);
 
         // df should be clamped to [0, N']
         assert!(df >= 0.0, "df should be >= 0, got {df}");

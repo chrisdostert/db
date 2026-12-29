@@ -1062,7 +1062,7 @@ pub struct ContextConfig<'a, 'b> {
     pub binary_g_id: GraphId,
     /// Dictionary novelty layer for binary scan subject/string lookups.
     pub dict_novelty: Option<Arc<DictNovelty>>,
-    /// Fulltext BoW arenas for `fulltext()` BM25 scoring.
+    /// Fulltext arenas for `fulltext()` BM25 scoring.
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
     /// each property.
     pub fulltext_providers: Option<&'a FulltextProviders>,

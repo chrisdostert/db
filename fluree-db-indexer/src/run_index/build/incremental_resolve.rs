@@ -206,7 +206,7 @@ pub struct IncrementalNovelty {
     pub base_vector_counts: HashMap<(fluree_db_core::GraphId, u32), u32>,
     /// Base numbig arena counts per (g_id, p_id).
     pub base_numbig_counts: HashMap<(fluree_db_core::GraphId, u32), usize>,
-    /// String text bytes for fulltext assertion entries.
+    /// String text bytes for fulltext entries.
     pub fulltext_string_bytes: HashMap<u32, Vec<u8>>,
     /// Triple terms first interned by this window as `(p_id, seq, key bytes)`,
     /// ascending by `(p_id, seq)`; their handles continue above the base
@@ -756,10 +756,8 @@ pub async fn resolve_incremental_commits_v6(
                         continue;
                     }
                 };
-                if entry.is_assert {
-                    if let Some(bytes) = chunk_forward.get(local_id) {
-                        map.entry(global_id).or_insert_with(|| bytes.clone());
-                    }
+                if let Some(bytes) = chunk_forward.get(local_id) {
+                    map.entry(global_id).or_insert_with(|| bytes.clone());
                 }
                 entry.string_id = global_id;
             }

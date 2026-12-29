@@ -28,6 +28,8 @@ use fluree_db_core::{GraphId, NO_ARENA_GRAPH};
 use fluree_vocab::{geo_names, jsonld_names, namespaces, rdf_names, xsd_names};
 use parking_lot::RwLock;
 
+use crate::arena::fulltext::FulltextArena;
+use crate::arena::segment::Segment;
 use crate::dict::forward_pack::{KIND_STRING_FWD, KIND_SUBJECT_FWD};
 use crate::dict::global_dict::{LanguageTagDict, PredicateDict};
 use crate::dict::pack_reader::ForwardPackReader;
@@ -330,7 +332,7 @@ struct GraphIndex {
     /// Fulltext arenas keyed by `(p_id, lang_id)` — one arena per language
     /// on each property. `@fulltext`-datatype and configured-English content
     /// both resolve to the dict-assigned id for `"en"` and share a bucket.
-    fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
+    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
 }
 
 impl GraphIndex {
@@ -365,7 +367,7 @@ impl GraphIndex {
 static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A store error as the `io::Error` the sync read path speaks.
-fn storage_io_error(e: fluree_db_core::Error) -> io::Error {
+pub(crate) fn storage_io_error(e: fluree_db_core::Error) -> io::Error {
     match e {
         fluree_db_core::Error::NotFound(msg) => io::Error::new(io::ErrorKind::NotFound, msg),
         other => io::Error::other(other.to_string()),
@@ -709,9 +711,13 @@ impl BinaryIndexStore {
         let phase = Instant::now();
 
         // ── Per-graph specialty arenas ───────────────────────────────
-        let mut per_graph_arenas =
-            load_per_graph_arenas(Arc::clone(&cs), &root.graph_arenas, leaflet_cache.as_ref())
-                .await?;
+        let mut per_graph_arenas = load_per_graph_arenas(
+            Arc::clone(&cs),
+            &root.graph_arenas,
+            leaflet_cache.as_ref(),
+            prev,
+        )
+        .await?;
 
         let arenas_us = phase.elapsed().as_micros() as u64;
         let phase = Instant::now();
@@ -3906,12 +3912,10 @@ impl BinaryIndexStore {
     ///
     /// Returns a map keyed by `(g_id, p_id, lang_id)` triple, matching the
     /// `ContextConfig::fulltext_providers` expected type. Each arena is a
-    /// language-specific BoW bucket — `@fulltext`-datatype and configured
+    /// language's bucket — `@fulltext`-datatype and configured
     /// English content share the same bucket under `"en"`'s dict-assigned
     /// lang_id.
-    pub fn fulltext_provider_map(
-        &self,
-    ) -> HashMap<(GraphId, u32, u16), Arc<crate::arena::fulltext::FulltextArena>> {
+    pub fn fulltext_provider_map(&self) -> HashMap<(GraphId, u32, u16), Arc<FulltextArena>> {
         let mut map = HashMap::new();
         for (g_id, gi) in &self.graph_indexes {
             for (&(p_id, lang_id), arena) in &gi.fulltext {
@@ -3928,7 +3932,7 @@ impl BinaryIndexStore {
         g_id: GraphId,
         p_id: u32,
         lang_id: u16,
-    ) -> Option<&Arc<crate::arena::fulltext::FulltextArena>> {
+    ) -> Option<&Arc<FulltextArena>> {
         self.graph_indexes
             .get(&g_id)?
             .fulltext
@@ -5473,10 +5477,10 @@ struct LoadedArenas {
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
     /// Keyed by `(p_id, lang_id)` — one bucket per language on each property.
-    fulltext: HashMap<(u32, u16), Arc<crate::arena::fulltext::FulltextArena>>,
+    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
 }
 
-/// Full-text arenas fetched at once by a load.
+/// Full-text segments opened at once by a load.
 const FULLTEXT_FETCH_WIDTH: usize = 64;
 
 /// Load per-graph specialty arenas from GraphArenaRefs.
@@ -5484,8 +5488,15 @@ async fn load_per_graph_arenas(
     cs: Arc<dyn ContentStore>,
     graph_arenas: &[crate::format::wire_helpers::GraphArenaRefs],
     leaflet_cache: Option<&Arc<LeafletCache>>,
+    prev: Option<&BinaryIndexStore>,
 ) -> io::Result<HashMap<GraphId, LoadedArenas>> {
     let mut result = HashMap::new();
+    // What reads its pages on demand keeps them here.
+    let pages = || {
+        leaflet_cache
+            .cloned()
+            .unwrap_or_else(|| Arc::new(LeafletCache::with_max_mb(64)))
+    };
 
     for ga in graph_arenas {
         let mut numbig = HashMap::new();
@@ -5554,39 +5565,53 @@ async fn load_per_graph_arenas(
 
             // LazyVectorArena needs a LeafletCache for shard caching and
             // an optional ContentStore for remote shard fetching.
-            let shard_cache = leaflet_cache
-                .cloned()
-                .unwrap_or_else(|| Arc::new(LeafletCache::with_max_mb(64)));
             let arena = crate::arena::vector::LazyVectorArena::new(
                 manifest,
                 shard_sources,
-                shard_cache,
+                pages(),
                 Some(Arc::clone(&cs)),
             );
             vectors.insert(entry.p_id, arena);
         }
 
-        // One arena per property and language: a ledger of text in many
-        // languages has hundreds, each small, so they are fetched at once.
+        // An arena per property and language, each of segments: a ledger of
+        // text in many languages has hundreds, so they are opened at once,
+        // and those the previous store has open are carried over.
         let fulltext = {
             use futures::stream::{StreamExt, TryStreamExt};
-            let fetches: Vec<_> = ga
+            let held = prev.and_then(|p| p.graph_indexes.get(&ga.g_id));
+            let pages = pages();
+            let opened: Vec<_> = ga
                 .fulltext
                 .iter()
-                .map(|ft_ref| {
-                    let cs = Arc::clone(&cs);
-                    let (key, cid) = ((ft_ref.p_id, ft_ref.lang_id), ft_ref.arena_cid.clone());
+                .map(|of| {
+                    let key = (of.p_id, of.lang_id);
+                    let held = held
+                        .and_then(|gi| gi.fulltext.get(&key))
+                        .and_then(|arena| {
+                            arena.segments().iter().find(|(c, _)| *c == of.segment_cid)
+                        })
+                        .map(|(_, segment)| Arc::clone(segment));
+                    let (cs, cid, pages) = (cs.clone(), of.segment_cid.clone(), pages.clone());
                     async move {
-                        let bytes = cs.get(&cid).await.map_err(storage_io_error)?;
-                        let arena = crate::arena::fulltext::FulltextArena::decode(&bytes)?;
-                        Ok::<_, io::Error>((key, Arc::new(arena)))
+                        let segment = match held {
+                            Some(segment) => segment,
+                            None => Arc::new(Segment::open(cs, &cid, pages).await?),
+                        };
+                        Ok::<_, io::Error>((key, (cid, segment)))
                     }
                 })
                 .collect();
-            futures::stream::iter(fetches)
-                .buffer_unordered(FULLTEXT_FETCH_WIDTH)
-                .try_collect::<HashMap<_, _>>()
-                .await?
+            let opened: Vec<_> = futures::stream::iter(opened)
+                .buffered(FULLTEXT_FETCH_WIDTH)
+                .try_collect()
+                .await?;
+            let mut arenas: HashMap<_, Vec<_>> = HashMap::new();
+            for (key, segment) in opened {
+                arenas.entry(key).or_default().push(segment);
+            }
+            let arena = |(key, segments)| (key, Arc::new(FulltextArena::new(segments)));
+            arenas.into_iter().map(arena).collect()
         };
 
         result.insert(
@@ -5611,12 +5636,12 @@ async fn load_per_graph_arenas(
 /// Bridges async `ContentStore::get_range()` to the synchronous cursor world
 /// using the same thread-spawn + `Handle::block_on()` pattern proven in
 /// `BinaryIndexStore::get_leaf_bytes_sync()`.
-struct ContentStoreRangeFetcher {
+pub(crate) struct ContentStoreRangeFetcher {
     cs: Arc<dyn ContentStore>,
 }
 
 impl ContentStoreRangeFetcher {
-    fn new(cs: Arc<dyn ContentStore>) -> Self {
+    pub(crate) fn new(cs: Arc<dyn ContentStore>) -> Self {
         Self { cs }
     }
 }
@@ -6715,7 +6740,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// Holds every whole-object GET open for `delay`, so concurrent
+        /// Holds every read open for `delay`, so concurrent
         /// readers overlap.
         fn with_get_delay(delay: Duration) -> Self {
             Self {
@@ -6776,6 +6801,9 @@ pub(crate) mod tests {
             range: std::ops::Range<u64>,
         ) -> fluree_db_core::Result<Vec<u8>> {
             self.range_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            if !self.get_delay.is_zero() {
+                tokio::time::sleep(self.get_delay).await;
+            }
             self.inner.get_range(id, range).await
         }
 
@@ -6794,18 +6822,17 @@ pub(crate) mod tests {
         let store = CountingContentStore::with_get_delay(delay);
         let mut fulltext = Vec::new();
         for lang_id in 0..ARENAS {
-            let mut arena = crate::arena::fulltext::FulltextArena::new();
-            let term = arena.get_or_insert_term(&format!("term{lang_id}"));
-            arena.inc_string(u32::from(lang_id), &[(term, 1)]);
-            arena.finalize_stats();
-            let arena_cid = store
-                .put(ContentKind::IndexLeaf, &arena.encode())
+            let mut segment = crate::arena::segment::SegmentBuilder::default();
+            let words = HashMap::from([(format!("term{lang_id}"), 1)]);
+            segment.add(u32::from(lang_id), 1, &words);
+            let segment_cid = store
+                .put(ContentKind::IndexLeaf, &segment.finish())
                 .await
                 .unwrap();
             fulltext.push(FulltextArenaRef {
                 p_id: 7,
                 lang_id,
-                arena_cid,
+                segment_cid,
             });
         }
         let refs = GraphArenaRefs {
@@ -6815,20 +6842,18 @@ pub(crate) mod tests {
             fulltext,
         };
         let started = Instant::now();
-        let loaded = load_per_graph_arenas(Arc::new(store.clone()), &[refs], None)
+        let loaded = load_per_graph_arenas(Arc::new(store.clone()), &[refs], None, None)
             .await
             .unwrap();
         let took = started.elapsed();
-        assert_eq!(store.get_calls(), usize::from(ARENAS));
+        assert_eq!(store.range_calls(), usize::from(ARENAS));
         let arenas = &loaded[&0].fulltext;
         assert_eq!(arenas.len(), usize::from(ARENAS));
         for lang_id in 0..ARENAS {
             let arena = &arenas[&(7, lang_id)];
-            assert_eq!(arena.doc_count(), 1);
-            assert!(
-                arena.term_id(&format!("term{lang_id}")).is_some(),
-                "each under its own language"
-            );
+            assert_eq!(arena.facts(), 1);
+            let term = arena.term(&format!("term{lang_id}")).unwrap();
+            assert_eq!(term.df, 1, "each under its own language");
         }
         assert!(took < delay * u32::from(ARENAS) / 4, "one by one: {took:?}");
     }

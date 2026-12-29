@@ -273,7 +273,7 @@ pub type SubjectIriCache = Arc<Mutex<FxHashMap<(u64, u64), Arc<str>>>>;
 /// ([`OverlayOpsCache`](crate::fast_path_common::OverlayOpsCache)).
 pub type SharedOverlayOpsCache = Arc<crate::fast_path_common::OverlayOpsCache>;
 
-/// Map from `(graph_id, predicate_id, lang_id)` to fulltext BoW arenas used
+/// Map from `(graph_id, predicate_id, lang_id)` to fulltext arenas used
 /// by `fulltext()` BM25 scoring.
 pub type FulltextProviders = HashMap<(GraphId, u32, u16), Arc<FulltextArena>>;
 
@@ -493,7 +493,7 @@ pub struct ExecutionContext<'a> {
     pub binary_g_id: GraphId,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
-    /// Optional fulltext BoW arenas for `fulltext()` function BM25 scoring.
+    /// Optional fulltext arenas for `fulltext()` function BM25 scoring.
     ///
     /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
     /// each property. `@fulltext`-datatype and configured-English content
@@ -1224,7 +1224,7 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
-    /// Attach fulltext BoW arenas to this context (for `fulltext()` BM25 scoring).
+    /// Attach fulltext arenas to this context (for `fulltext()` BM25 scoring).
     pub fn with_fulltext_providers(mut self, providers: &'a FulltextProviders) -> Self {
         self.fulltext_providers = Some(providers);
         self

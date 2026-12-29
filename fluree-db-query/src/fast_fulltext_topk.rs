@@ -13,15 +13,14 @@
 //!
 //! — each predicate's arena in each language searched, or in every one it
 //! holds when no filter names them (a row scores in its
-//! own language's arena, as row by row) from its postings ([`Postings::top_k`]: Block-Max
+//! own language's arena, as row by row) from its postings ([`FulltextArena::top_k`]: Block-Max
 //! WAND) rather than scoring every row: the strings that can rank, best first
 //! across every arena, and the rows that hold them, by an exact POST range
 //! per string, until the page is full. What novelty holds
 //! is reconciled as the string-prefix count reconciles it: a base row any
 //! novelty op touches is replaced by the op's final state, and each string
 //! novelty asserts that holds a word of the query ([`crate::novel_words`]) is
-//! scored as row-by-row scoring scores it (indexed from
-//! its bag of words, else from its postings), a predicate or a language only
+//! scored as row-by-row scoring scores it, a predicate or a language only
 //! novelty holds too, from novelty alone. Scores are those `fulltext()`
 //! gives a row: the same prepared query (its terms, prefixes and IDF
 //! weights), summed in the same order. Ties go to the lower subject id, but at
@@ -31,13 +30,13 @@
 //! positive threshold (rows scoring 0 would then be answers), policy, several
 //! ledgers or time travel, and a string of a datatype only novelty holds.
 //!
-//! [`Postings::top_k`]: fluree_db_binary_index::arena::postings::Postings::top_k
+//! [`FulltextArena::top_k`]: fluree_db_binary_index::FulltextArena::top_k
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use fluree_db_binary_index::arena::postings::QueryTerm;
+use fluree_db_binary_index::arena::fulltext::QueryTerm;
 use fluree_db_binary_index::read::types::OverlayOp;
 use fluree_db_binary_index::{BinaryIndexStore, FulltextArena};
 use fluree_db_core::o_type::OType;
@@ -339,7 +338,7 @@ fn search(
             bucket.score_novelty(ctx, store, spec, &words, prepared.as_ref(), &mut found)?;
             if let (Some(p_id), Some((Some(arena), prepared))) = (p_id, prepared) {
                 let ops = Arc::clone(ops);
-                arenas.push(Searched::open(arena, prepared, p_id, bucket, ops, need));
+                arenas.push(Searched::open(arena, prepared, p_id, bucket, ops, need)?);
             }
         }
     }
@@ -360,7 +359,7 @@ fn search(
         bail_if_cancelled(&ctx.cancellation)?;
         let mut next: Option<(usize, u32, f64)> = None;
         for (i, arena) in arenas.iter_mut().enumerate() {
-            if let Some((string_id, score)) = arena.peek(spec) {
+            if let Some((string_id, score)) = arena.peek(spec)? {
                 if next.is_none_or(|(_, _, s)| score > s) {
                     next = Some((i, string_id, score));
                 }
@@ -598,7 +597,7 @@ impl Bucket {
                     }));
                 }
             };
-            let Some((arena, prepared)) = scorer else {
+            let Some((_, prepared)) = scorer else {
                 // Each `@fulltext` value by itself.
                 if *o_type == OType::FULLTEXT.as_u16() {
                     for rows in of_type.chunk_by(|a, b| a.o_key == b.o_key) {
@@ -627,11 +626,10 @@ impl Bucket {
                 if !rows.iter().any(|op| op.op) {
                     continue;
                 }
-                let score = match arena.and_then(|arena| arena.doc_bow(string_id)) {
-                    Some(bow) => prepared.score_indexed(bow),
-                    None => prepared.score_postings(text.iter().map(|(_, at, p)| (*at, p))),
-                };
-                keep(rows, score);
+                keep(
+                    rows,
+                    prepared.score_postings(text.iter().map(|(_, at, p)| (*at, p))),
+                );
             }
         }
         Ok(())
@@ -660,7 +658,6 @@ impl Ord for Score {
 struct Searched<'a> {
     arena: &'a FulltextArena,
     prepared: Arc<PreparedFulltextQuery>,
-    terms: Vec<QueryTerm>,
     p_id: u32,
     kinds: Vec<(u16, Arc<str>)>,
     /// What novelty wrote: the final state of each fact it touched replaces
@@ -683,21 +680,10 @@ impl<'a> Searched<'a> {
         bucket: Bucket,
         ops: SharedOverlayOps,
         need: usize,
-    ) -> Self {
-        let terms = prepared
-            .terms
-            .iter()
-            .filter_map(|t| {
-                Some(QueryTerm {
-                    term_id: t.arena_term_id?,
-                    idf: t.idf,
-                })
-            })
-            .collect();
+    ) -> Result<Self> {
         let mut searched = Self {
             arena,
             prepared,
-            terms,
             p_id,
             kinds: bucket.kinds,
             ops,
@@ -705,28 +691,34 @@ impl<'a> Searched<'a> {
             asked: 0,
             at: 0,
         };
-        searched.widen(need.max(16));
-        searched
+        searched.widen(need.max(16))?;
+        Ok(searched)
     }
 
     /// Read the `asked` best strings of the postings.
-    fn widen(&mut self, asked: usize) {
+    fn widen(&mut self, asked: usize) -> Result<()> {
         self.asked = asked;
+        let terms = self.prepared.terms.iter().map(|t| QueryTerm {
+            term: &t.indexed,
+            idf: t.idf,
+        });
+        let terms: Vec<_> = terms.collect();
         self.top = self
             .arena
-            .postings()
-            .top_k(&self.terms, self.prepared.avgdl, asked);
+            .top_k(&terms, self.prepared.avgdl, asked)
+            .map_err(|e| crate::error::QueryError::from_io("full-text index", e))?;
+        Ok(())
     }
 
     /// The next string and its score, if it passes the query's threshold.
-    fn peek(&mut self, spec: &FulltextTopKSpec) -> Option<(u32, f64)> {
+    fn peek(&mut self, spec: &FulltextTopKSpec) -> Result<Option<(u32, f64)>> {
         while self.at >= self.top.len() {
             if self.top.len() < self.asked {
-                return None;
+                return Ok(None);
             }
-            self.widen(self.asked.saturating_mul(4));
+            self.widen(self.asked.saturating_mul(4))?;
         }
-        Some(self.top[self.at]).filter(|(_, score)| spec.passes(*score))
+        Ok(Some(self.top[self.at]).filter(|(_, score)| spec.passes(*score)))
     }
 
     /// The indexed rows that hold string `string_id`, but those novelty

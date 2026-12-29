@@ -159,7 +159,7 @@ impl OType {
     pub const RDF_JSON: Self = Self(0x8008);
     /// `@vector` (embedding) — `o_key` is a vector arena handle (per-predicate shard).
     pub const VECTOR: Self = Self(0x8009);
-    /// `@fulltext` — `o_key` is a string dictionary ID (+ BM25 BoW index).
+    /// `@fulltext` — `o_key` is a string dictionary ID (+ BM25 index).
     pub const FULLTEXT: Self = Self(0x800A);
     /// A NumBig arena value typed by its decoded value, the only NumBig
     /// o_type of a `main` (v2) root: an integer reads as `xsd:integer` and a

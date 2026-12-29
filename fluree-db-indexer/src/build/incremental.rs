@@ -2544,108 +2544,48 @@ pub(crate) async fn index_novelty(
                     let language = Language::from_bcp47(&lang_tag);
                     let analyzer = Analyzer::for_language(language);
 
-                    let ga_ref = arenas_by_gid.get(&g_id);
-                    let existing_ref = ga_ref.and_then(|a| {
-                        a.fulltext
-                            .iter()
-                            .find(|f| f.p_id == p_id && f.lang_id == lang_id)
-                    });
-
-                    // Fetch + decode the prior arena for this bucket. Any
-                    // failure here MUST propagate — silently "starting fresh"
-                    // would drop every previously-indexed doc in the bucket,
-                    // leaving the on-disk arena reflecting only the novelty
-                    // window. The incremental pipeline's error-handling
-                    // contract covers this: `build_index_for_ledger` falls
-                    // back to a full rebuild on incremental failure, which is
-                    // the correct recovery for a bad prior-arena blob.
-                    let prior_arena = if let Some(ft_ref) = existing_ref {
-                        let blob = fetch_cached_index_bytes(
-                            content_store.as_ref(),
-                            &ft_ref.arena_cid,
-                            format!(
-                                "fulltext incremental: prior arena fetch for (g_id={g_id}, p_id={p_id}, lang_id={lang_id}) cid={}",
-                                ft_ref.arena_cid
-                            ),
-                        )
-                        .await?;
-                        fluree_db_binary_index::arena::fulltext::FulltextArena::decode(&blob)
-                            .map_err(|e| {
-                                IndexerError::Other(format!(
-                                    "fulltext incremental: prior arena decode for (g_id={g_id}, p_id={p_id}, lang_id={lang_id}) cid={}: {e}",
-                                    ft_ref.arena_cid
-                                ))
-                            })?
-                    } else {
-                        fluree_db_binary_index::arena::fulltext::FulltextArena::new()
-                    };
-
-                    let arena = super::fulltext::build_incremental_fulltext_arena(
-                        &prior_arena,
-                        &group_entries,
-                        &novelty.fulltext_string_bytes,
-                        &analyzer,
-                    );
-
-                    if arena.is_empty() {
-                        if let Some(ga) = arenas_by_gid.get_mut(&g_id) {
-                            if let Some(pos) = ga
-                                .fulltext
-                                .iter()
-                                .position(|f| f.p_id == p_id && f.lang_id == lang_id)
-                            {
-                                let old = &ga.fulltext[pos];
-                                root_builder.add_replaced_cids(vec![old.arena_cid.clone()]);
-                                ga.fulltext.remove(pos);
-                            }
-                        }
-                        continue;
-                    }
-
-                    let blob = arena.encode();
-                    let arena_cid = content_store
-                        .put(ContentKind::IndexLeaf, &blob)
-                        .await
-                        .map_err(|e| {
-                            IndexerError::StorageWrite(format!("fulltext CAS write: {e}"))
-                        })?;
-                    cache_artifact_bytes(&*content_store, &arena_cid, &blob, "fulltext_arena");
-
-                    let new_ref = FulltextArenaRef {
-                        p_id,
-                        lang_id,
-                        arena_cid,
-                    };
-
                     let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
                         g_id,
                         numbig: Vec::new(),
                         vectors: Vec::new(),
                         fulltext: vec![],
                     });
-
-                    if let Some(pos) = ga
-                        .fulltext
-                        .iter()
-                        .position(|f| f.p_id == p_id && f.lang_id == lang_id)
-                    {
-                        let old = &ga.fulltext[pos];
-                        root_builder.add_replaced_cids(vec![old.arena_cid.clone()]);
-                        ga.fulltext[pos] = new_ref;
-                    } else {
-                        ga.fulltext.push(new_ref);
-                        ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
-                    }
-
+                    let of = |f: &FulltextArenaRef| f.p_id == p_id && f.lang_id == lang_id;
+                    let held = ga.fulltext.iter().filter(|f| of(f));
+                    let held = held.map(|f| f.segment_cid.clone()).collect();
+                    // A segment that cannot be read fails the build, which
+                    // falls back to a full one: going on without it would
+                    // lose the texts it holds.
+                    let added = super::fulltext::add_texts(
+                        content_store.as_ref(),
+                        held,
+                        &group_entries,
+                        &novelty.fulltext_string_bytes,
+                        &analyzer,
+                    )
+                    .await?;
                     tracing::debug!(
                         g_id,
                         p_id,
                         lang_id,
                         language = ?language,
-                        docs = arena.doc_count(),
-                        terms = arena.term_count(),
-                        "incremental V6: fulltext arena rebuilt"
+                        segments = added.segments.len(),
+                        merged = added.merged.len(),
+                        "incremental V6: fulltext arena added to"
                     );
+                    root_builder.add_replaced_cids(added.merged);
+                    ga.fulltext.retain(|f| !of(f));
+                    let refs = added
+                        .segments
+                        .into_iter()
+                        .map(|segment_cid| FulltextArenaRef {
+                            p_id,
+                            lang_id,
+                            segment_cid,
+                        });
+                    ga.fulltext.extend(refs);
+                    // Stable: an arena's segments stay oldest first.
+                    ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
                 }
             }
 
