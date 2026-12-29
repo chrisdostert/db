@@ -4296,7 +4296,7 @@ pub fn translate_overlay_flakes_in_range(
 /// `next_ephemeral_p_id` counter moving) — so the caller falls back to the
 /// whole-graph path for the whole assembly.
 ///
-/// Caching uses the shared `LeafletCache` byte budget ("one pool, one budget"),
+/// Caching uses a share of the `LeafletCache` byte budget,
 /// keyed by `segment_ops_key(store_id, seg_id, index)`. `store_id`
 /// (process-unique per store instance) is what makes the key sound: a dictionary
 /// rebuild constructs a fresh store (new id → no stale reuse), while ordinary
