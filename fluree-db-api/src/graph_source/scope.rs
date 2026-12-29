@@ -23,35 +23,52 @@ const SYNC_SLICE: usize = 1_000;
 /// A decline is correct, not an error, but it is also invisible: the sync
 /// stays O(corpus) and nothing says why. Both outcomes log, a decline with its
 /// reason.
-pub(crate) fn scoped_to_subjects(
-    query: &JsonValue,
+pub(crate) fn scoped_to_subjects<'a>(
+    query: &'a JsonValue,
     affected: &HashSet<Arc<str>>,
-    graph_source_id: &str,
-) -> Vec<(JsonValue, HashSet<Arc<str>>)> {
-    let mut sorted: Vec<Arc<str>> = affected.iter().cloned().collect();
-    sorted.sort_unstable();
-    let slices: std::result::Result<Vec<_>, &'static str> = sorted
-        .chunks(SYNC_SLICE)
-        .map(|slice| {
-            let slice: HashSet<Arc<str>> = slice.iter().cloned().collect();
-            let scoped = scope_indexing_query_to_subjects(query, &slice)?;
-            debug!(
-                graph_source_id,
-                affected_count = slice.len(),
-                "Scoped indexing query to affected subjects"
-            );
-            Ok((scoped, slice))
-        })
-        .collect();
-    slices.unwrap_or_else(|reason| {
+    graph_source_id: &'a str,
+) -> Box<dyn Iterator<Item = (JsonValue, HashSet<Arc<str>>)> + Send + 'a> {
+    if let Err(reason) = narrows(query) {
         debug!(
             graph_source_id,
             affected_count = affected.len(),
             reason,
             "Indexing query not narrowed; falling back to the full scan"
         );
-        vec![(query.clone(), affected.clone())]
-    })
+        return Box::new(std::iter::once((query.clone(), affected.clone())));
+    }
+    let mut sorted: Vec<Arc<str>> = affected.iter().cloned().collect();
+    sorted.sort_unstable();
+    let slices = sorted.len().div_ceil(SYNC_SLICE);
+    Box::new((0..slices).filter_map(move |n| {
+        let slice = sorted.iter().skip(n * SYNC_SLICE).take(SYNC_SLICE);
+        let slice: HashSet<Arc<str>> = slice.cloned().collect();
+        let scoped = scope_indexing_query_to_subjects(query, &slice).ok()?;
+        debug!(
+            graph_source_id,
+            affected_count = slice.len(),
+            "Scoped indexing query to affected subjects"
+        );
+        Some((scoped, slice))
+    }))
+}
+
+/// Whether an indexing `query` narrows to subjects, whichever they are.
+fn narrows(query: &JsonValue) -> std::result::Result<(), &'static str> {
+    let any = HashSet::from([Arc::from("urn:any")]);
+    scope_indexing_query_to_subjects(query, &any).map(drop)
+}
+
+/// The query for the documents alone, each its IRI, of an indexing `query`
+/// that narrows to them; none of one that does not.
+pub(crate) fn subjects_query(query: &JsonValue) -> Option<JsonValue> {
+    narrows(query).ok()?;
+    let subject_var = query.get("select")?.as_object()?.keys().next()?;
+    let mut subjects = query.clone();
+    subjects
+        .as_object_mut()?
+        .insert("select".to_string(), serde_json::json!(subject_var));
+    Some(subjects)
 }
 
 /// Outcome of narrowing an indexing query: the narrowed query, or the reason it

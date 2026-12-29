@@ -16,7 +16,7 @@ use crate::graph_source::result::{
     VectorCreateResult, VectorDropResult, VectorStalenessCheck, VectorSyncResult,
 };
 #[cfg(feature = "vector")]
-use crate::graph_source::scope::scoped_to_subjects;
+use crate::graph_source::scope::{scoped_to_subjects, subjects_query};
 #[cfg(feature = "vector")]
 use crate::graph_source::source_instance::{
     check_source_instance, instance_of, is_suspended, SOURCE_INSTANCE,
@@ -125,46 +125,23 @@ impl crate::Fluree {
             "Loaded source ledger"
         );
 
-        // 2. Execute indexing query
-        let results = self
-            .execute_vector_indexing_query(&ledger, &config.query)
-            .await?;
-
-        info!(result_count = results.len(), "Executed indexing query");
-
-        // 2b. Expand prefixed IRIs in @id fields and property names to full IRIs
-        let context = config
-            .query
-            .get("@context")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
-        let prefix_map = extract_prefix_map(&context);
-        let results = expand_ids_in_results(results, &prefix_map);
-        let results = expand_properties_in_results(results, &prefix_map);
-
-        // 2c. Expand embedding property name if prefixed
-        let embedding_property = expand_prefixed_iri(&config.embedding_property, &prefix_map)
-            .unwrap_or_else(|| config.embedding_property.clone());
-
-        // 3. Build vector index
-        let property_deps = VectorPropertyDeps::from_query(&embedding_property, &config.query);
+        // 2. Build the index of what the indexing query answers
         let metric = config
             .metric
             .unwrap_or(fluree_db_query::vector::DistanceMetric::Cosine);
-
-        let mut builder =
-            VectorIndexBuilder::new(config.ledger.as_str(), config.dimensions, metric)?
-                .with_embedding_property(&embedding_property)
-                .with_property_deps(property_deps)
-                .with_watermark(source_t);
-
-        for result in &results {
-            builder.add_result(result)?;
-        }
-
-        let vector_count = builder.indexed_count();
-        let skipped_count = builder.skipped_count();
-        let mut index = builder.build();
+        let built = self
+            .built_vector_index(
+                &ledger,
+                &config.ledger,
+                &config.query,
+                &config.embedding_property,
+                config.dimensions,
+                metric,
+            )
+            .await?;
+        let vector_count = built.indexed_count();
+        let skipped_count = built.skipped_count();
+        let mut index = built.build();
 
         info!(
             vector_count = vector_count,
@@ -173,7 +150,7 @@ impl crate::Fluree {
             "Built vector index"
         );
 
-        // 4. Persist the index
+        // 3. Persist the index
         let store = self.graph_source_store(&graph_source_id)?;
         let none = VectorChanges::default();
         let stored = index
@@ -187,7 +164,7 @@ impl crate::Fluree {
             "Persisted vector index"
         );
 
-        // 5. Publish graph source record to nameservice
+        // 4. Publish graph source record to nameservice
         let config_json = serde_json::to_string(&serde_json::json!({
             SOURCE_INSTANCE: instance_of(ledger.storage_namespace().root()).to_string(),
             "embedding_property": config.embedding_property,
@@ -240,6 +217,48 @@ impl crate::Fluree {
             index_t: source_t,
             index_id: Some(index_id),
         })
+    }
+
+    /// An index of what `query` answers of `ledger`, a slice of its documents
+    /// read, taken up and let go at a time where the query narrows to them
+    /// ([`scoped_to_subjects`]): a corpus of any size, held at once as
+    /// results, is many times its index.
+    async fn built_vector_index(
+        &self,
+        ledger: &LedgerState,
+        ledger_alias: &str,
+        query: &JsonValue,
+        embedding_property: &str,
+        dimensions: usize,
+        metric: fluree_db_query::vector::DistanceMetric,
+    ) -> Result<VectorIndexBuilder> {
+        // Full IRIs, as the index has them.
+        let context = query
+            .get("@context")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let prefix_map = extract_prefix_map(&context);
+        let embedding_property = expand_prefixed_iri(embedding_property, &prefix_map)
+            .unwrap_or_else(|| embedding_property.to_string());
+        let mut builder = VectorIndexBuilder::new(ledger_alias, dimensions, metric)?
+            .with_property_deps(VectorPropertyDeps::from_query(&embedding_property, query))
+            .with_embedding_property(embedding_property)
+            .with_watermark(ledger.t());
+
+        let mut subjects: HashSet<Arc<str>> = HashSet::new();
+        if let Some(query) = subjects_query(query) {
+            let found = self.execute_vector_indexing_query(ledger, &query).await?;
+            subjects.extend(found.iter().filter_map(JsonValue::as_str).map(|iri| {
+                expand_prefixed_iri(iri, &prefix_map).map_or_else(|| iri.into(), Arc::from)
+            }));
+        }
+        for (query, _) in scoped_to_subjects(query, &subjects, ledger_alias) {
+            let results = self.execute_vector_indexing_query(ledger, &query).await?;
+            let results = expand_ids_in_results(results, &prefix_map);
+            let results = expand_properties_in_results(results, &prefix_map);
+            builder.add_results(&results)?;
+        }
+        Ok(builder)
     }
 
     /// Execute the indexing query and return JSON-LD results.
@@ -885,25 +904,7 @@ impl crate::Fluree {
         // 3. What it replaces is as of
         let old_watermark = record.index_t;
 
-        // 4. Execute indexing query
-        let results = self.execute_vector_indexing_query(&ledger, &query).await?;
-
-        // Expand prefix map for @id fields and property names
-        let context = query
-            .get("@context")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
-        let prefix_map = extract_prefix_map(&context);
-        let results = expand_ids_in_results(results, &prefix_map);
-        let results = expand_properties_in_results(results, &prefix_map);
-
-        // Expand embedding property name if prefixed
-        let embedding_property_expanded = expand_prefixed_iri(embedding_property, &prefix_map)
-            .unwrap_or_else(|| embedding_property.to_string());
-
-        // 5. Build new index
-        let property_deps = VectorPropertyDeps::from_query(&embedding_property_expanded, &query);
-
+        // 4. Build new index
         // Parse metric from config
         let metric_str = config
             .get("metric")
@@ -914,20 +915,19 @@ impl crate::Fluree {
             "Euclidean" => fluree_db_query::vector::DistanceMetric::Euclidean,
             _ => fluree_db_query::vector::DistanceMetric::Cosine,
         };
-
-        let mut builder =
-            VectorIndexBuilder::new(source_ledger_alias.as_str(), dimensions, metric)?
-                .with_embedding_property(&embedding_property_expanded)
-                .with_property_deps(property_deps)
-                .with_watermark(ledger_t);
-
-        for result in &results {
-            builder.add_result(result)?;
-        }
-
-        let upserted = builder.indexed_count();
-        let skipped = builder.skipped_count();
-        let mut index = builder.build();
+        let built = self
+            .built_vector_index(
+                &ledger,
+                &source_ledger_alias,
+                &query,
+                embedding_property,
+                dimensions,
+                metric,
+            )
+            .await?;
+        let upserted = built.indexed_count();
+        let skipped = built.skipped_count();
+        let mut index = built.build();
 
         info!(
             graph_source_id = %graph_source_id,
@@ -936,7 +936,7 @@ impl crate::Fluree {
             "Built new vector index"
         );
 
-        // 6. Persist new index and update head pointer
+        // 5. Persist new index and update head pointer
         let store = self.graph_source_store(graph_source_id)?;
         let none = VectorChanges::default();
         let stored = index
@@ -949,7 +949,7 @@ impl crate::Fluree {
             .await?;
         let new_index_id = stored.head().clone();
 
-        // 7. Update graph source index record (head pointer): built fresh
+        // 6. Update graph source index record (head pointer): built fresh
         // from the ledger, so a purge's rebuild replaces one at the same `t`.
         let over = if replace { Over::Same } else { Over::Earlier };
         self.publish_vector_head(graph_source_id, over, &stored, &ledger)

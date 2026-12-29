@@ -72,6 +72,45 @@ async fn vector_create_index_indexes_docs_and_is_loadable() {
     assert_eq!(idx.len(), 2, "loaded index should include 2 vectors");
 }
 
+/// More documents than are read at a time are all indexed, once each, when an
+/// index is created and when it is built again.
+#[tokio::test]
+async fn an_index_of_many_documents_holds_each_once() {
+    const DOCS: usize = 2_300;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "vector/many:main";
+    let ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    let docs: Vec<_> = (0..DOCS)
+        .map(|n| {
+            json!({ "@id": format!("ex:doc{n}"), "@type": "ex:Doc", "ex:title": ["a", "b"],
+                "ex:embedding": { "@value": [n as f32, 1.0, 2.0], "@type": "@vector" } })
+        })
+        .collect();
+    let tx = json!({ "@context": { "ex": "http://example.org/" }, "@graph": docs });
+    fluree.insert(ledger, &tx).await.unwrap();
+
+    // A row per title: a document is in more than one.
+    let query = json!({
+        "@context": { "ex": "http://example.org/" },
+        "where": [{ "@id": "?x", "@type": "ex:Doc", "ex:title": "?title" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let cfg = VectorCreateConfig::new("many", ledger_id, query, "ex:embedding", 3);
+    let created = fluree.create_vector_index(cfg).await.unwrap();
+    let held = |index: &fluree_db_query::vector::embedded::VectorIndex| {
+        (0..DOCS)
+            .filter(|n| index.contains(ledger_id, &format!("http://example.org/doc{n}")))
+            .count()
+    };
+    let id = &created.graph_source_id;
+    let index = fluree.load_vector_index(id).await.unwrap();
+    assert_eq!((index.len(), held(&index)), (DOCS, DOCS));
+
+    fluree.resync_vector_index(id).await.unwrap();
+    let index = fluree.load_vector_index(id).await.unwrap();
+    assert_eq!((index.len(), held(&index)), (DOCS, DOCS));
+}
+
 /// Test that vector search returns scored results with correct ordering
 #[tokio::test]
 async fn vector_search_returns_scored_results() {
