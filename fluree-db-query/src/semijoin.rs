@@ -56,18 +56,40 @@ fn key_entry_bytes(width: usize) -> usize {
     std::mem::size_of::<CompositeGroupKey>() + width * std::mem::size_of::<GroupKeyOwned>()
 }
 
-/// Whether `patterns` are a join of triples alone, some of them of a named
-/// graph: `GRAPH <iri>` only chooses where its triples are read.
-fn joins_triples(patterns: &[Pattern]) -> bool {
-    !patterns.is_empty()
-        && patterns.iter().all(|p| match p {
-            Pattern::Triple(_) => true,
+/// The variables every solution of `patterns` binds, when they are triples
+/// alone, joined and in alternatives: `GRAPH <iri>` only chooses where its
+/// triples are read. `None` for any other body.
+fn bound_by_triples(patterns: &[Pattern]) -> Option<FxHashSet<VarId>> {
+    let mut bound = FxHashSet::default();
+    for pattern in patterns {
+        bound.extend(match pattern {
+            Pattern::Triple(_) => pattern.produced_vars().into_iter().collect(),
             Pattern::Graph {
                 name: GraphName::Iri(_),
                 patterns,
-            } => joins_triples(patterns),
-            _ => false,
-        })
+            } => bound_by_triples(patterns)?,
+            Pattern::Union(branches) => {
+                let mut branches = branches.iter().map(|b| bound_by_triples(b));
+                let first = branches.next()??;
+                branches.try_fold(first, |mut all, branch| {
+                    let branch = branch?;
+                    all.retain(|v| branch.contains(v));
+                    Some(all)
+                })?
+            }
+            _ => return None,
+        });
+    }
+    (!patterns.is_empty()).then_some(bound)
+}
+
+/// The bodies whose solutions together are those of `patterns`: a `UNION`'s
+/// branches, so that each is read for all the keys at once, or `patterns`.
+fn alternatives(patterns: &[Pattern]) -> Vec<&[Pattern]> {
+    match patterns {
+        [Pattern::Union(branches)] => branches.iter().flat_map(|b| alternatives(b)).collect(),
+        _ => vec![patterns],
+    }
 }
 
 pub struct SemijoinOperator {
@@ -85,9 +107,9 @@ pub struct SemijoinOperator {
     state: OperatorState,
     /// Hash set of distinct key tuples from the inner side, built in `open()`.
     key_set: FxHashSet<CompositeGroupKey>,
-    /// Projection is equivalent to substitution for a conjunction of triples:
-    /// all key variables are bound in each inner solution, and unbound outer
-    /// variables impose no constraint. Other pattern kinds need their original
+    /// Projection is equivalent to substitution for triples, joined and in
+    /// alternatives ([`bound_by_triples`]): all key variables are bound in
+    /// each inner solution, and unbound outer variables impose no constraint. Other pattern kinds need their original
     /// seeded semantics (e.g. BIND, OPTIONAL, MINUS and subquery scope).
     partial_keys_safe: bool,
     /// Key positions (not batch columns) -> projected, normalized inner keys.
@@ -129,7 +151,8 @@ impl SemijoinOperator {
         planning: PlanningContext,
     ) -> Self {
         let schema: Arc<[VarId]> = Arc::from(child.schema().to_vec().into_boxed_slice());
-        let partial_keys_safe = joins_triples(&inner_patterns);
+        let partial_keys_safe = bound_by_triples(&inner_patterns)
+            .is_some_and(|bound| key_vars.iter().all(|key| bound.contains(key)));
         Self {
             child,
             inner_patterns,
@@ -251,8 +274,8 @@ impl SemijoinOperator {
                 any_solution(
                     Box::new(seed),
                     &self.inner_patterns,
-                    // Apart from the key-set build's slot 0.
-                    1,
+                    // Apart from the key-set builds' slots.
+                    u32::MAX - 1,
                     self.stats.clone(),
                     &self.planning,
                     ctx,
@@ -280,7 +303,7 @@ impl SemijoinOperator {
         self
     }
 
-    /// Seed only a conjunction of triples (a seeded solution of it is a
+    /// Seed only triples that bind every key (a seeded solution of them is a
     /// solution of the unseeded body), and only an outer side estimated small
     /// against the body. Without estimates, try: the first chunk decides.
     fn seeds(&self) -> bool {
@@ -384,11 +407,37 @@ impl SemijoinOperator {
 
     /// Execute the inner patterns, seeded by `seed` when given, into `key_set`.
     async fn build(&mut self, ctx: &ExecutionContext<'_>, seed: Option<Batch>) -> Result<()> {
+        let patterns = std::mem::take(&mut self.inner_patterns);
+        let bodies = if self.partial_keys_safe {
+            alternatives(&patterns)
+        } else {
+            vec![&patterns[..]]
+        };
         tracing::debug!(
             seeded = seed.is_some(),
             seed_keys = seed.as_ref().map_or(0, Batch::len),
+            bodies = bodies.len(),
             "semijoin build"
         );
+        let mut built = Ok(());
+        for (slot, body) in (0..).zip(bodies) {
+            built = self.build_body(ctx, seed.clone(), body, slot).await;
+            if built.is_err() {
+                break;
+            }
+        }
+        self.inner_patterns = patterns;
+        built
+    }
+
+    /// Add the keys of `body`'s solutions to `key_set`.
+    async fn build_body(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        seed: Option<Batch>,
+        body: &[Pattern],
+        slot: u32,
+    ) -> Result<()> {
         #[allow(clippy::box_default)]
         let seed: BoxedOperator = match seed {
             Some(batch) => Box::new(BatchSeedOperator::from_batch(batch)),
@@ -397,12 +446,12 @@ impl SemijoinOperator {
         let mut inner_op = crate::analyze::adopt(
             build_where_operators_seeded(
                 Some(seed),
-                &self.inner_patterns,
+                body,
                 self.stats.clone(),
                 Some(&self.key_vars),
                 &self.planning,
             )?,
-            0,
+            slot,
         );
 
         // Compute column indices for key vars within the inner operator's schema.
@@ -591,6 +640,15 @@ mod tests {
         .unwrap()
     }
 
+    /// A triple that binds one key of three.
+    fn other_triple() -> Pattern {
+        Pattern::Triple(TriplePattern::new(
+            Ref::Var(VarId(0)),
+            Ref::Var(VarId(8)),
+            Term::Var(VarId(9)),
+        ))
+    }
+
     fn triple() -> Pattern {
         Pattern::Triple(TriplePattern::new(
             Ref::Var(VarId(0)),
@@ -734,7 +792,8 @@ mod tests {
         for patterns in [
             vec![],
             vec![Pattern::Optional(vec![triple()])],
-            vec![Pattern::Union(vec![vec![triple()]])],
+            // One branch leaves a key unbound.
+            vec![Pattern::Union(vec![vec![triple()], vec![other_triple()]])],
             vec![triple(), Pattern::Minus(vec![triple()])],
         ] {
             let mut op = semijoin(patterns);
@@ -815,8 +874,8 @@ mod tests {
         fn close(&mut self) {}
     }
 
-    /// A conjunction of triples seeds its build from the outer keys (unbound
-    /// keys included), a chunk at a time, unless the outer side is estimated
+    /// Triples, joined or in alternatives, seed their build from the outer keys
+    /// (unbound keys included), a chunk at a time, unless the outer side is estimated
     /// large against the body or seeded keys outgrow that estimate; another
     /// body shape builds the whole body before the outer side is read.
     #[tokio::test]
@@ -839,6 +898,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let either = |branches: Vec<Pattern>| {
+            Pattern::Union(branches.into_iter().map(|b| vec![b]).collect())
+        };
         let values = Pattern::Values {
             vars: vec![VarId(0), VarId(1), VarId(2)],
             rows: vec![],
@@ -848,6 +910,9 @@ mod tests {
         // (outer rows, body, estimates, seeded once open, seeded keys at the end)
         for (n, body, estimates, seeded, seeded_keys) in [
             (keys, triple(), None, true, keys),
+            (keys, either(vec![triple(), triple()]), None, true, keys),
+            // Not every alternative binds every key.
+            (2, either(vec![triple(), other_triple()]), None, false, 0),
             // Without estimates, an outer side past one chunk builds unseeded.
             (3 * keys, triple(), None, false, keys + 256),
             (3 * keys, triple(), few, true, 3 * keys),

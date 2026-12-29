@@ -229,6 +229,38 @@ async fn few_outer_rows_seed_an_exists_over_another_ledger() {
     }
 }
 
+/// A body of alternatives, in this ledger or the other, is asked of the few
+/// outer rows too, and answers as two filters of one alternative each do.
+#[tokio::test]
+async fn few_outer_rows_seed_an_exists_of_either_ledger() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    // (this ledger's alternative, the other's, whether one holds for all of kind 7)
+    for (own, other, held) in [
+        ("?c ex:missing ?l", "?c ex:labelClass ?l", true),
+        ("?c ex:status ?l", "?c ex:missing ?l", true),
+        ("?c ex:status ?l", "?c ex:labelClass ?l", true),
+        ("?c ex:missing ?l", "?c ex:missing ?l", false),
+        ("?c ex:missing ?l", "?c ex:labelClass \"L1\"", false),
+        ("?c ex:missing ?l", "?c ex:labelClass \"L2\"", true),
+    ] {
+        for (exists, kept) in [("EXISTS", held), ("NOT EXISTS", !held)] {
+            let query = format!(
+                "PREFIX ex: <{EX}>
+                 SELECT ?c ?x FROM <{CASES}> FROM NAMED <{LABELS}>
+                 WHERE {{ ?c ex:kind 7 ; ex:status ?x .
+                          FILTER {exists} {{ {{ {own} }} UNION {{ GRAPH <{LABELS}> {{ {other} }} }} }} }}"
+            );
+            let (rows, report) = run(&fluree, &Query::Sparql(&query)).await;
+            assert_eq!(rows.len(), if kept { KIND_7.len() } else { 0 }, "{query}");
+            if other.ends_with("?l") && !other.contains("missing") {
+                assert!(!block_runs_first(&report), "{query}: {report:#}");
+            }
+        }
+    }
+}
+
 /// With nothing to filter on, the block and the scan beside it are estimated
 /// alike. The block then seeds: placed second it would be planned and opened
 /// once per parent row.
