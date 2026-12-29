@@ -22,7 +22,7 @@ use crate::error::{QueryError, Result};
 use crate::execute::build_where_operators_seeded;
 use crate::exists::any_solution;
 use crate::group_aggregate::{CompositeGroupKey, GroupKeyOwned};
-use crate::ir::Pattern;
+use crate::ir::{GraphName, Pattern};
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::seed::{BatchSeedOperator, EmptyOperator, SeedOperator};
@@ -54,6 +54,20 @@ const SEEDED_KEY_COST: f64 = 16.0;
 /// Counts the tuple and its cells; excludes table slack and shared payloads.
 fn key_entry_bytes(width: usize) -> usize {
     std::mem::size_of::<CompositeGroupKey>() + width * std::mem::size_of::<GroupKeyOwned>()
+}
+
+/// Whether `patterns` are a join of triples alone, some of them of a named
+/// graph: `GRAPH <iri>` only chooses where its triples are read.
+fn joins_triples(patterns: &[Pattern]) -> bool {
+    !patterns.is_empty()
+        && patterns.iter().all(|p| match p {
+            Pattern::Triple(_) => true,
+            Pattern::Graph {
+                name: GraphName::Iri(_),
+                patterns,
+            } => joins_triples(patterns),
+            _ => false,
+        })
 }
 
 pub struct SemijoinOperator {
@@ -115,10 +129,7 @@ impl SemijoinOperator {
         planning: PlanningContext,
     ) -> Self {
         let schema: Arc<[VarId]> = Arc::from(child.schema().to_vec().into_boxed_slice());
-        let partial_keys_safe = !inner_patterns.is_empty()
-            && inner_patterns
-                .iter()
-                .all(|p| matches!(p, Pattern::Triple(_)));
+        let partial_keys_safe = joins_triples(&inner_patterns);
         Self {
             child,
             inner_patterns,

@@ -189,6 +189,46 @@ async fn selective_outer_pattern_seeds_a_graph_block_over_another_ledger() {
     }
 }
 
+/// `[NOT] EXISTS` over another ledger's graph looks up the few outer rows
+/// there, and never holds every key of that graph.
+#[tokio::test]
+async fn few_outer_rows_seed_an_exists_over_another_ledger() {
+    assert_index_defaults();
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed(&fluree).await;
+    let all: BTreeSet<(String, String)> = KIND_7
+        .iter()
+        .map(|&i| (format!("c{i}"), format!("S{}", i % 3)))
+        .collect();
+    let ask = |exists: &str, label: &str| {
+        format!(
+            "PREFIX ex: <{EX}>
+             SELECT ?c ?x FROM <{CASES}> FROM NAMED <{LABELS}>
+             WHERE {{ ?c ex:kind 7 ; ex:status ?x .
+                      FILTER {exists} {{ GRAPH <{LABELS}> {{ ?c ex:labelClass {label} }} }} }}"
+        )
+    };
+    for (exists, label, kept) in [
+        ("EXISTS", "?l", true),
+        ("NOT EXISTS", "?l", false),
+        ("EXISTS", "\"L2\"", true),
+        ("EXISTS", "\"L1\"", false),
+        ("NOT EXISTS", "\"L2\"", false),
+        ("NOT EXISTS", "\"L1\"", true),
+    ] {
+        let query = ask(exists, label);
+        let (rows, report) = run(&fluree, &Query::Sparql(&query)).await;
+        assert_eq!(
+            rows,
+            if kept { all.clone() } else { BTreeSet::new() },
+            "{query}"
+        );
+        if label == "?l" {
+            assert!(!block_runs_first(&report), "{query}: {report:#}");
+        }
+    }
+}
+
 /// With nothing to filter on, the block and the scan beside it are estimated
 /// alike. The block then seeds: placed second it would be planned and opened
 /// once per parent row.
