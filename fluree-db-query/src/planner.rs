@@ -3373,7 +3373,10 @@ fn scans(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
 /// Seed-candidate pool, phase 3: of the `VALUES` tables that join nothing bound
 /// yet, the one that leads to the least ([`table_leads_to`]). Their own lengths
 /// tell nothing of that: one class leads to every Thing of it, a hundred
-/// subjects to what is said of a hundred.
+/// subjects to what is said of a hundred. One that leads only to scans
+/// ([`leads_to_scans`]) gives way to any that leads to lookups, however few
+/// rows its predicates are thought to have: a predicate read whole reads all
+/// it has since the index too, which the first read after a commit sorts.
 fn keep_table_that_leads_to_least(
     pool: Vec<usize>,
     remaining: &[RankedPattern],
@@ -3383,7 +3386,11 @@ fn keep_table_that_leads_to_least(
     let leads: HashMap<usize, f64> = pool
         .iter()
         .filter(|&&k| !pattern_shares_variables(&remaining[k].pattern, bound_vars))
-        .filter_map(|&k| Some((k, table_leads_to(k, remaining, bound_vars, stats)?)))
+        .filter_map(|&k| {
+            let rows = table_leads_to(k, remaining, bound_vars, stats)?;
+            let scans = leads_to_scans(k, remaining, bound_vars);
+            Some((k, if scans { f64::INFINITY } else { rows }))
+        })
         .collect();
     let least = leads.values().copied().fold(f64::INFINITY, f64::min);
     pool.into_iter()
@@ -4633,6 +4640,38 @@ mod tests {
             matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![s]),
             "the Things seed: {ordered:?}"
         );
+    }
+
+    /// Predicates thought to have fewer rows than there are Things to look up
+    /// still follow the Things: read whole, they are read with all they have
+    /// since the index.
+    #[test]
+    fn values_of_rare_predicates_follow_the_things_they_read() {
+        let (s, p, o) = (VarId(0), VarId(1), VarId(2));
+        let mut stats = labelled_world();
+        for rare in ["rare0", "rare1"] {
+            let data = PropertyStatData {
+                count: 3,
+                ndv_values: 3,
+                ndv_subjects: 3,
+            };
+            stats.properties.insert(Sid::new(100, rare), data);
+        }
+        let held = Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
+        for things in [2, 40, 500] {
+            for of in [s, o] {
+                let query = [
+                    values_of(p, "rare", 2),
+                    held.clone(),
+                    values_of(of, "thing", things),
+                ];
+                let ordered = reorder_patterns(&query, Some(&stats), &HashSet::new());
+                assert!(
+                    matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![of]),
+                    "the {things} Things seed: {ordered:?}"
+                );
+            }
+        }
     }
 
     /// Whose messages are now whose: the one who changed, their addresses, and
