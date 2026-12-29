@@ -291,36 +291,35 @@ pub struct IncrementalVectorUpdateResult {
     pub skipped: usize,
 }
 
-/// What incremental updates change in an index: collected here, for the index
-/// to store ([`VectorIndex::save`]) and make ([`VectorIndex::apply`]).
+/// What an incremental update changes in an index: added to its changes, for
+/// the index to store ([`VectorIndex::save`]) and make ([`VectorIndex::apply`]).
 pub struct IncrementalVectorUpdater<'a> {
     /// The ledger alias for documents being updated
     ledger_alias: Arc<str>,
     /// The index as it is
     index: &'a VectorIndex,
     /// What changes in it
-    changes: VectorChanges,
+    changes: &'a mut VectorChanges,
     /// Vector extractor
     extractor: VectorExtractor,
 }
 
 impl<'a> IncrementalVectorUpdater<'a> {
     /// Create a new updater for the given ledger.
-    pub fn new(ledger_alias: impl Into<Arc<str>>, index: &'a VectorIndex) -> Self {
+    pub fn new(
+        ledger_alias: impl Into<Arc<str>>,
+        index: &'a VectorIndex,
+        changes: &'a mut VectorChanges,
+    ) -> Self {
         Self {
             ledger_alias: ledger_alias.into(),
             index,
-            changes: VectorChanges::default(),
+            changes,
             extractor: VectorExtractor::new(
                 index.property_deps.embedding_property.to_string(),
                 index.dimensions(),
             ),
         }
-    }
-
-    /// What the updates so far change.
-    pub fn into_changes(self) -> VectorChanges {
-        self.changes
     }
 
     /// Take up query results.
@@ -598,9 +597,9 @@ mod tests {
             json!({"@id": "http://example.org/doc3", "embedding": [0.0, 0.0, 1.0]}),
         ];
 
-        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index);
+        let mut changes = VectorChanges::default();
+        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index, &mut changes);
         let result = updater.apply_update(&results, &affected_iris);
-        let changes = updater.into_changes();
         index.apply(changes);
 
         assert_eq!(result.upserted, 2);
@@ -639,9 +638,9 @@ mod tests {
 
         let results: Vec<Value> = vec![];
 
-        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index);
+        let mut changes = VectorChanges::default();
+        let mut updater = IncrementalVectorUpdater::new("ledger:main", &index, &mut changes);
         let result = updater.apply_update(&results, &affected_iris);
-        let changes = updater.into_changes();
         index.apply(changes);
 
         assert_eq!(result.upserted, 0);

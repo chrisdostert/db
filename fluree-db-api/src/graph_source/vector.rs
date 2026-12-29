@@ -715,35 +715,29 @@ impl crate::Fluree {
             "Found affected subjects for incremental update"
         );
 
-        // 8. Re-run the indexing query over the affected subjects.
+        // 8. Re-run the indexing query over the affected subjects, and collect
+        //    what changes: one slice's documents are let go before the next.
         let context = query
             .get("@context")
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
-        let mut updates = vec![];
+        let mut changes = VectorChanges::default();
+        let mut update_result = IncrementalVectorUpdateResult::default();
         for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
             let results = self.execute_vector_indexing_query(&ledger, &query).await?;
             // Full IRIs, as the index and the affected subjects have them.
             let results = expand_ids_in_results(results, &prefix_map);
             let results = expand_properties_in_results(results, &prefix_map);
 
-            updates.push((results, subjects));
-        }
-
-        // 9. Collect what changes
-        let mut update_result = IncrementalVectorUpdateResult::default();
-        let changes = {
             let index = held.read().await;
-            let mut updater = IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &index);
-            for (results, subjects) in &updates {
-                let applied = updater.apply_update(results, subjects);
-                update_result.upserted += applied.upserted;
-                update_result.removed += applied.removed;
-                update_result.skipped += applied.skipped;
-            }
-            updater.into_changes()
-        };
+            let applied =
+                IncrementalVectorUpdater::new(source_ledger_alias.as_str(), &index, &mut changes)
+                    .apply_update(&results, &subjects);
+            update_result.upserted += applied.upserted;
+            update_result.removed += applied.removed;
+            update_result.skipped += applied.skipped;
+        }
 
         info!(
             graph_source_id = %graph_source_id,
@@ -753,7 +747,7 @@ impl crate::Fluree {
             "Computed incremental update"
         );
 
-        // 10. Persist it, publish it, and make it in the index held
+        // 9. Persist it, publish it, and make it in the index held
         let new_index_id = self
             .advance_vector_index(
                 graph_source_id,
