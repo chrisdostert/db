@@ -48,6 +48,12 @@ pub(crate) const BLOCK: usize = 128;
 const DICT_BLOCK: usize = 4096;
 /// What is read at once, and kept in the shared cache.
 const PAGE: u64 = 32 * 1024;
+/// Pages read at once by what reads on from the page before.
+const PAGES_ON: u64 = 16;
+/// The most of a term's postings fetched before they are read.
+const POSTINGS_AHEAD: u64 = 8 * PAGE;
+/// Reads [`fetch_ahead`] has under way at a time.
+const AT_ONCE: usize = 32;
 /// What opening one reads; a segment this small is held whole.
 const HEAD: u64 = 16 * 1024;
 /// Segments are not merged past this: a merge holds what it merges.
@@ -391,26 +397,30 @@ impl Source {
         else {
             return Err(invalid("held whole, not by page"));
         };
-        let key = |page: u64| {
-            let mut of = cid.to_bytes();
-            of.extend_from_slice(&page.to_le_bytes());
-            LeafletCache::cid_cache_key(&of)
-        };
-        if let Some(bytes) = cache.get_bm25_leaflet(key(page)) {
+        if let Some(bytes) = cache.get_bm25_leaflet(page_key(cid, page)) {
             return Ok(bytes);
         }
         let from = page * PAGE;
         let kept = |page: u64, bytes: &[u8]| {
             let bytes: Arc<[u8]> = bytes.into();
-            cache.insert_bm25_leaflet(key(page), Arc::clone(&bytes));
+            cache.insert_bm25_leaflet(page_key(cid, page), Arc::clone(&bytes));
             bytes
         };
         let fetcher = crate::read::binary_index_store::ContentStoreRangeFetcher::new(cs.clone());
         if cs.supports_ranged_reads() {
-            return Ok(kept(
-                page,
-                &fetcher.fetch_range(cid, from..(from + PAGE).min(*len))?,
-            ));
+            let before = page.checked_sub(1);
+            let reads_on =
+                before.is_some_and(|p| cache.get_bm25_leaflet(page_key(cid, p)).is_some());
+            let pages = if reads_on { PAGES_ON } else { 1 };
+            let to = (from + pages * PAGE).min(*len);
+            let bytes = fetcher.fetch_range(cid, from..to)?;
+            let mut read = (page..).zip(bytes.chunks(PAGE as usize));
+            let asked = read.next().ok_or_else(|| invalid("cut short"))?;
+            let asked = kept(asked.0, asked.1);
+            for (page, bytes) in read {
+                kept(page, bytes);
+            }
+            return Ok(asked);
         }
         // A store that reads an object whole for any part of it does so once.
         let whole = fetcher.fetch_range(cid, 0..*len)?;
@@ -424,6 +434,83 @@ impl Source {
         asked
     }
 }
+
+/// What the shared cache keeps page `page` of the segment `cid` by.
+fn page_key(cid: &ContentId, page: u64) -> u128 {
+    let mut of = cid.to_bytes();
+    of.extend_from_slice(&page.to_le_bytes());
+    LeafletCache::cid_cache_key(&of)
+}
+
+/// A part of a segment about to be read.
+pub type Part<'a> = (&'a Segment, Range<u64>);
+
+/// Fetch the pages of `parts` that are not in memory side by side, those that
+/// follow one another as one, so that reads of many segments do not each wait
+/// for storage. What it could not fetch, its read fetches.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_ahead<'a>(parts: impl IntoIterator<Item = Part<'a>>) {
+    use futures::StreamExt;
+    let mut asked = std::collections::HashSet::new();
+    let mut runs = Vec::new();
+    for (segment, range) in parts {
+        let Source::Stored {
+            cs,
+            cid,
+            cache,
+            len,
+        } = &segment.source
+        else {
+            continue;
+        };
+        if range.is_empty() || !cs.supports_ranged_reads() || cs.miss_register().is_some() {
+            continue;
+        }
+        let mut run: Option<Range<u64>> = None;
+        for page in range.start / PAGE..=(range.end - 1) / PAGE {
+            let key = page_key(cid, page);
+            if !asked.insert(key) || cache.get_bm25_leaflet(key).is_some() {
+                runs.extend(run.take().map(|run| (cs, cid, cache, *len, run)));
+            } else {
+                run = Some(run.map_or(page, |run| run.start)..page + 1);
+            }
+        }
+        runs.extend(run.map(|run| (cs, cid, cache, *len, run)));
+    }
+    // One alone, its read fetches as soon.
+    if runs.len() < 2 {
+        return;
+    }
+    let reads: Vec<_> = runs
+        .into_iter()
+        .map(|(cs, cid, cache, len, pages)| {
+            let (cs, cid, cache) = (cs.clone(), cid.clone(), cache.clone());
+            async move {
+                let range = pages.start * PAGE..(pages.end * PAGE).min(len);
+                match cs.get_range(&cid, range).await {
+                    Ok(bytes) => {
+                        for (page, bytes) in pages.zip(bytes.chunks(PAGE as usize)) {
+                            cache.insert_bm25_leaflet(page_key(&cid, page), bytes.into());
+                        }
+                    }
+                    Err(error) => tracing::debug!(%cid, %error, "pages not read ahead"),
+                }
+            }
+        })
+        .collect();
+    let read = crate::read::binary_index_store::run_sync_on_runtime(async move {
+        let mut reads = futures::stream::iter(reads).buffer_unordered(AT_ONCE);
+        while reads.next().await.is_some() {}
+        Ok(())
+    });
+    if let Err(error) = read {
+        tracing::debug!(%error, "pages not read ahead");
+    }
+}
+
+/// No thread to block: a miss is fetched and the read retried.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_ahead<'a>(_: impl IntoIterator<Item = Part<'a>>) {}
 
 /// A block of the dictionary: its first term, where it starts, and where the
 /// postings of its terms do.
@@ -537,6 +624,16 @@ impl Segment {
     /// How many texts it holds.
     pub fn text_count(&self) -> usize {
         self.text_count as usize
+    }
+
+    /// Where its dictionary has `term`, or starts to have what begins with it.
+    pub(crate) fn part_of(&self, term: &str) -> Range<u64> {
+        let after = self.dictionary.partition_point(|b| &*b.first <= term);
+        let at = |block: usize| {
+            let block = self.dictionary.get(block);
+            block.map_or(self.parts[1], |b| self.parts[0] + b.at)
+        };
+        at(after.saturating_sub(1))..at(after.max(1))
     }
 
     /// `term`'s postings, and how many more facts hold it.
@@ -724,6 +821,11 @@ impl<S: std::ops::Deref<Target = Segment> + Clone> List<S> {
         }
     }
 
+    /// Where its first postings are, and what bounds its blocks.
+    pub(crate) fn part(&self) -> Range<u64> {
+        self.at..self.at + self.len.min(POSTINGS_AHEAD.max(self.bounds))
+    }
+
     fn read(&self) -> io::Result<&(Vec<Block>, Vec<Posting>)> {
         if self.read.get().is_none() {
             let read = if self.bounds == 0 {
@@ -828,6 +930,53 @@ mod tests {
     fn merged(segments: &[&Vec<u8>]) -> Option<Vec<u8>> {
         let open = |bytes: &&Vec<u8>| Segment::held((*bytes).clone()).unwrap();
         merge(&segments.iter().map(open).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// What a search reads of many segments is fetched before it is read, and
+    /// a long list by many pages at a time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terms_read_ahead_are_not_fetched_again() {
+        use crate::read::binary_index_store::tests::CountingContentStore;
+        let store = CountingContentStore::new();
+        let cache = Arc::new(LeafletCache::with_max_mb(64));
+        let mut segments = Vec::new();
+        for n in 0..5 {
+            let mut builder = SegmentBuilder::default();
+            for id in 0..60_000 {
+                builder.add(id * 7 + n, 1, &words(&format!("river w{id} x{}", id % 40)));
+            }
+            let kind = fluree_db_core::ContentKind::IndexLeaf;
+            let cid = store.put(kind, &builder.finish()).await.unwrap();
+            let cs: Arc<dyn ContentStore> = Arc::new(store.clone());
+            let segment = Segment::open(cs, &cid, cache.clone()).await.unwrap();
+            segments.push(Arc::new(segment));
+        }
+        let read = |list: &List| -> usize {
+            let blocks = 0..list.blocks().unwrap().len();
+            blocks.map(|n| list.block(n).unwrap().len()).sum()
+        };
+        let opened = store.range_calls();
+        fetch_ahead(segments.iter().map(|s| (&**s, s.part_of("x7"))));
+        let ahead = store.range_calls();
+        assert!(ahead > opened);
+        let lists: Vec<_> = segments
+            .iter()
+            .map(|s| s.find("x7").unwrap().unwrap().1)
+            .collect();
+        assert_eq!(store.range_calls(), ahead, "their dictionaries are here");
+        fetch_ahead(lists.iter().map(|l| (&*l.segment, l.part())));
+        let ahead = store.range_calls();
+        assert!(lists.iter().all(|l| read(l) == 1_500));
+        assert_eq!(store.range_calls(), ahead, "their postings are here");
+
+        let (_, long) = segments[0].find("river").unwrap().unwrap();
+        let before = store.range_calls();
+        assert_eq!(read(&long), 60_000);
+        let (pages, reads) = (long.len / PAGE, store.range_calls() - before);
+        assert!(
+            reads as u64 <= 3 + pages / 8,
+            "{reads} reads of {pages} pages"
+        );
     }
 
     #[test]

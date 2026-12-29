@@ -6802,7 +6802,7 @@ pub(crate) mod tests {
     use crate::format::run_record_v2::RunRecordV2;
 
     #[derive(Debug, Clone)]
-    struct CountingContentStore {
+    pub(crate) struct CountingContentStore {
         inner: MemoryContentStore,
         get_calls: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
@@ -6811,7 +6811,7 @@ pub(crate) mod tests {
     }
 
     impl CountingContentStore {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inner: MemoryContentStore::new(),
                 get_calls: Arc::new(AtomicUsize::new(0)),
@@ -6842,7 +6842,7 @@ pub(crate) mod tests {
             self.get_calls.load(AtomicOrdering::Relaxed)
         }
 
-        fn range_calls(&self) -> usize {
+        pub(crate) fn range_calls(&self) -> usize {
             self.range_calls.load(AtomicOrdering::Relaxed)
         }
     }

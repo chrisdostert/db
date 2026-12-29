@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use fluree_db_core::ContentId;
 
-use super::segment::{List, Posting, Segment};
+pub use super::segment::fetch_ahead;
+use super::segment::{List, Part, Posting, Segment};
 
 /// BM25 parameters, as the query side scores.
 const K1: f64 = 1.2;
@@ -48,6 +49,11 @@ pub struct Term {
 }
 
 impl Term {
+    /// What a search of the term reads first ([`fetch_ahead`]).
+    pub fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        self.lists.iter().map(|list| (&*list.segment, list.part()))
+    }
+
     /// The posting of the text `id`, if it holds the term.
     pub fn posting(&self, id: u32) -> io::Result<Option<Posting>> {
         for list in &self.lists {
@@ -87,6 +93,13 @@ impl FulltextArena {
     /// How many words those facts hold.
     pub fn words(&self) -> i64 {
         self.each().map(|s| s.words).sum()
+    }
+
+    /// What [`Self::term`] reads of `term`, and [`Self::with_prefix`] first
+    /// ([`fetch_ahead`]).
+    pub fn parts_of<'a>(&'a self, term: &'a str) -> impl Iterator<Item = Part<'a>> + 'a {
+        self.each()
+            .map(move |segment| (&**segment, segment.part_of(term)))
     }
 
     /// The term `term`: held by no fact if it has none.

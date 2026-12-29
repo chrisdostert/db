@@ -211,6 +211,26 @@ fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
     (words, prefixes)
 }
 
+/// What `query_text` has looked up in an arena of `language`: its words
+/// analyzed, and each prefix, as [`query_stems`] does.
+pub(crate) fn looked_up(language: Language, query_text: &str) -> Vec<String> {
+    let analyzer = Analyzer::shared(language);
+    let (words, prefixes) = words_and_prefixes(query_text);
+    let mut terms = analyze_and_dedup_query_with(analyzer, &words);
+    for prefix in prefixes {
+        terms.extend(forms_of(analyzer, prefix));
+    }
+    terms
+}
+
+/// A prefix as typed, and as the language analyzes it.
+fn forms_of(analyzer: &Analyzer, prefix: String) -> Vec<String> {
+    let mut forms = analyzer.analyze_to_strings(&prefix);
+    forms.retain(|f| *f != prefix);
+    forms.insert(0, prefix);
+    forms
+}
+
 /// The query's terms: its words analyzed, and each prefix's terms, those of
 /// the arena and those only novelty holds, the most frequent first.
 fn query_stems(
@@ -222,14 +242,7 @@ fn query_stems(
     let (words, prefixes) = words_and_prefixes(query_text);
     let mut stems = analyze_and_dedup_query_with(analyzer, &words);
     for prefix in prefixes {
-        // As typed, and as the language analyzes it.
-        let mut forms = vec![prefix.clone()];
-        forms.extend(
-            analyzer
-                .analyze_to_strings(&prefix)
-                .into_iter()
-                .filter(|f| *f != prefix),
-        );
+        let forms = forms_of(analyzer, prefix);
         let mut terms: HashMap<String, i64> = HashMap::new();
         for form in &forms {
             terms.extend(arena.with_prefix(form).map_err(unread)?);

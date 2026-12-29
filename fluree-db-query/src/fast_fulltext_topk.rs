@@ -36,18 +36,21 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use fluree_db_binary_index::arena::fulltext::QueryTerm;
+use fluree_db_binary_index::analyzer::Language;
+use fluree_db_binary_index::arena::fulltext::{fetch_ahead, QueryTerm};
 use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::read::types::OverlayOp;
 use fluree_db_binary_index::{BinaryIndexStore, FulltextArena};
 use fluree_db_core::o_type::OType;
 use fluree_db_core::{FlakeValue, GraphId, Sid};
+use rustc_hash::FxHashMap;
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::eval::fulltext::{
-    empty_arena, get_or_prepare, get_or_prepare_novel, score_tf_saturation, PreparedFulltextQuery,
+    empty_arena, get_or_prepare, get_or_prepare_novel, looked_up, score_tf_saturation,
+    PreparedFulltextQuery,
 };
 use crate::fast_path_common::{
     allow_cursor_fast_path, bail_if_cancelled, empty_batch, normalize_pred_sid, FastPathOperator,
@@ -323,26 +326,56 @@ fn search(
     }
     let need = spec.offset.saturating_add(spec.limit);
     let g_id: GraphId = ctx.binary_g_id;
-    let mut found = Vec::new();
-    let mut arenas = Vec::new();
+    let mut searched = Vec::with_capacity(spec.preds.len());
     for pred in &spec.preds {
         let pred_sid = normalize_pred_sid(store.as_ref(), pred)?;
         let Some(words) = novel_words(ctx, store, g_id, &pred_sid)? else {
             return Ok(None);
         };
-        let ops = words.ops();
-        let mut languages = words.languages(store);
         // None for a predicate only novelty holds.
         let p_id = store.sid_to_p_id(&pred_sid);
-        for bucket in buckets(ctx, &mut languages, spec, p_id, ops) {
+        let mut languages = words.languages(store);
+        let buckets = buckets(ctx, &mut languages, spec, p_id, words.ops());
+        searched.push((p_id, words, languages, buckets));
+    }
+    // What all arenas read next is fetched side by side: their terms, then
+    // the terms' postings.
+    let arena_of =
+        |p_id: Option<u32>, bucket: &Bucket| ctx.fulltext_arena(g_id, p_id?, bucket.lang_id);
+    let mut terms = FxHashMap::default();
+    for bucket in searched.iter().flat_map(|(.., buckets)| buckets) {
+        let language = bucket.language();
+        let of = || looked_up(language, &spec.query);
+        terms.entry(language).or_insert_with(of);
+    }
+    fetch_ahead(searched.iter().flat_map(|(p_id, .., buckets)| {
+        let arenas = buckets
+            .iter()
+            .filter_map(|b| Some((arena_of(*p_id, b)?, b)));
+        arenas.flat_map(|(arena, bucket)| {
+            let terms = terms[&bucket.language()].iter();
+            terms.flat_map(move |term| arena.parts_of(term))
+        })
+    }));
+    let mut found = Vec::new();
+    let mut scorers = Vec::new();
+    for (p_id, words, languages, buckets) in searched {
+        for bucket in buckets {
             let prepared = bucket.prepare(ctx, &languages, spec, p_id, &words)?;
             bucket.score_novelty(ctx, store, spec, &words, prepared.as_ref(), &mut found)?;
             if let (Some(p_id), Some((Some(arena), prepared))) = (p_id, prepared) {
-                let ops = Arc::clone(ops);
-                arenas.push(Searched::open(arena, prepared, p_id, bucket, ops, need)?);
+                scorers.push((arena, prepared, p_id, bucket, Arc::clone(words.ops())));
             }
         }
     }
+    let terms = scorers.iter().flat_map(|(_, prepared, ..)| &prepared.terms);
+    fetch_ahead(terms.flat_map(|term| term.indexed.parts()));
+    let mut arenas = scorers
+        .into_iter()
+        .map(|(arena, prepared, p_id, bucket, ops)| {
+            Searched::open(arena, prepared, p_id, bucket, ops, need)
+        })
+        .collect::<Result<Vec<_>>>()?;
     // The best string of any arena next, its rows read, until the page is
     // full of rows that score no less.
     let mut best = BinaryHeap::with_capacity(need.saturating_add(1).min(1 << 16));
@@ -563,6 +596,12 @@ fn buckets(
 type Scorer<'a> = (Option<&'a FulltextArena>, Arc<PreparedFulltextQuery>);
 
 impl Bucket {
+    /// The language its strings are analyzed in: English, of one without a tag.
+    fn language(&self) -> Language {
+        let tag = self.kinds.first().map_or("", |(_, tag)| tag);
+        Language::from_bcp47(if tag.is_empty() { "en" } else { tag })
+    }
+
     /// As row by row: from the arena, or for a configured property none has
     /// a value of in this language, from novelty alone. None for any other
     /// property: only its `@fulltext` values score, each by itself.
