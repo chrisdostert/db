@@ -37,6 +37,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use fluree_db_binary_index::arena::fulltext::QueryTerm;
+use fluree_db_binary_index::format::run_record::RunSortOrder;
 use fluree_db_binary_index::read::types::OverlayOp;
 use fluree_db_binary_index::{BinaryIndexStore, FulltextArena};
 use fluree_db_core::o_type::OType;
@@ -54,7 +55,7 @@ use crate::fast_path_common::{
 };
 use crate::ir::{Expression, Function, Pattern, Query, Ref, Term};
 use crate::novel_words::{
-    facts_of, novel_words, string_text, writes, Languages, NovelWords, Posting,
+    facts_of, novel_words, range_of, string_text, writes, Languages, NovelWords, Posting,
 };
 use crate::operator::BoxedOperator;
 use crate::sort::SortDirection;
@@ -354,6 +355,10 @@ fn search(
     for f in &found {
         keep(&mut best, f.score);
     }
+    let least = (best.len() >= need)
+        .then(|| best.peek().map(|Reverse(Score(least))| *least))
+        .flatten();
+    fetch_rows_ahead(store, g_id, spec, &arenas, need, least);
     let mut strings = 0;
     loop {
         bail_if_cancelled(&ctx.cancellation)?;
@@ -440,6 +445,31 @@ fn search(
         cols.push(col);
     }
     Ok(Some(Batch::new(Arc::clone(schema), cols)?))
+}
+
+/// Fetch the rows of the `need` best strings of `arenas` that score more than
+/// `least`, side by side: those are read next, a string at a time.
+fn fetch_rows_ahead(
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    spec: &FulltextTopKSpec,
+    arenas: &[Searched<'_>],
+    need: usize,
+    least: Option<f64>,
+) {
+    let ranks = |score: f64| spec.passes(score) && least.is_none_or(|least| score > least);
+    let mut next: Vec<(&Searched<'_>, u32, f64)> = arenas
+        .iter()
+        .flat_map(|arena| arena.top.iter().map(move |&(id, score)| (arena, id, score)))
+        .filter(|&(_, _, score)| ranks(score))
+        .collect();
+    next.sort_by(|a, b| b.2.total_cmp(&a.2));
+    next.truncate(need);
+    let ranges = next.iter().flat_map(|(arena, string_id, _)| {
+        let kinds = arena.kinds.iter();
+        kinds.map(|(o_type, _)| range_of(g_id, arena.p_id, *o_type, u64::from(*string_id)))
+    });
+    store.fetch_ahead(g_id, RunSortOrder::Post, ranges);
 }
 
 /// The ops of `ops`, sorted by type, on an object of `o_type`.

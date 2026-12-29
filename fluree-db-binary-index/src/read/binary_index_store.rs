@@ -46,6 +46,10 @@ use crate::read::written::WrittenObjects;
 use super::leaflet_cache::LeafletCache;
 
 const HOT_REMOTE_LEAF_PROMOTION_TOUCHES: usize = 2;
+/// How many leaves [`BinaryIndexStore::fetch_ahead`] fetches at once: each is
+/// held whole, some megabytes, until it is written to the disk cache.
+#[cfg(not(target_arch = "wasm32"))]
+const FETCHED_AHEAD: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const CAS_HELPER_RUNTIME_THREADS: usize = 2;
 
@@ -1385,6 +1389,77 @@ impl BinaryIndexStore {
             leaves = warmed,
             "leaf range prefetch complete"
         );
+    }
+
+    /// Fetch, side by side, the leaves that reading each of `ranges` of
+    /// `order` touches and this machine does not hold, so that many small
+    /// reads one after another do not each wait for storage. For a reader
+    /// that knows what it will read; blocks until they are here. A leaf it
+    /// could not fetch, its read fetches.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn fetch_ahead(
+        &self,
+        g_id: GraphId,
+        order: RunSortOrder,
+        ranges: impl IntoIterator<
+            Item = (
+                crate::format::run_record_v2::RunRecordV2,
+                crate::format::run_record_v2::RunRecordV2,
+            ),
+        >,
+    ) {
+        #[cfg(feature = "residency")]
+        if self.residency_mode() {
+            return;
+        }
+        let (Some(cs), Some(branch)) = (self.cas.as_ref(), self.dedicated_branch(g_id, order))
+        else {
+            return;
+        };
+        let cmp = crate::format::run_record_v2::cmp_v2_for_order(order);
+        let leaves: std::collections::BTreeSet<usize> = ranges
+            .into_iter()
+            .flat_map(|(least, most)| branch.find_leaves_in_range(&least, &most, cmp))
+            .collect();
+        let held = |cid: &ContentId| {
+            let leaf_id = xxhash_rust::xxh3::xxh3_128(cid.to_bytes().as_ref());
+            let cache = self.leaflet_cache.as_ref();
+            cache.is_some_and(|cache| cache.get_leaf_bytes(leaf_id).is_some())
+        };
+        let wanted: Vec<ContentId> = leaves
+            .into_iter()
+            .map(|at| &branch.leaves[at].leaf_cid)
+            .filter(|cid| !held(cid))
+            .cloned()
+            .collect();
+        // One alone, its read fetches as soon.
+        if wanted.len() < 2 {
+            return;
+        }
+        let cs = Arc::clone(cs);
+        let fetched = run_sync_on_runtime(async move {
+            let budget = Arc::new(tokio::sync::Semaphore::new(FETCHED_AHEAD));
+            prefetch_all(&cs, wanted, &budget, "leaf read ahead").await;
+            Ok(())
+        });
+        if let Err(error) = fetched {
+            tracing::debug!(%error, "leaves not read ahead");
+        }
+    }
+
+    /// No thread to block: a miss is fetched and the read retried.
+    #[cfg(target_arch = "wasm32")]
+    pub fn fetch_ahead(
+        &self,
+        _: GraphId,
+        _: RunSortOrder,
+        _: impl IntoIterator<
+            Item = (
+                crate::format::run_record_v2::RunRecordV2,
+                crate::format::run_record_v2::RunRecordV2,
+            ),
+        >,
+    ) {
     }
 
     /// Residency mode: the reverse-dict leaves that overlay translation of
@@ -7319,6 +7394,61 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(rows, 10, "both leaves' rows after one fetch round");
+    }
+
+    /// Leaves read ahead are fetched side by side, those the ranges touch and
+    /// each once, and their reads fetch nothing more.
+    #[test]
+    fn leaves_read_ahead_are_fetched_side_by_side() {
+        const LEAVES: u64 = 20;
+        const DELAY: Duration = Duration::from_millis(50);
+        let store = CountingContentStore::with_get_delay(DELAY);
+        let mut leaves = Vec::new();
+        for i in 0..LEAVES {
+            let mut writer = LeafWriter::new(RunSortOrder::Post, 100, 1000, 1);
+            writer.set_skip_history(true);
+            let rec = make_rec(1, 1, OType::XSD_STRING.as_u16(), i * 10, 1);
+            writer.push_record(rec).unwrap();
+            let info = writer.finish().unwrap().remove(0);
+            let put = {
+                let (store, bytes) = (store.clone(), info.leaf_bytes.clone());
+                async move {
+                    let put = store.put(ContentKind::IndexLeaf, &bytes).await;
+                    put.map_err(storage_io_error)
+                }
+            };
+            leaves.push(crate::format::branch::LeafEntry {
+                first_key: info.first_key,
+                last_key: info.last_key,
+                row_count: info.total_rows,
+                leaf_cid: run_sync_on_runtime(put).unwrap(),
+                sidecar_cid: None,
+            });
+        }
+        let cids: Vec<ContentId> = leaves.iter().map(|l| l.leaf_cid.clone()).collect();
+        let cached = fluree_db_core::disk_cache::CachedContentStore::new(
+            Arc::new(store.clone()),
+            fluree_db_core::disk_cache::DiskArtifactCache::for_dir(&temp_cache_dir()),
+        );
+        let mut binary_store = empty_store(Arc::new(cached));
+        let mut graph = GraphIndex::empty();
+        let branch = Arc::new(BranchManifest { leaves });
+        graph.orders.insert(RunSortOrder::Post, branch);
+        binary_store.graph_indexes.insert(0, Arc::new(graph));
+
+        let range = |i: u64| {
+            let rec = make_rec(1, 1, OType::XSD_STRING.as_u16(), i * 10, 1);
+            (rec, rec)
+        };
+        let began = std::time::Instant::now();
+        let asked = (0..LEAVES - 4).chain(0..LEAVES - 4).map(range);
+        binary_store.fetch_ahead(0, RunSortOrder::Post, asked);
+        assert_eq!(store.get_calls(), 16);
+        assert!(began.elapsed() < DELAY * 8, "{:?}", began.elapsed());
+        for cid in &cids[..16] {
+            binary_store.open_leaf_handle(cid, None, false).unwrap();
+        }
+        assert_eq!(store.get_calls(), 16);
     }
 
     /// One leaf-open miss on a large routed scan registers a BOUNDED
