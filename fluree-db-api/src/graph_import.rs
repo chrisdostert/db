@@ -489,7 +489,6 @@ pub(crate) async fn splice_graph_into_index(
         delta_commit_size: graph.total_commit_size,
         delta_asserts: graph.total_asserts,
         delta_retracts: 0,
-        base_vector_counts: HashMap::new(),
         base_numbig_counts: HashMap::new(),
         fulltext_string_bytes: HashMap::new(),
         new_terms: graph.new_terms,

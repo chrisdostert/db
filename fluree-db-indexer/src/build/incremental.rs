@@ -2217,25 +2217,13 @@ pub(crate) async fn index_novelty(
                 });
 
                 for (&p_id, arena) in per_pred {
-                    if arena.is_empty() {
+                    // Nothing added (only retractions, or none): the stored
+                    // arena stays as it is, manifest and shards. Written
+                    // again, its manifest would come out the same and be
+                    // queued as garbage under the id the root still names.
+                    let new_count = arena.added();
+                    if new_count == 0 {
                         continue;
-                    }
-
-                    let base_count = novelty
-                        .base_vector_counts
-                        .get(&(g_id, p_id))
-                        .copied()
-                        .unwrap_or(0);
-                    // `arena` here is the unified base+chunk arena (see
-                    // `incremental_resolve` step 4b). `arena.len()` is the
-                    // total count after this round; it inherently fits in
-                    // u32 because the arena's append API caps at u32::MAX.
-                    if arena.len() < base_count {
-                        return Err(IndexerError::IncrementalAbort(format!(
-                            "vector arena shrunk for g_id={g_id}, p_id={p_id}: \
-                             base_count={base_count}, arena.len()={}",
-                            arena.len()
-                        )));
                     }
 
                     if let Some(pos) = ga.vectors.iter().position(|v| v.p_id == p_id) {
@@ -2285,28 +2273,20 @@ pub(crate) async fn index_novelty(
                             )));
                         }
 
+                        // The added vectors take handles from the stored
+                        // count on, so the arena must follow this manifest.
+                        if old_manifest.total_count != arena.len() - new_count {
+                            return Err(IndexerError::IncrementalAbort(format!(
+                                "vector count mismatch for g_id={g_id}, p_id={p_id}: \
+                                 stored={}, followed={}",
+                                old_manifest.total_count,
+                                arena.len() - new_count
+                            )));
+                        }
+
                         let shard_cap = old_manifest.shard_capacity;
                         let dims_usize = arena.dims() as usize;
-                        // `arena.raw_values()` holds base + chunk-new values
-                        // because step 4b pre-loaded the base arena before
-                        // the resolver appended chunk inserts. Everything
-                        // below operates on the chunk-new portion only;
-                        // base entries are already persisted in existing
-                        // shards and must not be re-read or re-written.
-                        let new_count = arena.len() - base_count;
-                        // Retraction-only chunk for this predicate: the base
-                        // arena is unchanged. Re-uploading the manifest (a)
-                        // re-CASes identical bytes, and (b) queues the still-
-                        // live `existing.manifest` for GC release — which
-                        // would delete the manifest the current root still
-                        // references, since `release` deletes by CID with no
-                        // live-reference check. Leave `ga.vectors[pos]`
-                        // pointing at the existing manifest and shards.
-                        if new_count == 0 {
-                            continue;
-                        }
-                        let new_raw_offset = base_count as usize * dims_usize;
-                        let new_raw = &arena.raw_values()[new_raw_offset..];
+                        let new_raw = arena.raw_values();
                         let mut combined_shards = existing.shards.clone();
                         let mut combined_shard_infos = old_manifest.shards.clone();
 
@@ -2401,9 +2381,7 @@ pub(crate) async fn index_novelty(
                                 dtype: "f32".to_string(),
                                 normalized: old_manifest.normalized,
                                 shard_capacity: old_manifest.shard_capacity,
-                                // `arena.len()` already includes base + new
-                                // (step 4b pre-loaded base into the arena);
-                                // adding base_count here would double-count.
+                                // The stored vectors and the added ones.
                                 total_count: arena.len(),
                                 shards: combined_shard_infos,
                             };

@@ -24,17 +24,18 @@
 //!   republish.
 //! - `jsonld_vector_retracts_via_incremental_publish` — the
 //!   incremental-publish path (most common in production once a base
-//!   index exists). `incremental_resolve` pre-loads base vector arenas
-//!   into `shared.vectors` and SPOT-scans the base for VECTOR_ID rows to
-//!   pre-populate `vector_fact_handles`. Chunk inserts then append to
-//!   the unified arena (handles already global), and chunk retractions
-//!   of base-asserted vectors find their handle via the pre-populated
-//!   fact map.
+//!   index exists). The window's new vectors take handles after the stored
+//!   ones, and `incremental_resolve` looks up in the base the stored vectors
+//!   of the subjects the window writes vectors of, so a retraction finds its
+//!   handle.
 
 use crate::support;
 use fluree_db_api::{FlureeBuilder, LedgerState};
+use fluree_db_core::{ContentBytes, ContentId, ContentKind, ContentStore};
 use fluree_db_transact::{NamespaceRegistry, Txn, TxnOpts};
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 fn lower_sparql_update(ledger: &LedgerState, sparql: &str) -> Txn {
     let parsed = fluree_db_sparql::parse_sparql(sparql);
@@ -817,25 +818,11 @@ async fn sparql_insert_data_embedding_vector_literal_round_trips_after_indexing(
 
 /// Round-trip a vector inserted via the **incremental publish** path.
 ///
-/// After the vector-retraction PR, `incremental_resolve` pre-loads the base
-/// vector arena into `shared.vectors` so chunk inserts return globally
-/// correct handles by appending. The downstream upload code in
-/// `fluree-db-indexer/src/build/incremental.rs` (the "Extending an
-/// existing vector arena" arm), however, still treats `arena.raw_values()`
-/// as if it held only chunk-new entries. With the pre-load it actually
-/// holds base + chunk, so:
-///
-///   - the partial-shard merge copies base entries into the new last
-///     shard tail (corrupts shard contents at the chunk-new positions),
-///   - the manifest's `total_count` is written as `base_count + arena.len()`,
-///     which equals `2*base + new`.
-///
-/// The corruption surfaces here: after an incremental publish that inserts
-/// a brand-new vector for a brand-new subject, `SELECT ?v` for that subject
-/// must decode the vector value the user wrote — not the duplicated base
-/// vector that the bug planted at the new subject's arena handle. Existing
-/// tests use COUNT (operates on SPOT rows, not arena bytes) and so don't
-/// catch this.
+/// After an incremental publish that inserts a brand-new vector for a
+/// brand-new subject, `SELECT ?v` for that subject must decode the vector the
+/// user wrote: not a stored one, which a new vector's handle or place in its
+/// shard counted wrong would give. Tests that COUNT read SPOT rows, not arena
+/// bytes, and so don't catch this.
 #[tokio::test]
 async fn jsonld_vector_round_trips_through_incremental_publish() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -923,6 +910,151 @@ async fn jsonld_vector_round_trips_through_incremental_publish() {
         &v2,
         "S2 (chunk-new) vector after incremental publish",
     );
+}
+
+/// A content store that counts the vector shards read from it.
+#[derive(Clone, Debug)]
+struct CountsShards {
+    inner: Arc<dyn ContentStore>,
+    read: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ContentStore for CountsShards {
+    async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+        self.inner.has(id).await
+    }
+    async fn get(&self, id: &ContentId) -> fluree_db_core::Result<ContentBytes> {
+        let bytes = self.inner.get(id).await?;
+        if bytes.starts_with(b"VAS1") {
+            self.read.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(bytes)
+    }
+    async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
+        self.inner.put(kind, bytes).await
+    }
+    async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+        self.inner.put_with_id(id, bytes).await
+    }
+    async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+        self.inner.release(id).await
+    }
+    async fn get_range(
+        &self,
+        id: &ContentId,
+        range: std::ops::Range<u64>,
+    ) -> fluree_db_core::Result<Vec<u8>> {
+        self.inner.get_range(id, range).await
+    }
+}
+
+/// An incremental build reads the stored vectors its commits touch and no
+/// others: a new vector joins the last shard, and a retracted one is looked up
+/// in its own. Reading them all, a build over 223,000 stored vectors to add
+/// 2,000 held three copies of them, 2.6 GB, and its server was killed for it.
+#[tokio::test]
+async fn an_incremental_build_reads_only_the_vector_shards_it_touches() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/vector-corruption/incremental-reads:main";
+    let mut ledger = support::genesis_ledger(&fluree, ledger_id).await;
+
+    // Three shards, the last of them with room.
+    let cap = fluree_db_binary_index::arena::vector::SHARD_CAPACITY as usize;
+    let vector = |i: usize| json!([i as f64, 1.0]);
+    let doc = |i: usize| json!({ "@id": format!("ex:doc{i}"), "ex:embedding": vector(i) });
+    let context = json!({
+        "ex": "http://example.org/",
+        "ex:embedding": { "@type": "@vector" }
+    });
+    let stored = 2 * cap + 10;
+    let docs: Vec<_> = (0..stored).map(doc).collect();
+    ledger = fluree
+        .insert(ledger, &json!({ "@context": context, "@graph": docs }))
+        .await
+        .expect("insert the stored vectors")
+        .ledger;
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    drop(ledger);
+
+    let build = || async {
+        let record = fluree
+            .nameservice()
+            .lookup(ledger_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let store = CountsShards {
+            inner: fluree.branched_content_store(ledger_id).await.unwrap(),
+            read: Arc::default(),
+        };
+        let read = Arc::clone(&store.read);
+        let built = fluree_db_indexer::build_incremental_index_for_record(
+            Arc::new(store),
+            &record,
+            fluree_db_indexer::IndexerConfig::default(),
+        )
+        .await
+        .expect("incremental build");
+        support::publish_built_index(&fluree, ledger_id, built.index_t, &built.root_id).await;
+        read.load(Ordering::Relaxed)
+    };
+    let value = |i: usize| {
+        let fluree = &fluree;
+        async move {
+            let ledger = fluree.ledger(ledger_id).await.unwrap();
+            let q = format!(
+                "PREFIX ex: <http://example.org/> SELECT ?v WHERE {{ ex:doc{i} ex:embedding ?v }}"
+            );
+            support::query_sparql(fluree, &ledger, &q)
+                .await
+                .unwrap()
+                .to_jsonld_async(ledger.as_graph_db_ref(0))
+                .await
+                .unwrap()
+        }
+    };
+
+    // A new subject's vector: only the shard it joins.
+    let ledger = fluree.ledger(ledger_id).await.unwrap();
+    fluree
+        .insert(
+            ledger,
+            &json!({ "@context": context, "@graph": [doc(stored)] }),
+        )
+        .await
+        .expect("insert a new vector");
+    assert_eq!(build().await, 1, "the shard the new vector joins");
+    assert_eq!(value(stored).await, json!([[vector(stored)]]));
+    assert_eq!(value(0).await, json!([[vector(0)]]));
+
+    // One stored vector retracted and another written again as it was: their
+    // two shards, and neither takes a new handle.
+    let ledger = fluree.ledger(ledger_id).await.unwrap();
+    let delete = lower_sparql_update(
+        &ledger,
+        "PREFIX ex: <http://example.org/> DELETE WHERE { ex:doc7 ex:embedding ?v }",
+    );
+    let ledger = fluree
+        .stage_owned(ledger)
+        .txn(delete)
+        .execute()
+        .await
+        .expect("retract a stored vector")
+        .ledger;
+    fluree
+        .insert(
+            ledger,
+            &json!({ "@context": context, "@graph": [doc(cap + 3)] }),
+        )
+        .await
+        .expect("write a stored vector again");
+    let read = build().await;
+    assert!(read <= 2, "{read} shards read for two stored vectors");
+    assert_eq!(value(7).await, json!([]));
+    assert_eq!(value(cap + 3).await, json!([[vector(cap + 3)]]));
+    assert_eq!(value(8).await, json!([[vector(8)]]));
+    assert_eq!(value(stored).await, json!([[vector(stored)]]));
 }
 
 fn assert_vector_eq(actual: &[serde_json::Value], expected: &[f64], context: &str) {
