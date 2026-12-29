@@ -524,7 +524,7 @@ async fn a_class_in_a_new_namespace_is_found_from_a_subject_bound_by_values() {
         "@context": { "a": "http://example.org/a/" },
         "@graph": [
             { "@id": "a:old", "@type": "a:Kind", "a:val": "seed" },
-            { "@id": "a:bare", "a:val": "seed" }
+            { "@id": "a:bare", "a:val": "seed", "a:of": { "@id": "a:old" } }
         ]
     });
     fluree.insert(ledger, &old).await.unwrap();
@@ -572,6 +572,9 @@ async fn a_class_in_a_new_namespace_is_found_from_a_subject_bound_by_values() {
             3,
         ),
         ("VALUES ?t { a:old a:fresh } ?t a:of n:thing", 1),
+        ("?t a:of n:thing", 1),
+        ("?t a a:Kind ; a:of n:thing", 1),
+        ("?t a:of n:thing ; a n:Kind", 1),
         ("?t a:val \"seed\" . ?t a n:Kind", 2),
         ("?t a n:Kind ; a:val ?v ORDER BY ?v LIMIT 5", 3),
         ("?t a n:Kind ; a:val ?v ORDER BY DESC(?v) LIMIT 1", 1),
