@@ -1174,18 +1174,19 @@ fn split_values_seeding_star(
         .partition(|vp| vp.vars.contains(&subject))
 }
 
-/// Keep large/unknown object sets on the star's scan path. A small, fully bound
-/// resource table can instead drive object probes when measured NDV predicts a
-/// substantial reduction. Seed ONE table: multiplying independent VALUES first
-/// would turn two selective sets into a potentially large cartesian product.
-const OBJECT_VALUES_SEED_MAX_ROWS: usize = 64;
+/// Keep unselective/unknown object sets on the star's scan path. A fully bound
+/// resource table, of any length, can instead drive object probes when measured
+/// NDV predicts a substantial reduction: a batch of a hundred against a large
+/// predicate would otherwise read all of it, every batch. Seed ONE table:
+/// multiplying independent VALUES first would turn two selective sets into a
+/// potentially large cartesian product.
 const OBJECT_VALUES_SEED_MIN_GAIN: f64 = 16.0;
 
 fn object_values_var(values: &ValuesPattern) -> Option<VarId> {
     let [var] = values.vars.as_slice() else {
         return None;
     };
-    if values.rows.is_empty() || values.rows.len() > OBJECT_VALUES_SEED_MAX_ROWS {
+    if values.rows.is_empty() {
         return None;
     }
     values
@@ -4862,7 +4863,6 @@ mod tests {
                 FlakeValue::Long(1),
                 Sid::new(2, "integer"),
             )]],
-            vec![vec![Binding::iri("ex:a")]; OBJECT_VALUES_SEED_MAX_ROWS + 1],
         ] {
             let candidate = [ValuesPattern::new(vec![VarId(1)], rows)];
             assert!(selective_object_values_seed(&candidate, &triples, Some(&stats)).is_none());
@@ -4944,7 +4944,8 @@ mod tests {
         use crate::binding::Binding;
         let (mut values, triples, mut stats) = object_seed_fixture();
         values.truncate(1);
-        for (rows, admitted) in [(64, true), (65, false)] {
+        // Baseline 100_000 / 16 = 6_250; each row charges a seek and a row.
+        for (rows, admitted) in [(96, true), (3_124, true), (3_125, false)] {
             let candidate = [ValuesPattern::new(
                 vec![VarId(1)],
                 vec![vec![Binding::iri("ex:a")]; rows],
@@ -4955,7 +4956,7 @@ mod tests {
                 "{rows} rows"
             );
         }
-        // Baseline 100_000 / 16 = 6_250; two rows charge 2 × (1 + count/ndv).
+        // Two rows charge 2 × (1 + count/ndv).
         let left = stats.properties.get_mut(&Sid::new(100, "left")).unwrap();
         left.ndv_values = 100;
         for (count, admitted) in [(312_300, true), (312_400, false)] {
