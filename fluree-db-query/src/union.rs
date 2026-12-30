@@ -1,15 +1,18 @@
-//! UNION operator - executes branches with correlated input
+//! UNION operator - executes branches seeded with the input solutions
 //!
 //! Implements SPARQL UNION semantics:
-//! - For each input row, execute each branch with that row as a seed
+//! - Execute each branch once over a whole input batch, which seeds it: the
+//!   joins inside look up (and fetch) what the batch needs together, not a row
+//!   at a time
 //! - Concatenate results from all branches
 //! - Normalize output batches to a unified schema (padding missing vars with Unbound)
 //!
 //! A branch's rows are handed on as it produces them: only what the next output
 //! batch takes is held, however many rows a branch has.
 //!
-//! Correlation is essential: each branch must see the bindings from the current
-//! input solution (row).
+//! Correlation is essential: each branch must see the bindings of the input
+//! solutions. Its operators join every solution to the row that seeds it, as in
+//! any group.
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
@@ -17,7 +20,7 @@ use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
 use crate::ir::Pattern;
 use crate::operator::{compute_trimmed_vars, BoxedOperator, Operator, OperatorState};
-use crate::seed::SeedOperator;
+use crate::seed::BatchSeedOperator;
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -26,7 +29,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// UNION operator - executes branches for each input row (correlated).
+/// UNION operator - executes each branch over each input batch (correlated).
 pub struct UnionOperator {
     /// Child operator providing input solutions
     child: BoxedOperator,
@@ -40,11 +43,9 @@ pub struct UnionOperator {
     state: OperatorState,
     /// Buffered output batches produced from processing input rows
     output_buffer: VecDeque<Batch>,
-    /// Current input batch being processed
-    current_input_batch: Option<Batch>,
-    /// Index of the row in the input batch whose branches are run next
-    current_input_row: usize,
-    /// The branch being read, for the current input row
+    /// The input batch whose branches are run
+    input_batch: Option<Batch>,
+    /// The branch being read, for the input batch
     open_branch: Option<BoxedOperator>,
     /// The branch to build once `open_branch` is read to its end
     next_branch: usize,
@@ -53,7 +54,7 @@ pub struct UnionOperator {
     /// Optional stats for selectivity-based pattern reordering in branches
     stats: Option<Arc<StatsView>>,
     /// Planning context captured at planner-time. Used when building the
-    /// per-row branch operator trees so they inherit the same temporal mode.
+    /// per-batch branch operator trees so they inherit the same temporal mode.
     planning: PlanningContext,
     /// Debug counters for low-noise batch fragmentation summaries.
     input_batches_seen: usize,
@@ -113,8 +114,7 @@ impl UnionOperator {
             effective_schema,
             state: OperatorState::Created,
             output_buffer: VecDeque::new(),
-            current_input_batch: None,
-            current_input_row: 0,
+            input_batch: None,
             open_branch: None,
             next_branch: 0,
             input_exhausted: false,
@@ -254,8 +254,7 @@ impl Operator for UnionOperator {
         self.child.open(ctx).await?;
         self.state = OperatorState::Open;
         self.output_buffer.clear();
-        self.current_input_batch = None;
-        self.current_input_row = 0;
+        self.input_batch = None;
         self.open_branch = None;
         self.next_branch = 0;
         self.input_exhausted = false;
@@ -361,20 +360,17 @@ impl Operator for UnionOperator {
                 continue;
             }
 
-            // Ensure we have an input row to process.
-            let Some(input_batch) = self
-                .current_input_batch
-                .as_ref()
-                .filter(|b| self.current_input_row < b.len())
+            // The next branch over the input batch, or the next input batch once
+            // every branch has read this one.
+            let (Some(input_batch), Some(branch_patterns)) =
+                (&self.input_batch, self.branches.get(self.next_branch))
             else {
-                // Fetch next non-empty batch from child.
                 match self.child.next_batch(ctx).await? {
                     Some(next) if !next.is_empty() => {
                         self.input_batches_seen += 1;
                         self.input_rows_seen += next.len();
                         self.max_input_batch_len = self.max_input_batch_len.max(next.len());
-                        self.current_input_batch = Some(next);
-                        self.current_input_row = 0;
+                        self.input_batch = Some(next);
                         self.next_branch = 0;
                     }
                     Some(_) => {}
@@ -382,13 +378,8 @@ impl Operator for UnionOperator {
                 }
                 continue;
             };
-            let Some(branch_patterns) = self.branches.get(self.next_branch) else {
-                self.current_input_row += 1;
-                self.next_branch = 0;
-                continue;
-            };
 
-            // Open the next branch, with the input row as its seed.
+            // Open the branch, with the input batch as its seed.
             // Pass effective schema as required vars so branches trim internally
             let branch_downstream_vars: Option<&[VarId]> =
                 if self.effective_schema.len() < self.unified_schema.len() {
@@ -396,7 +387,7 @@ impl Operator for UnionOperator {
                 } else {
                     None
                 };
-            let seed = SeedOperator::from_batch_row(input_batch, self.current_input_row);
+            let seed = BatchSeedOperator::from_batch(input_batch.clone());
             let mut branch = crate::analyze::adopt(
                 build_where_operators_seeded(
                     Some(Box::new(seed)),

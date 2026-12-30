@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fluree_db_core::{DatatypeConstraint, IndexType, ObjectBounds, Sid};
+use fluree_db_core::{DatatypeConstraint, FlakeValue, IndexType, ObjectBounds, Sid};
 
 use crate::binary_history::BinaryHistoryScanOperator;
 use crate::binary_scan::{schema_from_pattern_with_emit, BinaryScanOperator, EmitMask};
@@ -33,6 +33,7 @@ use crate::dataset::ActiveGraphs;
 use crate::error::{QueryError, Result};
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
 use crate::index_scope::IndexScope;
+use crate::ir::respell::Respelling;
 use crate::ir::triple::TriplePattern;
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::inline::{extend_schema, InlineOperator};
@@ -595,15 +596,16 @@ pub(crate) fn stamp_if_armed(batch: Batch, ctx: &ExecutionContext<'_>) -> Result
     }
 }
 
-/// Stamp a parent row's raw `Sid`s in the REQUESTER's ledger (the context's
+/// Stamp the raw `Sid`s of a parent row, or a column of them, in the REQUESTER's ledger (the context's
 /// active snapshot) before it seeds a body that executes against another
 /// ledger. Inside such a body every reference is namespace-neutral; a
 /// requester-encoded `Sid` copied into a body column (`BIND(?parent AS ?x)`)
 /// would otherwise be decoded through the target's table at the boundary.
 /// An undecodable `Sid` is left as is.
-pub(crate) fn stamp_seed_row(row: Vec<Binding>, ctx: &ExecutionContext<'_>) -> Vec<Binding> {
+pub(crate) fn stamp_seed(bindings: Vec<Binding>, ctx: &ExecutionContext<'_>) -> Vec<Binding> {
     let requester: Arc<str> = Arc::from(ctx.active_snapshot.ledger_id.as_str());
-    row.into_iter()
+    bindings
+        .into_iter()
         .map(|b| match b {
             Binding::Sid { sid, .. } => match ctx.decode_sid(&sid) {
                 Some(iri) => Binding::iri_match(iri, sid, Arc::clone(&requester)),
@@ -669,6 +671,31 @@ fn stamp_binding(
                 p_id,
             })
         }
+        // Names inside a value have no form of their own to carry their ledger
+        // in: they take the query's spelling, as its datatype does.
+        Binding::Lit {
+            val: FlakeValue::TripleTerm(_),
+            ..
+        }
+        | Binding::Path { .. }
+        | Binding::Rel(_) => {
+            let mut binding = binding;
+            if let Some(graph) = ctx.dataset.and_then(|ds| ds.find_by_ledger_id(ledger_id)) {
+                Respelling::new(graph.snapshot, ctx.original_snapshot)
+                    .bindings(std::slice::from_mut(&mut binding));
+            }
+            Ok(binding)
+        }
+        Binding::List(items) => items
+            .into_iter()
+            .map(|item| stamp_binding(item, ledger_id, ctx, recoded))
+            .collect::<Result<_>>()
+            .map(Binding::List),
+        Binding::Map(entries) => entries
+            .into_iter()
+            .map(|(key, value)| Ok((key, stamp_binding(value, ledger_id, ctx, recoded)?)))
+            .collect::<Result<_>>()
+            .map(Binding::Map),
         Binding::EncodedSid { .. } | Binding::EncodedPid { .. } => Err(QueryError::Internal(
             "EncodedSid/EncodedPid reached stamp_provenance — binary store should have \
                  been disabled for multi-ledger datasets"

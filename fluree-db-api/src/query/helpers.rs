@@ -487,6 +487,13 @@ pub(crate) fn build_query_result(
     novelty: Option<Arc<dyn OverlayProvider>>,
     binary_graph: Option<BinaryGraphView>,
 ) -> QueryResult {
+    // Formatting decodes the answer a term at a time.
+    if let Some(graph) = &binary_graph {
+        let columns = batches
+            .iter()
+            .flat_map(|batch| (0..batch.schema().len()).filter_map(|i| batch.column_by_idx(i)));
+        fluree_db_query::fetch_terms_ahead(columns.flatten(), graph.terms());
+    }
     QueryResult {
         vars,
         t,

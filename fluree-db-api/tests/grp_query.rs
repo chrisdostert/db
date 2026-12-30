@@ -15,6 +15,8 @@ mod it_dataset_scope_statistics;
 mod it_differential_fastpath;
 #[path = "it_filter_pushdown_operators.rs"]
 mod it_filter_pushdown_operators;
+#[path = "it_graph_other_ledger.rs"]
+mod it_graph_other_ledger;
 #[path = "it_jsonld_join_batched_lane.rs"]
 mod it_jsonld_join_batched_lane;
 #[path = "it_map_search.rs"]

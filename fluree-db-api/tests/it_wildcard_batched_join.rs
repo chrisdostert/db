@@ -377,8 +377,8 @@ async fn wildcard_joins_preserve_facts_multiplicity_and_fallbacks() {
     drop(_guard);
     let base_t = ledger.t();
 
-    // Any live novelty declines before accumulating: both directions see
-    // fresh asserts and retracts through the ordinary overlay-aware scan.
+    // A key live novelty touches goes to the overlay-aware scan, the others to
+    // the lane: both directions see fresh asserts and retracts.
     let receipt = fluree
         .update(
             ledger,
@@ -392,7 +392,7 @@ async fn wildcard_joins_preserve_facts_multiplicity_and_fallbacks() {
         )
         .await
         .unwrap();
-    let rows = check(&fluree, &receipt.ledger, outgoing, 10, MustNotFire).await;
+    let rows = check(&fluree, &receipt.ledger, outgoing, 10, MustFire).await;
     assert!(rows["results"]["bindings"]
         .as_array()
         .unwrap()
@@ -403,7 +403,7 @@ async fn wildcard_joins_preserve_facts_multiplicity_and_fallbacks() {
         &receipt.ledger,
         "SELECT ?s ?p WHERE { VALUES ?o { ex:a ex:a } ?s ?p ?o }",
         8,
-        MustNotFire,
+        MustFire,
     )
     .await;
     fluree
@@ -435,6 +435,46 @@ async fn wildcard_joins_preserve_facts_multiplicity_and_fallbacks() {
         .unwrap();
     assert!(normalized(&history).len() > normalized(&twin).len());
     assert!(!spans.has_event(EVENT), "history range must decline");
+}
+
+/// Many keys, some of them changed since the index, some known to it only as
+/// changes, over several driving batches: every row is answered once, by the
+/// lane or by the scan that merges the changes.
+#[tokio::test(flavor = "current_thread")]
+async fn wildcard_joins_split_changed_keys_from_the_rest() {
+    let _serial = SERIAL.lock().await;
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let fluree = FlureeBuilder::file(dir.path().to_string_lossy().to_string())
+        .build()
+        .unwrap();
+    let alias = "wildcard/split:main";
+    let node = |i: usize, name: &str| json!({"@id": format!("ex:n{i}"), "ex:name": name, "ex:next": {"@id": format!("ex:n{}", i + 1)}});
+    let graph =
+        |nodes: Vec<Value>| json!({"@context": {"ex":"http://example.org/"}, "@graph": nodes});
+    let ledger = fluree.create_ledger(alias).await.unwrap();
+    let indexed = (0..3000).map(|i| node(i, "old")).collect();
+    fluree.insert(ledger, &graph(indexed)).await.unwrap();
+    fluree
+        .reindex(alias, ReindexOptions::default())
+        .await
+        .unwrap();
+    let ledger = fluree.ledger(alias).await.unwrap();
+    // Every seventh is renamed, and fifty are new.
+    let changed = (0..3000).step_by(7).chain(3000..3050);
+    let changed = graph(changed.map(|i| node(i, "new")).collect());
+    let ledger = fluree.upsert(ledger, &changed).await.unwrap().ledger;
+    use Routing::MustFire;
+    for (query, rows) in [
+        ("SELECT * WHERE { ?x ex:name ?n . ?x ?p ?o }", 2 * 3050),
+        ("SELECT * WHERE { ?x ex:next ?o . ?s ?p ?o }", 3050),
+        (
+            "SELECT * WHERE { ?x ex:name \"new\" . ?x ?p ?o }",
+            2 * (429 + 50),
+        ),
+    ] {
+        check(&fluree, &ledger, query, rows, MustFire).await;
+    }
 }
 
 /// A list's members are values of their predicate in JSON-LD, so the lane

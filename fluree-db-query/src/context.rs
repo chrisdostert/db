@@ -2047,27 +2047,25 @@ impl<'a> ExecutionContext<'a> {
         p_id: u32,
         lang_id: u16,
     ) -> Option<&Arc<FulltextArena>> {
-        if self.reads_query_store() {
-            self.fulltext_providers?.get(&(g_id, p_id, lang_id))
-        } else {
-            self.terms.store()?.fulltext_arena(g_id, p_id, lang_id)
+        match self.fulltext_providers {
+            Some(map) if self.reads_query_store() => map.get(&(g_id, p_id, lang_id)),
+            _ => self.terms.store()?.fulltext_arena(g_id, p_id, lang_id),
         }
     }
 
     /// The languages `(g_id, p_id)` has a full-text arena in, in the store
     /// this context reads (as [`Self::fulltext_arena`] finds them), in order.
     pub(crate) fn fulltext_lang_ids(&self, g_id: GraphId, p_id: u32) -> Vec<u16> {
-        let mut ids = if self.reads_query_store() {
-            self.fulltext_providers.map_or_else(Vec::new, |map| {
-                map.keys()
-                    .filter(|(g, p, _)| *g == g_id && *p == p_id)
-                    .map(|(_, _, lang_id)| *lang_id)
-                    .collect()
-            })
-        } else {
-            self.terms
+        let mut ids = match self.fulltext_providers {
+            Some(map) if self.reads_query_store() => map
+                .keys()
+                .filter(|(g, p, _)| *g == g_id && *p == p_id)
+                .map(|(_, _, lang_id)| *lang_id)
+                .collect(),
+            _ => self
+                .terms
                 .store()
-                .map_or_else(Vec::new, |store| store.fulltext_lang_ids(g_id, p_id))
+                .map_or_else(Vec::new, |store| store.fulltext_lang_ids(g_id, p_id)),
         };
         ids.sort_unstable();
         ids
@@ -2086,11 +2084,9 @@ impl<'a> ExecutionContext<'a> {
     /// The language id of `"en"` in the store this context reads
     /// ([`Self::english_lang_id`] is the query's store's).
     pub(crate) fn fulltext_english_lang_id(&self) -> Option<u16> {
-        if self.reads_query_store() {
-            self.english_lang_id
-        } else {
-            self.terms.store()?.resolve_lang_id("en")
-        }
+        self.english_lang_id
+            .filter(|_| self.reads_query_store())
+            .or_else(|| self.terms.store()?.resolve_lang_id("en"))
     }
 
     /// Resolve a subject ID to an IRI, using DictNovelty-aware routing.
@@ -2274,10 +2270,17 @@ impl<'a> ExecutionContext<'a> {
         scope.to_t = state.to_t;
         scope.terms = state.terms;
         scope.runtime_small_dicts = state.runtime_small_dicts;
+        scope.keep_memos_of(graph);
+        scope
+    }
+
+    /// Take the query's memos for the state `graph` is read at
+    /// ([`MemberStateMemos`]).
+    fn keep_memos_of(&mut self, graph: &GraphRef<'a>) {
         let key = (
-            std::ptr::from_ref(state.snapshot) as usize,
-            std::ptr::from_ref(state.overlay).cast::<()>() as usize,
-            state.to_t,
+            std::ptr::from_ref(graph.snapshot) as usize,
+            std::ptr::from_ref(graph.overlay).cast::<()>() as usize,
+            graph.to_t,
         );
         let memos = self
             .member_state_memos
@@ -2286,11 +2289,31 @@ impl<'a> ExecutionContext<'a> {
             .entry(key)
             .or_default()
             .clone();
-        scope.const_sid_cache = memos.const_sid_cache;
-        scope.lang_tag_cache = memos.lang_tag_cache;
-        scope.subject_iri_cache = memos.subject_iri_cache;
-        scope.overlay_ops_cache = memos.overlay_ops_cache;
-        scope.translated_overlay_cache = memos.translated_overlay_cache;
+        self.const_sid_cache = memos.const_sid_cache;
+        self.lang_tag_cache = memos.lang_tag_cache;
+        self.subject_iri_cache = memos.subject_iri_cache;
+        self.overlay_ops_cache = memos.overlay_ops_cache;
+        self.translated_overlay_cache = memos.translated_overlay_cache;
+    }
+
+    /// The context of a query of `graph`'s own ledger that reads `graph`
+    /// alone, for a scope of a dataset that spans ledgers: terms are spelled,
+    /// read and bound as that ledger's own, through its index. What runs in it
+    /// is respelled first ([`Respelling`](crate::ir::respell::Respelling)), and
+    /// what it binds is stamped with the ledger as it leaves
+    /// ([`ScopeCrossing`](crate::object_binding::ScopeCrossing)).
+    pub(crate) fn within_member(&self, graph: &GraphRef<'a>) -> Self {
+        let mut scope = self.with_graph_ref(graph);
+        // Its scans may bind ids: every reader inside decodes them.
+        scope.eager_materialization = self.eager_materialization;
+        if !scope.reads_query_store() {
+            // The full-text map holds the query's store's arenas.
+            scope.fulltext_providers = None;
+            scope.fulltext_configured = None;
+            scope.english_lang_id = None;
+        }
+        scope.original_snapshot = graph.snapshot;
+        scope.keep_memos_of(graph);
         scope
     }
 

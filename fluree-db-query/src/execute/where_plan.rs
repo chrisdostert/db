@@ -3251,7 +3251,7 @@ pub fn build_where_operators_seeded_with_needed(
                 let augmented_rwv = augmented_at(i + 1);
                 let augmented_ref = augmented_rwv.as_deref();
 
-                // Correlated UNION: execute each branch per input row (seeded from child).
+                // Correlated UNION: execute each branch per input batch (seeded from child).
                 operator = Some(Box::new(
                     UnionOperator::new(child, branches.clone(), stats.clone(), *planning)
                         .with_out_schema(augmented_ref),

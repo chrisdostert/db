@@ -454,7 +454,8 @@ pub enum WildcardDirection {
 }
 
 impl WildcardDirection {
-    fn order(self) -> RunSortOrder {
+    /// The index order the cursor reads.
+    pub fn order(self) -> RunSortOrder {
         match self {
             Self::Outgoing => RunSortOrder::Spot,
             Self::IncomingRefs => RunSortOrder::Opst,
@@ -485,6 +486,8 @@ pub struct BatchedWildcardCursor {
     projection: ColumnProjection,
     chunks: Vec<Arc<[u64]>>,
     chunk_idx: usize,
+    /// The first chunk whose leaves are not fetched yet.
+    fetched: usize,
     cursor: Option<BinaryCursor>,
     tracker: fluree_db_core::Tracker,
 }
@@ -529,9 +532,32 @@ impl BatchedWildcardCursor {
             projection,
             chunks,
             chunk_idx: 0,
+            fetched: 0,
             cursor: None,
             tracker: fluree_db_core::Tracker::disabled(),
         }
+    }
+
+    /// Fetch, side by side, the leaves the next chunks read, some of them at a
+    /// time, so scattered keys do not each wait for storage.
+    fn fetch_ahead(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let cmp = crate::format::run_record_v2::cmp_v2_for_order(tree.order);
+        let mut leaves = std::collections::BTreeSet::new();
+        while let Some(chunk) = self.chunks.get(self.fetched) {
+            let (lo, hi) = Self::bounds(self.g_id, self.direction, chunk);
+            leaves.extend(tree.branch.find_leaves_in_range(&lo, &hi, cmp));
+            self.fetched += 1;
+            if leaves.len() >= super::binary_index_store::LEAVES_AHEAD {
+                break;
+            }
+        }
+        let next = leaves
+            .into_iter()
+            .take(super::binary_index_store::LEAVES_AHEAD);
+        self.store.fetch_leaves(&tree.branch, next);
     }
 
     /// Charge each leaflet read to `tracker` (a no-op when it is disabled).
@@ -540,7 +566,8 @@ impl BatchedWildcardCursor {
         self
     }
 
-    fn bounds(
+    /// The first and last rows of `keys`, which are sorted.
+    pub fn bounds(
         g_id: GraphId,
         direction: WildcardDirection,
         keys: &[u64],
@@ -579,12 +606,15 @@ impl BatchedWildcardCursor {
     }
 
     pub fn next_batch(&mut self) -> io::Result<Option<WildcardMatches>> {
-        let Some(tree) = &self.tree else {
-            return Ok(None);
-        };
-        while let Some(chunk) = self.chunks.get(self.chunk_idx) {
+        while let Some(chunk) = self.chunks.get(self.chunk_idx).cloned() {
+            if self.fetched == self.chunk_idx {
+                self.fetch_ahead();
+            }
+            let Some(tree) = &self.tree else {
+                return Ok(None);
+            };
             if self.cursor.is_none() {
-                let (lo, hi) = Self::bounds(self.g_id, self.direction, chunk);
+                let (lo, hi) = Self::bounds(self.g_id, self.direction, &chunk);
                 let mut cursor = BinaryCursor::new(
                     Arc::clone(&self.store),
                     tree.order,
@@ -598,18 +628,18 @@ impl BatchedWildcardCursor {
                     self.projection,
                 );
                 cursor.set_to_t(self.to_t);
-                cursor.set_wanted_keys(chunk);
+                cursor.set_wanted_keys(&chunk);
                 self.cursor = Some(cursor.with_tracker(self.tracker.clone()));
             }
             if let Some(batch) = self.cursor.as_mut().unwrap().next_batch()? {
                 let mut rows = Vec::new();
                 match self.direction {
                     WildcardDirection::Outgoing => {
-                        for_each_subject_run(&batch, chunk, |key, row, _| rows.push((key, row)));
+                        for_each_subject_run(&batch, &chunk, |key, row, _| rows.push((key, row)));
                     }
                     WildcardDirection::IncomingRefs => {
                         let (lo, hi) = o_type_run(&batch, OType::IRI_REF.as_u16());
-                        for_each_wanted_run(&batch.o_key, lo, hi, chunk, |key, row| {
+                        for_each_wanted_run(&batch.o_key, lo, hi, &chunk, |key, row| {
                             rows.push((key, row));
                         });
                     }

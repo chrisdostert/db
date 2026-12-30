@@ -965,6 +965,19 @@ impl ScopeCrossing {
         Self { enter, leave }
     }
 
+    /// The crossing between `outer`, whose dataset spans ledgers, and a
+    /// `scope` in one of those ledgers' own context: ids of neither mean
+    /// anything to the other.
+    pub(crate) fn across_ledgers(
+        outer: &crate::context::ExecutionContext<'_>,
+        scope: &crate::context::ExecutionContext<'_>,
+    ) -> Self {
+        Self {
+            enter: outer.term_view(),
+            leave: scope.term_view(),
+        }
+    }
+
     /// Decode the encoded bindings of a row that seeds the scope, when the
     /// scope cannot decode them.
     pub(crate) fn enter(&self, row: &mut [Binding]) -> crate::error::Result<()> {
@@ -1023,6 +1036,29 @@ impl ScopeCrossing {
         }
     }
 
+    /// Every column of `batch` through [`Self::leave`].
+    pub(crate) fn leave_whole(
+        &self,
+        batch: crate::binding::Batch,
+    ) -> crate::error::Result<crate::binding::Batch> {
+        if self.leaves_unchanged() {
+            return Ok(batch);
+        }
+        use crate::group_aggregate::TryCollectVec;
+        let (schema, mut columns, len) = batch.into_parts();
+        if let Some(view) = &self.leave {
+            fetch_terms_ahead(columns.iter().flatten(), view);
+        }
+        for column in &mut columns {
+            *column = std::mem::take(column)
+                .into_iter()
+                .map(|b| self.leave(b))
+                .try_collect_vec()?;
+        }
+        crate::binding::Batch::from_parts(schema, columns, len)
+            .map_err(|e| crate::error::QueryError::Internal(e.to_string()))
+    }
+
     /// A batched scope's output in `schema`: the parent columns (the first
     /// `parent_len`) as they came in, and the scope's own columns leaving
     /// through [`Self::leave_column`]. When nothing decodes and `batch` holds
@@ -1065,6 +1101,28 @@ impl ScopeCrossing {
             _ => Ok(binding),
         }
     }
+}
+
+/// Fetch, side by side, what [`decode_binding`] reads of `bindings` and this
+/// machine does not hold: for a reader about to decode many, one after another.
+pub fn fetch_terms_ahead<'b>(bindings: impl IntoIterator<Item = &'b Binding>, terms: &TermView) {
+    use fluree_db_core::value_id::ObjKind;
+    let (mut subjects, mut strings) = (Vec::new(), Vec::new());
+    for binding in bindings {
+        match binding {
+            Binding::EncodedSid { s_id, .. } => subjects.push(*s_id),
+            Binding::EncodedLit { o_kind, o_key, .. } => {
+                if *o_kind == ObjKind::REF_ID.as_u8() {
+                    subjects.push(*o_key);
+                } else if *o_kind == ObjKind::LEX_ID.as_u8() || *o_kind == ObjKind::JSON_ID.as_u8()
+                {
+                    strings.push(*o_key as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    terms.store().fetch_names_ahead(subjects, strings);
 }
 
 /// An encoded binding's term, read through `terms`: an encoded subject or

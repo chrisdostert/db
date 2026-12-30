@@ -52,7 +52,7 @@ const HOT_REMOTE_LEAF_PROMOTION_TOUCHES: usize = 2;
 const FETCHED_AHEAD: usize = 8;
 /// How many leaves a reader has fetched before it opens the first of them
 /// ([`BinaryIndexStore::ahead`]).
-const LEAVES_AHEAD: usize = 32;
+pub(crate) const LEAVES_AHEAD: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const CAS_HELPER_RUNTIME_THREADS: usize = 2;
 
@@ -1472,7 +1472,11 @@ impl BinaryIndexStore {
 
     /// Fetch, side by side, those of `leaves` of `branch` that this machine
     /// does not hold.
-    fn fetch_leaves(&self, branch: &BranchManifest, leaves: impl IntoIterator<Item = usize>) {
+    pub(crate) fn fetch_leaves(
+        &self,
+        branch: &BranchManifest,
+        leaves: impl IntoIterator<Item = usize>,
+    ) {
         let Some(cs) = self.cas.as_ref() else {
             return;
         };

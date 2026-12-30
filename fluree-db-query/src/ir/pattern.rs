@@ -68,6 +68,15 @@ pub struct SubqueryPattern {
 }
 
 impl SubqueryPattern {
+    /// Visit the expressions evaluated after the WHERE (HAVING, per-group binds
+    /// and ORDER BY keys), to change them.
+    pub(crate) fn for_each_modifier_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        if let Some(grouping) = &mut self.grouping {
+            grouping.for_each_expression_mut(f);
+        }
+        self.order_binds.iter_mut().for_each(|(_, expr)| f(expr));
+    }
+
     /// Create a new subquery pattern
     pub fn new(select: Vec<VarId>, patterns: Vec<Pattern>) -> Self {
         Self {

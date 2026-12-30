@@ -2053,6 +2053,12 @@ impl Operator for NestedLoopJoinOperator {
                 continue;
             }
 
+            // Nothing reads the rows of the last wildcard flush any more.
+            if self.wildcard_direction.is_some() && self.batched_accumulator.is_empty() {
+                self.stored_left_batches.clear();
+                self.current_left_batch_stored_idx = None;
+            }
+
             // 4. Need to process more left rows
             if self.current_left_batch.is_none() {
                 ctx.check_cancelled()?;
@@ -2686,7 +2692,7 @@ impl NestedLoopJoinOperator {
 
         let accum_len = self.batched_accumulator.len();
         if let Some(direction) = self.wildcard_direction {
-            self.wildcard_stream = Some(wildcard::WildcardJoin::new(self, ctx));
+            self.wildcard_stream = Some(wildcard::WildcardJoin::new(self, ctx)?);
             tracing::debug!(?direction, accum_len, "batched wildcard join engaged");
             return Ok(());
         }
@@ -2884,8 +2890,9 @@ impl NestedLoopJoinOperator {
         let admitted =
             crate::fast_path_common::probe_lane_admission(ctx, preds, self.batched_lane_output());
         if self.wildcard_direction.is_some() {
-            // The shared cursor reads persisted state only. Keep the first
-            // query lane restricted to HEAD, one ledger/graph, and no novelty.
+            // The shared cursor reads persisted state only, of one graph at
+            // HEAD: rows whose key novelty touches go per-row
+            // (`WildcardJoin::new`).
             return Ok(
                 if !matches!(admitted, Some(ProbeLanePlan::Decline))
                     && !crate::fast_paths_disabled()
@@ -2895,7 +2902,6 @@ impl NestedLoopJoinOperator {
                     && !ctx.eager_materialization
                     && !ctx.reasoning_active
                     && matches!(ctx.active_graphs(), ActiveGraphs::Single)
-                    && ctx.overlay_free_single_graph()
                     && ctx.binary_store().is_some_and(|s| ctx.to_t >= s.max_t())
                 {
                     ProbeLanePlan::Clean

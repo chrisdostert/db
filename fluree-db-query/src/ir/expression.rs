@@ -303,6 +303,50 @@ impl Expression {
         }
     }
 
+    /// Visit every constant this expression holds outside its embedded
+    /// patterns ([`Self::for_each_embedded_patterns_mut`] visits those).
+    pub(crate) fn for_each_constant_mut(&mut self, f: &mut dyn FnMut(&mut Expression)) {
+        match self {
+            Expression::Var(_) | Expression::Exists { .. } => {}
+            Expression::Const(_) | Expression::Resolved(_) => f(self),
+            Expression::Call { args, .. } => {
+                for a in args {
+                    a.for_each_constant_mut(f);
+                }
+            }
+            Expression::Map(entries) => {
+                for (_, v) in entries {
+                    v.for_each_constant_mut(f);
+                }
+            }
+            Expression::ListComprehension {
+                list, filter, map, ..
+            } => {
+                list.for_each_constant_mut(f);
+                for x in [filter, map].into_iter().flatten() {
+                    x.for_each_constant_mut(f);
+                }
+            }
+            Expression::Reduce {
+                init, list, body, ..
+            } => {
+                for x in [init, list, body] {
+                    x.for_each_constant_mut(f);
+                }
+            }
+            Expression::ListPredicate {
+                list, predicate, ..
+            } => {
+                list.for_each_constant_mut(f);
+                predicate.for_each_constant_mut(f);
+            }
+            Expression::Member { target, .. } => target.for_each_constant_mut(f),
+            Expression::PatternComprehension { projection, .. } => {
+                projection.for_each_constant_mut(f);
+            }
+        }
+    }
+
     /// Visit every pattern list embedded in this expression — EXISTS / NOT
     /// EXISTS sub-patterns (`FILTER(EXISTS { … } && …)`, `BIND(EXISTS { … }
     /// AS ?x)`) and pattern comprehensions — recursing through

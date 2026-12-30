@@ -7,8 +7,11 @@
 //!   part of the range of `?g`)
 //!
 //! Key semantics:
-//! - GraphOperator is a **correlated operator** (like EXISTS/Subquery)
-//! - For each parent row, inner patterns are executed in the appropriate graph context
+//! - `GRAPH <iri>` executes its inner patterns once over a whole parent batch,
+//!   which seeds them: every row is of one graph, so the joins inside look up
+//!   (and fetch) what the batch needs together, not a row at a time
+//! - `GRAPH ?g` is **correlated** (like EXISTS/Subquery): its graph is each
+//!   row's own, so the inner patterns are executed for each row and graph
 //! - ?g is bound as an IRI term, in the form the context binds any IRI
 //!   (`ExecutionContext::iri_binding`). Per the SPARQL algebra the
 //!   `{?g → graph}` binding is JOINED with the inner solutions: an inner
@@ -42,7 +45,7 @@
 //! 1. Receives input solutions from child operator
 //! 2. For each input row, determines which graph(s) to query
 //! 3. Switches active graph in ExecutionContext via `with_active_graph()`
-//! 4. Executes inner patterns seeded with parent row bindings
+//! 4. Executes inner patterns seeded with the parent batch, or a row of it
 //! 5. Merges results with parent row (like SubqueryOperator)
 
 use crate::binary_scan::BinaryScanOperator;
@@ -50,7 +53,9 @@ use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
+use crate::ir::respell::{can_respell, Respelling};
 use crate::ir::{GraphName, Pattern, Ref, Term, TriplePattern};
+use crate::object_binding::ScopeCrossing;
 use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::r2rml::{
     r2rml_unsupported_pattern_error, rewrite_patterns_for_r2rml_source, unsupported_subscope_error,
@@ -92,8 +97,9 @@ async fn r2rml_mapping_for_rewrite(
 
 /// GRAPH pattern operator - scopes inner patterns to a specific graph
 ///
-/// This is a correlated operator: for each input row, it executes the inner
-/// patterns in the appropriate graph context (determined by the graph name).
+/// Executes the inner patterns in the appropriate graph context (determined by
+/// the graph name): once for an input batch in a named graph, for each input
+/// row where the graph is a variable's.
 pub struct GraphOperator {
     /// Child operator providing input solutions
     child: BoxedOperator,
@@ -145,6 +151,9 @@ pub struct GraphOperator {
     primed_hits: Option<Option<rustc_hash::FxHashSet<GraphId>>>,
     /// The inner subplan being read, streaming its output batch by batch.
     stream: Option<InnerStream>,
+    /// Whether the inner patterns can run in another ledger's own context
+    /// ([`can_respell`]).
+    can_respell: bool,
 }
 
 /// One queued inner execution: a parent row's subplan in one graph.
@@ -160,17 +169,62 @@ struct GraphWork {
     unreadable_is_empty: bool,
 }
 
+/// How a graph is read.
+enum Scope {
+    /// In the query's terms: a dataset of one ledger, or none.
+    Query,
+    /// A graph of a dataset that spans ledgers, in its ledger's own context
+    /// ([`ExecutionContext::within_member`]). What the subplan binds is stamped
+    /// with the ledger as it leaves.
+    Member(Arc<str>),
+    /// Such a graph under patterns that can't leave the query's terms
+    /// ([`can_respell`]), or a graph source: every scan stamps what it binds
+    /// with this ledger.
+    Stamped(Arc<str>),
+}
+
+impl Scope {
+    /// The context the subplan over `graph_iri` runs in.
+    fn context<'a>(
+        &self,
+        ctx: &ExecutionContext<'a>,
+        graph_iri: &Arc<str>,
+    ) -> ExecutionContext<'a> {
+        let member = || ctx.dataset.and_then(|ds| ds.named_graph(graph_iri));
+        match self {
+            Scope::Member(_) => ctx.within_member(member().expect("the scope's member")),
+            Scope::Query => ctx.with_active_graph(graph_iri.clone()),
+            Scope::Stamped(ledger_id) => {
+                let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
+                // A stamp decodes a `Sid`, not a scan's late-materialized id.
+                graph_ctx.eager_materialization = true;
+                // The scans inside already stamp (the dataset spans ledgers),
+                // but a BIND-minted term, a VALUES cell, and a property path do
+                // not unless the context arms it, and each of those lands next
+                // to stamped scan output, where a raw `Sid` never unifies. Same
+                // machinery as the cross-ledger SERVICE path.
+                graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
+                graph_ctx
+            }
+        }
+    }
+
+    /// The ledger to stamp what leaves the scope with.
+    fn stamp(&self) -> Option<&Arc<str>> {
+        match self {
+            Scope::Query => None,
+            Scope::Member(ledger_id) | Scope::Stamped(ledger_id) => Some(ledger_id),
+        }
+    }
+}
+
 /// An inner subplan kept open across `next_batch` calls, so its rows stream
 /// out as it produces them instead of being buffered whole (a graph source's
 /// answer can be far larger than memory).
 struct InnerStream {
     inner: BoxedOperator,
     graph_iri: Arc<str>,
-    /// Provenance to stamp on each batch, for a multi-ledger dataset.
-    stamp_ledger_id: Option<Arc<str>>,
-    /// Whether the graph context also stamps scan output itself (the per-row
-    /// path arms it; see [`GraphOperator::open_in_graph`]).
-    arm_scan_provenance: bool,
+    scope: Scope,
     /// The parent row each output row starts with (the per-row path). `None`
     /// for the batched path, whose inner output carries the parent columns.
     parent_row: Option<Vec<Binding>>,
@@ -179,7 +233,7 @@ struct InnerStream {
     bind_graph: Option<(VarId, Binding)>,
     /// How the bindings this scope produces leave it for the outer context,
     /// built once when the subplan opens.
-    crossing: crate::object_binding::ScopeCrossing,
+    crossing: ScopeCrossing,
     /// Net bytes the subplan recorded against the query budget during its own
     /// calls, released when it is exhausted: its build tables drop with it.
     /// Measured inside each call, because the operators above run between
@@ -240,6 +294,7 @@ impl GraphOperator {
             GraphName::Iri(_) => false,
         };
 
+        let can_respell = !planning.is_history() && can_respell(&inner_patterns);
         Self {
             child,
             graph_name,
@@ -256,6 +311,7 @@ impl GraphOperator {
             skip: None,
             primed_hits: None,
             stream: None,
+            can_respell,
         }
     }
 
@@ -416,51 +472,35 @@ impl GraphOperator {
         })
     }
 
-    /// Execute inner patterns in a specific graph, seeded with parent row
+    /// Whether a single ledger reads `iri` as a graph, and if it does,
+    /// whether as an R2RML graph source: a registered user graph and a name of
+    /// the default graph (`single_db_names_default_graph`) are its own.
+    async fn single_db_graph(ctx: &ExecutionContext<'_>, iri: &Arc<str>) -> Result<Option<bool>> {
+        if ctx.single_db_user_graph_id(iri).is_some() || ctx.single_db_names_default_graph(iri) {
+            return Ok(Some(false));
+        }
+        let is_source = ctx.r2rml_graph_ids.contains(iri.as_ref())
+            || match ctx.r2rml_provider {
+                Some(provider) => provider.has_r2rml_mapping(iri).await?,
+                None => false,
+            };
+        Ok(is_source.then_some(true))
+    }
+
+    /// Execute inner patterns in a specific graph, seeded with `row` of the
+    /// parent batch, or with the whole batch when every row reads this graph.
+    ///
+    /// A whole batch answers what its rows would one by one: the inner
+    /// operators join each solution to the row that seeds it, as they do for a
+    /// group outside any GRAPH.
     async fn open_in_graph(
         &mut self,
         ctx: &ExecutionContext<'_>,
         parent_batch: &Batch,
-        row_idx: usize,
+        row: Option<usize>,
         graph_iri: Arc<str>,
         bind_graph: Option<(VarId, Binding)>,
     ) -> Result<()> {
-        // Switch to the named graph context
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
-        crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        // Cross-ledger provenance for GRAPH patterns.
-        //
-        // Inside a `GRAPH <iri> { .. }` scope only one graph is active, so the
-        // inner `DatasetOperator`'s multi-ledger check (which compares the
-        // *active* graphs) is always false and it never stamps. The inner scan
-        // therefore emits plain `Binding::Sid` values encoded against this
-        // graph's namespace table. If the surrounding dataset spans multiple
-        // ledgers, those SIDs would later be decoded against the formatter's
-        // primary view (a different ledger), silently mis-decoding the IRI.
-        //
-        // When the dataset is multi-ledger, stamp inner results with this
-        // graph's home ledger so they carry `Binding::IriMatch` provenance —
-        // matching what `DatasetOperator` produces for the union (non-GRAPH)
-        // path. Forcing eager materialization makes the inner scan resolve
-        // `Binding::Sid` rather than late-materialized `Binding::EncodedSid`,
-        // which `stamp_provenance` cannot decode without the binary store.
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if let Some(ledger_id) = &stamp_ledger_id {
-            graph_ctx.eager_materialization = true;
-            // The scans inside already stamp (the dataset spans ledgers), but
-            // a BIND-minted term, a VALUES cell, and a property path do not
-            // unless the context arms it — and each of those lands next to
-            // stamped scan output, where a raw `Sid` never unifies. Same
-            // machinery as the cross-ledger SERVICE path.
-            graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-        }
-
         // Check if this graph is backed by an R2RML mapping.
         // Prefer the precomputed set (populated in runner.rs from the query's
         // graphs), but fall back to asking the provider dynamically for the
@@ -478,6 +518,31 @@ impl GraphOperator {
             provider.has_r2rml_mapping(&graph_iri).await?
         } else {
             false
+        };
+
+        // In a dataset that spans ledgers, what the graph binds is spelled in
+        // its own ledger's table, so it leaves the scope stamped with that
+        // ledger (`Binding::IriMatch`), as `DatasetOperator` binds the default
+        // graph's: a bare `Sid` would be read through another ledger's.
+        let member = ctx
+            .dataset
+            .filter(|ds| ds.spans_multiple_ledgers())
+            .and_then(|ds| ds.named_graph(graph_iri.as_ref()));
+        let scope = match member {
+            None => Scope::Query,
+            Some(graph) if self.can_respell && !is_r2rml_gs => {
+                Scope::Member(Arc::clone(&graph.ledger_id))
+            }
+            Some(graph) => Scope::Stamped(Arc::clone(&graph.ledger_id)),
+        };
+        let graph_ctx = scope.context(ctx, &graph_iri);
+        crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
+        let respelling = match scope {
+            Scope::Member(_) => Some(Respelling::new(
+                ctx.original_snapshot,
+                graph_ctx.original_snapshot,
+            )),
+            Scope::Query | Scope::Stamped(_) => None,
         };
 
         // Determine which patterns to use (rewritten for R2RML or original)
@@ -515,6 +580,8 @@ impl GraphOperator {
             }
 
             std::borrow::Cow::Owned(rewrite_result.patterns)
+        } else if let Some(respelling) = &respelling {
+            std::borrow::Cow::Owned(respelling.patterns(&self.inner_patterns))
         } else {
             std::borrow::Cow::Borrowed(&self.inner_patterns)
         };
@@ -531,42 +598,55 @@ impl GraphOperator {
         //
         // Bindings cross to and from this graph encoded (an arena literal
         // carries its graph), unless one side cannot decode them.
-        let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
-        let mut row: Vec<Binding> = parent_batch
-            .row_view(row_idx)
-            .expect("row_idx must be valid for batch")
-            .to_vec();
-        crossing.enter(&mut row)?;
-        let seed = match &bind_graph {
-            Some((var, name)) if self.seed_graph_var && !parent_batch.schema().contains(var) => {
-                let mut schema_vec = parent_batch.schema().to_vec();
-                schema_vec.push(*var);
-                row.push(name.clone());
-                if stamp_ledger_id.is_some() {
-                    row = crate::dataset_operator::stamp_seed_row(row, ctx);
-                }
-                SeedOperator::from_row(Arc::from(schema_vec.into_boxed_slice()), row)
+        let crossing = match scope {
+            Scope::Member(_) => ScopeCrossing::across_ledgers(ctx, &graph_ctx),
+            Scope::Query | Scope::Stamped(_) => ScopeCrossing::between(ctx, &graph_ctx),
+        };
+        // Across a ledger boundary the parent's names are respelled for the
+        // ledger they enter, or its raw `Sid`s stamped in the requester's (see
+        // `stamp_seed`) where the query's terms stay.
+        let enter = |mut bindings: Vec<Binding>| match (&scope, &respelling) {
+            (_, Some(respelling)) => {
+                respelling.bindings(&mut bindings);
+                bindings
             }
-            // Across a ledger boundary the parent's raw `Sid`s are stamped in
-            // the requester's ledger before seeding (see `stamp_seed_row`).
-            _ if stamp_ledger_id.is_some() => SeedOperator::from_row(
-                Arc::from(parent_batch.schema().to_vec().into_boxed_slice()),
-                crate::dataset_operator::stamp_seed_row(row, ctx),
-            ),
-            _ => SeedOperator::from_row(
-                Arc::from(parent_batch.schema().to_vec().into_boxed_slice()),
-                row,
-            ),
+            (Scope::Stamped(_), None) => crate::dataset_operator::stamp_seed(bindings, ctx),
+            _ => bindings,
+        };
+        let seed: BoxedOperator = match row {
+            Some(row) => {
+                let mut schema = parent_batch.schema().to_vec();
+                let mut row = parent_batch
+                    .row_view(row)
+                    .expect("row must be valid for batch")
+                    .to_vec();
+                crossing.enter(&mut row)?;
+                if let Some((var, name)) = &bind_graph {
+                    if self.seed_graph_var && !schema.contains(var) {
+                        schema.push(*var);
+                        row.push(name.clone());
+                    }
+                }
+                Box::new(SeedOperator::from_row(schema.into(), enter(row)))
+            }
+            None => {
+                let mut batch = crossing.enter_batch(parent_batch)?;
+                if scope.stamp().is_some() {
+                    let (schema, columns, len) = batch.into_parts();
+                    let columns = columns.into_iter().map(enter).collect();
+                    batch = Batch::from_parts(schema, columns, len)
+                        .map_err(|e| crate::error::QueryError::Internal(e.to_string()))?;
+                }
+                Box::new(BatchSeedOperator::from_batch(batch))
+            }
+        };
+        let planning = match scope {
+            Scope::Member(_) => self.planning.within_member(),
+            Scope::Query | Scope::Stamped(_) => self.planning,
         };
         let mut inner = crate::analyze::adopt(
-            build_where_operators_seeded(
-                Some(Box::new(seed)),
-                &patterns_to_execute,
-                None,
-                None,
-                &self.planning,
-            )?,
-            0,
+            build_where_operators_seeded(Some(seed), &patterns_to_execute, None, None, &planning)?,
+            u32::from(row.is_none()),
         );
 
         if let Some(budget) = self.row_budget {
@@ -576,7 +656,7 @@ impl GraphOperator {
             inner.set_topk(ordering, *k);
         }
         // Rebuild-boundary memory accounting (D1): this correlated inner subplan is
-        // rebuilt per parent row and is dropped when it is exhausted, so what it
+        // rebuilt per parent row or batch and is dropped when it is exhausted, so what it
         // records (hash-join / GROUP BY / fused-dim build tables) is provably freed
         // then and released in `next_streamed`. Without the release the counter
         // grows ~N× the true one-build peak across N rebuilds and false-aborts a
@@ -584,123 +664,19 @@ impl GraphOperator {
         let mem_before = graph_ctx.mem_used();
         inner.open(&graph_ctx).await?;
         let charged = graph_ctx.mem_used() as isize - mem_before as isize;
-        let parent_row = self
-            .child
-            .schema()
-            .iter()
-            .map(|var| {
-                parent_batch
-                    .get(row_idx, *var)
-                    .cloned()
-                    .unwrap_or(Binding::Unbound)
-            })
-            .collect();
-        self.stream = Some(InnerStream {
-            inner,
-            graph_iri,
-            arm_scan_provenance: stamp_ledger_id.is_some(),
-            stamp_ledger_id,
-            parent_row: Some(parent_row),
-            bind_graph,
-            crossing,
-            charged,
+        let parent_row = row.map(|row| {
+            let of = |var: &VarId| parent_batch.get(row, *var).cloned();
+            let schema = self.child.schema().iter();
+            schema
+                .map(|var| of(var).unwrap_or(Binding::Unbound))
+                .collect()
         });
-        Ok(())
-    }
-
-    /// R2RML fast path: run a concrete-IRI graph-source block once over the
-    /// WHOLE parent batch (uncorrelated), so the inner R2RML scan hash-joins all
-    /// parent rows in a single pass instead of re-scanning the table per parent
-    /// row (which is O(parent_rows × table_rows)).
-    ///
-    /// Sound because an R2RML block is a pure conjunction of scans + filters
-    /// (the caller has verified the source and the rewrite rejects unconvertible
-    /// patterns): running it once over the batch and hash-joining on the shared
-    /// variables yields exactly the per-row correlated result.
-    async fn open_graph_batched(
-        &mut self,
-        ctx: &ExecutionContext<'_>,
-        parent_batch: &Batch,
-        graph_iri: Arc<str>,
-    ) -> Result<()> {
-        let mut graph_ctx = ctx.with_active_graph(graph_iri.clone());
-        crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
-
-        let stamp_ledger_id: Option<Arc<str>> = match &ctx.dataset {
-            Some(ds) if ds.spans_multiple_ledgers() => ds
-                .named_graph(graph_iri.as_ref())
-                .map(|g| Arc::clone(&g.ledger_id)),
-            _ => None,
-        };
-        if stamp_ledger_id.is_some() {
-            graph_ctx.eager_materialization = true;
-        }
-
-        let mapping = r2rml_mapping_for_rewrite(ctx, &graph_iri).await?;
-        let rewrite_result = rewrite_patterns_for_r2rml_source(
-            ctx,
-            &crate::list_view::without_list_view(&self.inner_patterns),
-            &graph_iri,
-            mapping.as_deref(),
-            ctx.trust_fk_refs,
-        )
-        .await?;
-        if rewrite_result.unconverted_count > 0 {
-            return Err(r2rml_unsupported_pattern_error(
-                &graph_iri,
-                rewrite_result.unconverted_count,
-            ));
-        }
-        // Non-lowered sub-scope patterns (property/shortest paths, subqueries)
-        // that would silently evaluate against the R2RML source's empty native
-        // index — fail loudly rather than return a wrong empty result.
-        if !rewrite_result.unsupported.is_empty() {
-            return Err(unsupported_subscope_error(
-                &[&graph_iri],
-                &rewrite_result.unsupported,
-            ));
-        }
-
-        // The parent batch seeds the source: encoded, unless the source scope
-        // cannot decode what the outer context binds (an outer union of
-        // graphs over a store the source scope does not read).
-        let crossing = crate::object_binding::ScopeCrossing::between(ctx, &graph_ctx);
-        let seed = BatchSeedOperator::from_batch(crossing.enter_batch(parent_batch)?);
-        let mut inner = crate::analyze::adopt(
-            build_where_operators_seeded(
-                Some(Box::new(seed)),
-                &rewrite_result.patterns,
-                None,
-                None,
-                &self.planning,
-            )?,
-            1,
-        );
-        // Forward a downstream LIMIT budget so the inner scan early-terminates
-        // instead of streaming the whole table out. Correctness
-        // is bounded by the outer LIMIT; a per-parent-batch budget can over-read
-        // across parent batches but never under-reads.
-        if let Some(budget) = self.row_budget {
-            inner.set_row_budget(budget);
-        }
-        if let Some((ordering, k)) = &self.topk {
-            inner.set_topk(ordering, *k);
-        }
-        // Rebuild-boundary memory accounting (D1): this correlated inner subplan is
-        // rebuilt per parent batch and is dropped when it is exhausted, so what it
-        // records (hash-join / GROUP BY / fused-dim / parent-lookup builds) is
-        // provably freed then and released in `close_batched`. Count only what it
-        // records during its own calls: the operators above run between calls.
-        let mem_before = graph_ctx.mem_used();
-        inner.open(&graph_ctx).await?;
-        let charged = graph_ctx.mem_used() as isize - mem_before as isize;
         self.stream = Some(InnerStream {
             inner,
             graph_iri,
-            stamp_ledger_id,
-            arm_scan_provenance: false,
-            parent_row: None,
-            bind_graph: None,
+            scope,
+            parent_row,
+            bind_graph,
             crossing,
             charged,
         });
@@ -716,13 +692,7 @@ impl GraphOperator {
             let Some(st) = self.stream.as_mut() else {
                 return Ok(None);
             };
-            let mut graph_ctx = ctx.with_active_graph(st.graph_iri.clone());
-            if let Some(ledger_id) = &st.stamp_ledger_id {
-                graph_ctx.eager_materialization = true;
-                if st.arm_scan_provenance {
-                    graph_ctx.scan_provenance_ledger = Some(Arc::clone(ledger_id));
-                }
-            }
+            let graph_ctx = st.scope.context(ctx, &st.graph_iri);
             let mem_before = graph_ctx.mem_used();
             let next = st.inner.next_batch(&graph_ctx).await;
             st.charged += graph_ctx.mem_used() as isize - mem_before as isize;
@@ -737,17 +707,19 @@ impl GraphOperator {
             if batch.is_empty() {
                 continue;
             }
-            // Stamp cross-ledger provenance before merging so the formatter
-            // decodes SIDs against this graph's home ledger (see `open_in_graph`).
-            let batch = match &st.stamp_ledger_id {
+            // What leaves for another ledger's terms is decoded, then stamped
+            // with this graph's (see `open_in_graph`). A parent column the
+            // batch carries leaves too, as it was respelled on the way in.
+            let crossing = &st.crossing;
+            let batch = match st.scope.stamp() {
                 Some(ledger_id) => {
-                    crate::dataset_operator::stamp_provenance(batch, ledger_id, &graph_ctx)?
+                    let batch = crossing.leave_whole(batch)?;
+                    crate::dataset_operator::stamp_provenance(batch, ledger_id, ctx)?
                 }
                 None => batch,
             };
             // Only the columns this scope binds leave through the crossing; the
             // parent columns keep the outer graph's handles.
-            let crossing = &st.crossing;
             let out = match &st.parent_row {
                 // Batched: the inner output already carries the parent columns
                 // (threaded through the multi-row seed) plus the new vars.
@@ -913,7 +885,7 @@ impl Operator for GraphOperator {
                     .open_in_graph(
                         ctx,
                         &parent_batch,
-                        work.row_idx,
+                        Some(work.row_idx),
                         work.graph_iri,
                         work.bind_graph,
                     )
@@ -936,176 +908,105 @@ impl Operator for GraphOperator {
                 }
             };
 
-            // Fast path: a concrete-IRI R2RML graph source in single-db mode.
-            // Run the whole parent batch through ONE uncorrelated scan so the
-            // inner R2RML hash join joins all parent rows at once, instead of
-            // re-scanning the table per parent row.
-            if ctx.explicit_dataset().is_none() {
-                if let GraphName::Iri(iri) = &graph_name {
-                    let is_user_graph = ctx.single_db_user_graph_id(iri).is_some();
-                    let is_alias = ctx.single_db_names_default_graph(iri);
-                    let is_r2rml_gs = !is_user_graph
-                        && !is_alias
-                        && if ctx.r2rml_graph_ids.contains(iri.as_ref()) {
-                            true
-                        } else if let Some(provider) = ctx.r2rml_provider {
-                            provider.has_r2rml_mapping(iri).await?
-                        } else {
-                            false
-                        };
-                    if is_r2rml_gs {
-                        self.open_graph_batched(ctx, &parent_batch, iri.clone())
+            let var = match &graph_name {
+                // One graph for every row: read it, if there is one, once for all.
+                GraphName::Iri(iri) => {
+                    let is_there = match ctx.explicit_dataset() {
+                        Some(ds) => ds.has_named_graph(iri),
+                        None => {
+                            ctx.refuse_dropped_graph(iri)?;
+                            Self::single_db_graph(ctx, iri).await?.is_some()
+                        }
+                    };
+                    if is_there {
+                        self.open_in_graph(ctx, &parent_batch, None, iri.clone(), None)
                             .await?;
-                        continue;
                     }
+                    continue;
                 }
-            }
-
-            // A concrete graph is a dataset member, or not, for every row alike:
-            // look it up once per batch.
-            let iri_in_dataset = match (&graph_name, ctx.explicit_dataset()) {
-                (GraphName::Iri(iri), Some(ds)) => ds.has_named_graph(iri),
-                _ => false,
+                GraphName::Var(var) => var,
             };
 
             // Queue each parent row's executions (run one at a time, streaming).
             let mut work: std::collections::VecDeque<GraphWork> = std::collections::VecDeque::new();
             for row_idx in 0..parent_batch.len() {
-                match &graph_name {
-                    GraphName::Iri(iri) => {
-                        // Concrete graph: run inner patterns in that graph
-                        // If graph doesn't exist in dataset → empty result
-                        if ctx.explicit_dataset().is_some() {
-                            if iri_in_dataset {
+                // Check if ?g is already bound in parent row
+                if let Some(binding) = parent_batch.get(row_idx, *var) {
+                    if let Some(bound_iri) = Self::extract_graph_iri_from_binding(ctx, binding)? {
+                        // ?g already bound: use only that graph, read by
+                        // its member's own name, which another spelling
+                        // of that name resolves to once here rather than
+                        // at every scan inside.
+                        if let Some(ds) = ctx.explicit_dataset() {
+                            if let Some(member) = ds.member_name(&bound_iri) {
                                 work.push_back(GraphWork {
                                     row_idx,
-                                    graph_iri: iri.clone(),
+                                    graph_iri: member,
                                     bind_graph: None,
                                     unreadable_is_empty: false,
                                 });
                             }
-                            // else: graph not found → no output for this row
+                            // else: graph not found → no output
                         } else {
-                            // Single-db: a registered user graph, a name of
-                            // the default graph (`single_db_names_default_graph`),
-                            // or an R2RML graph source.
-                            ctx.refuse_dropped_graph(iri)?;
-                            let is_user_graph = ctx.single_db_user_graph_id(iri).is_some();
-                            let is_alias = ctx.single_db_names_default_graph(iri);
-                            let is_r2rml_gs = !is_user_graph
-                                && !is_alias
-                                && if ctx.r2rml_graph_ids.contains(iri.as_ref()) {
-                                    true
-                                } else if let Some(provider) = ctx.r2rml_provider {
-                                    provider.has_r2rml_mapping(iri).await?
-                                } else {
-                                    false
-                                };
-
-                            if is_user_graph || is_alias || is_r2rml_gs {
+                            // Single-db: same resolution as the concrete arm,
+                            // except for an IRI the data supplied that names a
+                            // graph source no query reads as a graph. A
+                            // constant naming it is refused; here it is a graph
+                            // outside the dataset, so this binding yields no
+                            // rows (SPARQL's answer) and the query goes on.
+                            let source = match Self::single_db_graph(ctx, &bound_iri).await {
+                                Err(e) if e.is_unreadable_graph_source() => None,
+                                source => source?,
+                            };
+                            if let Some(is_source) = source {
                                 work.push_back(GraphWork {
                                     row_idx,
-                                    graph_iri: iri.clone(),
+                                    graph_iri: bound_iri,
                                     bind_graph: None,
-                                    unreadable_is_empty: false,
+                                    // An empty mapping surfaces only when the
+                                    // rewrite compiles it, as the work opens.
+                                    unreadable_is_empty: is_source,
                                 });
                             }
                         }
                     }
-                    GraphName::Var(var) => {
-                        // Check if ?g is already bound in parent row
-                        if let Some(binding) = parent_batch.get(row_idx, *var) {
-                            if let Some(bound_iri) =
-                                Self::extract_graph_iri_from_binding(ctx, binding)?
+                    // else: binding exists but isn't a string IRI → no output
+                } else {
+                    // ?g unbound: iterate ALL named graphs, bind ?g
+                    if let Some(ds) = ctx.explicit_dataset() {
+                        for iri in ds.named_graph_iris() {
+                            work.push_back(GraphWork {
+                                row_idx,
+                                bind_graph: Some((*var, ctx.iri_binding(&iri))),
+                                graph_iri: iri,
+                                unreadable_is_empty: false,
+                            });
+                        }
+                    } else {
+                        // Single-db: bind ?g to each registered user
+                        // graph (empty graphs emit no rows), under a
+                        // name that reads it back. The default graph is
+                        // NOT enumerated: per SPARQL 1.1, `GRAPH ?g`
+                        // ranges over named graphs only (issue
+                        // #1442 dropped the #1279 implicit
+                        // enumeration). It remains explicitly
+                        // addressable by the ledger's own address in
+                        // the arms above.
+                        if self.pooled_hits.is_none() {
+                            self.pooled_hits = Some(self.probe_pooled_graphs(ctx).await?);
+                        }
+                        for graph in ctx.single_db_user_graphs() {
+                            if self.pooled_graph_ruled_out(ctx, graph.g_id)
+                                || self.skipped(graph.g_id)
                             {
-                                // ?g already bound: use only that graph, read by
-                                // its member's own name, which another spelling
-                                // of that name resolves to once here rather than
-                                // at every scan inside.
-                                if let Some(ds) = ctx.explicit_dataset() {
-                                    if let Some(member) = ds.member_name(&bound_iri) {
-                                        work.push_back(GraphWork {
-                                            row_idx,
-                                            graph_iri: member,
-                                            bind_graph: None,
-                                            unreadable_is_empty: false,
-                                        });
-                                    }
-                                    // else: graph not found → no output
-                                } else {
-                                    // Single-db: same resolution as the concrete arm,
-                                    // except for an IRI the data supplied that names a
-                                    // graph source no query reads as a graph. A
-                                    // constant naming it is refused; here it is a graph
-                                    // outside the dataset, so this binding yields no
-                                    // rows (SPARQL's answer) and the query goes on.
-                                    let is_user_graph =
-                                        ctx.single_db_user_graph_id(&bound_iri).is_some();
-                                    let is_alias = ctx.single_db_names_default_graph(&bound_iri);
-                                    let is_r2rml_gs = !is_user_graph
-                                        && !is_alias
-                                        && if ctx.r2rml_graph_ids.contains(bound_iri.as_ref()) {
-                                            true
-                                        } else if let Some(provider) = ctx.r2rml_provider {
-                                            match provider.has_r2rml_mapping(&bound_iri).await {
-                                                Err(e) if e.is_unreadable_graph_source() => false,
-                                                probed => probed?,
-                                            }
-                                        } else {
-                                            false
-                                        };
-
-                                    if is_user_graph || is_alias || is_r2rml_gs {
-                                        work.push_back(GraphWork {
-                                            row_idx,
-                                            graph_iri: bound_iri,
-                                            bind_graph: None,
-                                            // An empty mapping surfaces only when the
-                                            // rewrite compiles it, as the work opens.
-                                            unreadable_is_empty: is_r2rml_gs,
-                                        });
-                                    }
-                                }
+                                continue;
                             }
-                            // else: binding exists but isn't a string IRI → no output
-                        } else {
-                            // ?g unbound: iterate ALL named graphs, bind ?g
-                            if let Some(ds) = ctx.explicit_dataset() {
-                                for iri in ds.named_graph_iris() {
-                                    work.push_back(GraphWork {
-                                        row_idx,
-                                        bind_graph: Some((*var, ctx.iri_binding(&iri))),
-                                        graph_iri: iri,
-                                        unreadable_is_empty: false,
-                                    });
-                                }
-                            } else {
-                                // Single-db: bind ?g to each registered user
-                                // graph (empty graphs emit no rows), under a
-                                // name that reads it back. The default graph is
-                                // NOT enumerated: per SPARQL 1.1, `GRAPH ?g`
-                                // ranges over named graphs only (issue
-                                // #1442 dropped the #1279 implicit
-                                // enumeration). It remains explicitly
-                                // addressable by the ledger's own address in
-                                // the arms above.
-                                if self.pooled_hits.is_none() {
-                                    self.pooled_hits = Some(self.probe_pooled_graphs(ctx).await?);
-                                }
-                                for graph in ctx.single_db_user_graphs() {
-                                    if self.pooled_graph_ruled_out(ctx, graph.g_id)
-                                        || self.skipped(graph.g_id)
-                                    {
-                                        continue;
-                                    }
-                                    work.push_back(GraphWork {
-                                        row_idx,
-                                        graph_iri: graph.iri,
-                                        bind_graph: Some((*var, graph.binding)),
-                                        unreadable_is_empty: false,
-                                    });
-                                }
-                            }
+                            work.push_back(GraphWork {
+                                row_idx,
+                                graph_iri: graph.iri,
+                                bind_graph: Some((*var, graph.binding)),
+                                unreadable_is_empty: false,
+                            });
                         }
                     }
                 }

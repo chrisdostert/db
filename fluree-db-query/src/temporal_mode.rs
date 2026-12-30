@@ -232,6 +232,23 @@ impl PlanningContext {
         planning
     }
 
+    /// Plan for a scope that reads one graph of one ledger in that ledger's
+    /// own context ([`ExecutionContext::within_member`]), whatever the dataset
+    /// around it.
+    ///
+    /// [`ExecutionContext::within_member`]: crate::context::ExecutionContext::within_member
+    pub(crate) fn within_member(self) -> Self {
+        Self {
+            allow_semantic_elision: false,
+            multi_default_graph: false,
+            default_graph_union: false,
+            index_scope_kind: ScopeKind::One,
+            default_graph: DefaultGraphShape::One,
+            spans_ledgers: false,
+            ..self
+        }
+    }
+
     /// Whether a plan choice that reads one graph's binary index and has no
     /// fallback without it may be made: the default graph is one graph, the
     /// dataset does not span ledgers, and the query runs with a store

@@ -9,6 +9,7 @@ use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use fluree_db_binary_index::read::batched_lookup::{
     BatchedWildcardCursor, WildcardDirection, WildcardMatches,
 };
+use fluree_db_core::{Flake, FlakeValue};
 
 pub(super) fn eligible(
     binds: &[BindInstruction],
@@ -30,6 +31,48 @@ pub(super) fn eligible(
     }
 }
 
+/// Whether novelty holds a fact with `key` in the place the cursor probes.
+fn is_changed(
+    ctx: &ExecutionContext<'_>,
+    key: &Binding,
+    direction: WildcardDirection,
+    view: Option<&TermView>,
+) -> Result<bool> {
+    let sid = match key {
+        Binding::Sid { sid, .. } => sid.clone(),
+        Binding::EncodedSid { .. } | Binding::EncodedPid { .. } => {
+            match crate::group_aggregate::materialize_encoded(key, view)? {
+                Binding::Sid { sid, .. } => sid,
+                _ => return Ok(true),
+            }
+        }
+        _ => return Ok(true),
+    };
+    let (index, first, last) = match direction {
+        WildcardDirection::Outgoing => (
+            IndexType::Spot,
+            Flake::min_for_subject(sid.clone()),
+            Flake::max_for_subject(sid),
+        ),
+        WildcardDirection::IncomingRefs => (
+            IndexType::Opst,
+            Flake::min_for_object(FlakeValue::Ref(sid.clone())),
+            Flake::max_for_object(FlakeValue::Ref(sid)),
+        ),
+    };
+    let mut changed = false;
+    ctx.overlay().for_each_overlay_flake(
+        ctx.binary_g_id,
+        index,
+        Some(&first),
+        Some(&last),
+        false,
+        ctx.to_t,
+        &mut |_| changed = true,
+    );
+    Ok(changed)
+}
+
 pub(super) struct WildcardJoin {
     cursor: BatchedWildcardCursor,
     left_batches: Vec<Arc<Batch>>,
@@ -42,24 +85,63 @@ pub(super) struct WildcardJoin {
 }
 
 impl WildcardJoin {
-    pub(super) fn new(join: &mut NestedLoopJoinOperator, ctx: &ExecutionContext<'_>) -> Self {
+    /// The join of the accumulated rows. The cursor reads persisted rows only,
+    /// so a row whose key novelty says something of goes to the per-row path,
+    /// which merges it.
+    pub(super) fn new(
+        join: &mut NestedLoopJoinOperator,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Self> {
+        let store = ctx.binary_store().unwrap();
+        let direction = join.wildcard_direction.unwrap();
         let mut left_rows: FxHashMap<u64, Vec<(usize, usize)>> = FxHashMap::default();
         // Wildcard keys are refs (`object_lane_keys`): the subject id.
         for (batch, row, (_, key)) in join.batched_accumulator.drain(..) {
             left_rows.entry(key).or_default().push((batch, row));
         }
+        if !ctx.overlay_free_single_graph() {
+            let col = join.batched_left_col();
+            let bound = |rows: &[(usize, usize)]| {
+                let (batch, row) = rows[0];
+                join.stored_left_batches[batch].get_by_col(row, col)
+            };
+            let view = ctx.term_view();
+            if let Some(view) = &view {
+                crate::object_binding::fetch_terms_ahead(
+                    left_rows.values().map(|r| bound(r)),
+                    view,
+                );
+            }
+            let mut changed = Vec::new();
+            for (key, rows) in &left_rows {
+                if is_changed(ctx, bound(rows), direction, view.as_ref())? {
+                    changed.push(*key);
+                }
+            }
+            store.fetch_ahead(
+                ctx.binary_g_id,
+                direction.order(),
+                changed
+                    .iter()
+                    .map(|key| BatchedWildcardCursor::bounds(ctx.binary_g_id, direction, &[*key])),
+            );
+            for key in changed {
+                join.per_row_backlog
+                    .extend(left_rows.remove(&key).into_iter().flatten());
+            }
+        }
         let keys: Vec<u64> = left_rows.keys().copied().collect();
         let cursor = BatchedWildcardCursor::new(
-            Arc::clone(ctx.binary_store().unwrap()),
+            Arc::clone(store),
             ctx.binary_g_id,
             &keys,
             ctx.to_t,
-            join.wildcard_direction.unwrap(),
+            direction,
             fluree_db_binary_index::ColumnProjection::all(),
         );
-        let left_batches = std::mem::take(&mut join.stored_left_batches);
-        join.current_left_batch_stored_idx = None;
-        Self {
+        // The per-row path reads its rows from the same batches.
+        let left_batches = join.stored_left_batches.clone();
+        Ok(Self {
             cursor,
             left_batches,
             left_rows,
@@ -67,7 +149,7 @@ impl WildcardJoin {
             match_idx: 0,
             left_idx: 0,
             right: None,
-        }
+        })
     }
 
     pub(super) fn next_batch(

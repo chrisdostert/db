@@ -230,7 +230,7 @@ async fn probes_answer_from_novelty() {
 /// Rows from the batched subject probe carry store ids under novelty too,
 /// novelty ids among them. A probe takes a persisted id and looks a novelty
 /// id's subject up: `ex:a` takes its id, `ex:n`, first written in novelty,
-/// does not.
+/// does not. Both have changes, so each is probed on its own.
 #[tokio::test]
 async fn a_novelty_id_from_a_batched_probe_is_looked_up() {
     let fluree = FlureeBuilder::memory().build_memory();
@@ -239,7 +239,7 @@ async fn a_novelty_id_from_a_batched_probe_is_looked_up() {
     let ledger = update(
         &fluree,
         ledger,
-        "INSERT DATA { ex:b ex:knows ex:n . ex:n ex:name \"n\" ; ex:knows ex:c }",
+        "INSERT DATA { ex:b ex:knows ex:n . ex:n ex:name \"n\" ; ex:knows ex:c . ex:a ex:age 7 }",
     )
     .await;
 
@@ -253,6 +253,7 @@ async fn a_novelty_id_from_a_batched_probe_is_looked_up() {
     assert_eq!(
         rows,
         support::normalize_rows(&json!([
+            ["ex:a", "ex:age", 7],
             ["ex:a", "ex:knows", "ex:b"],
             ["ex:a", "ex:knows", "ex:c"],
             ["ex:n", "ex:knows", "ex:c"],
