@@ -11,6 +11,7 @@
 
 use crate::binary_scan::EmitMask;
 use crate::bind::BindOperator;
+use crate::binding::Binding;
 use crate::bm25::Bm25SearchOperator;
 use crate::cyclic_bgp::{analyze_cyclic_bgp, CyclicBgpOperator};
 use crate::distinct::DistinctOperator;
@@ -41,7 +42,7 @@ use crate::temporal_mode::PlanningContext;
 use crate::union::UnionOperator;
 use crate::values::ValuesOperator;
 use crate::var_registry::VarId;
-use fluree_db_core::{IndexType, ObjectBounds, StatsView};
+use fluree_db_core::{DatatypeConstraint, FlakeValue, IndexType, ObjectBounds, Sid, StatsView};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -1128,32 +1129,31 @@ fn split_values_seeding_star(
 }
 
 /// Keep unselective/unknown object sets on the star's scan path. A fully bound
-/// resource table, of any length, can instead drive object probes when measured
-/// NDV predicts a substantial reduction: a batch of a hundred against a large
-/// predicate would otherwise read all of it, every batch. Seed ONE table:
+/// table of resources and plain strings, of any length, can instead drive
+/// object probes when measured NDV predicts a substantial reduction: a batch of
+/// a hundred against a large predicate would otherwise read all of it, every
+/// batch. Of several columns (names, each with its town), the most selective
+/// drives and the others test what it finds. Seed ONE table:
 /// multiplying independent VALUES first would turn two selective sets into a
 /// potentially large cartesian product.
 const OBJECT_VALUES_SEED_MIN_GAIN: f64 = 16.0;
 
-fn object_values_var(values: &ValuesPattern) -> Option<VarId> {
-    let [var] = values.vars.as_slice() else {
-        return None;
+/// The variables `values` can drive object probes from: all its columns, where
+/// every cell names one term however a triple holds it. A number is none: one
+/// of its value may be held in another datatype.
+fn object_values_vars(values: &ValuesPattern) -> &[VarId] {
+    let probes = |cell: &Binding| match cell {
+        Binding::Sid { .. } | Binding::Iri(_) | Binding::IriMatch { .. } => true,
+        Binding::Lit { val, dtc, .. } => {
+            matches!(val, FlakeValue::String(_))
+                && *dtc == DatatypeConstraint::Explicit(Sid::xsd_string())
+        }
+        _ => false,
     };
-    if values.rows.is_empty() {
-        return None;
+    match values.rows.iter().flatten().all(probes) {
+        true => &values.vars,
+        false => &[],
     }
-    values
-        .rows
-        .iter()
-        .all(|row| {
-            matches!(
-                row.as_slice(),
-                [crate::binding::Binding::Sid { .. }
-                    | crate::binding::Binding::Iri(_)
-                    | crate::binding::Binding::IriMatch { .. }]
-            )
-        })
-        .then_some(*var)
 }
 
 /// Called only for an unseeded, pure inner-join star. Returns the VALUES and
@@ -1183,11 +1183,9 @@ fn selective_object_values_seed(
     let mut best = None;
     let mut best_work = baseline / OBJECT_VALUES_SEED_MIN_GAIN;
     for (vi, vp) in values.iter().enumerate() {
-        let Some(var) = object_values_var(vp) else {
-            continue;
-        };
+        let vars = object_values_vars(vp);
         for (ti, tp) in triples.iter().enumerate() {
-            if tp.o.as_var() != Some(var) {
+            if !tp.o.as_var().is_some_and(|o| vars.contains(&o)) {
                 continue;
             }
             let prop = match &tp.p {
@@ -2816,10 +2814,12 @@ pub fn build_where_operators_seeded_with_needed(
                             // Test the other endpoints before fetching unrestrained
                             // payload columns. Stable sort preserves other ties.
                             // Property-join eligibility guarantees distinct object
-                            // vars, so no other triple shares the seed var.
+                            // vars, so no other triple shares the driving var.
                             triples.sort_by_key(|tp| {
-                                !values.iter().any(|vp| {
-                                    object_values_var(vp).is_some_and(|v| tp.o.as_var() == Some(v))
+                                !tp.o.as_var().is_some_and(|o| {
+                                    std::iter::once(&seed)
+                                        .chain(&values)
+                                        .any(|vp| object_values_vars(vp).contains(&o))
                                 })
                             });
                             triples.insert(0, driver);
@@ -4829,7 +4829,6 @@ mod tests {
         let (mut values, triples, mut stats) = object_seed_fixture();
         values.truncate(1);
         for rows in [
-            vec![],
             vec![vec![Binding::Unbound]],
             vec![vec![Binding::iri("ex:a")], vec![Binding::Unbound]],
             vec![vec![Binding::lit(
@@ -4840,10 +4839,8 @@ mod tests {
             let candidate = [ValuesPattern::new(vec![VarId(1)], rows)];
             assert!(selective_object_values_seed(&candidate, &triples, Some(&stats)).is_none());
         }
-        // Multi-column correlation, disconnected sets, and subject seeds retain
-        // their existing plans even when another object table could seed.
-        values[0].vars = vec![VarId(1), VarId(2)];
-        assert!(selective_object_values_seed(&values, &triples, Some(&stats)).is_none());
+        // Disconnected sets and subject seeds retain their existing plans even
+        // when another object table could seed.
         values[0].vars = vec![VarId(9)];
         assert!(selective_object_values_seed(&values, &triples, Some(&stats)).is_none());
         let (mut values, _, _) = object_seed_fixture();
@@ -4878,6 +4875,45 @@ mod tests {
             vec!["ListAugmentOperator", "DatasetOperator"],
             "the list-view triple must open the plan with its scan"
         );
+    }
+
+    #[test]
+    fn object_values_seed_is_the_most_selective_column_of_resources_and_strings() {
+        let (values, triples, stats) = object_seed_fixture();
+        let text = |s: &str, dt| Binding::lit(FlakeValue::String(s.into()), dt);
+        let table = |vars: [u16; 2], cell: Binding| {
+            [ValuesPattern::new(
+                vars.map(VarId).to_vec(),
+                vec![vec![Binding::iri("ex:a"), cell]],
+            )]
+        };
+        let one = selective_object_values_seed(&values[..1], &triples, Some(&stats));
+        assert!(one.is_some());
+        let string = || text("Main Street", Sid::xsd_string());
+        // A column beside it, joined or not, neither stops it nor drives.
+        assert_eq!(
+            selective_object_values_seed(&table([1, 9], string()), &triples, Some(&stats)),
+            one
+        );
+        // No rows at all: nothing to read.
+        let none = [ValuesPattern::new(vec![VarId(1), VarId(9)], vec![])];
+        assert_eq!(
+            selective_object_values_seed(&none, &triples, Some(&stats)),
+            one
+        );
+        // A string alone drives as a resource does.
+        let strings = [ValuesPattern::new(vec![VarId(1)], vec![vec![string()]])];
+        assert_eq!(
+            selective_object_values_seed(&strings, &triples, Some(&stats)),
+            one
+        );
+        // One column binding the subject, or a text of another datatype, declines.
+        for declined in [
+            table([1, 0], Binding::iri("ex:s")),
+            table([1, 9], text("1", Sid::new(2, "integer"))),
+        ] {
+            assert!(selective_object_values_seed(&declined, &triples, Some(&stats)).is_none());
+        }
     }
 
     #[test]
