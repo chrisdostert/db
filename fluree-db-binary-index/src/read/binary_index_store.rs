@@ -230,6 +230,24 @@ where
     }
 }
 
+/// Run `fut` behind the caller, on the runtime it is on, else the helper's.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spawn_on_runtime(fut: impl std::future::Future<Output = ()> + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => drop(handle.spawn(fut)),
+        Err(_) => match shared_cas_helper_runtime() {
+            Ok(helper) => drop(helper.spawn(fut)),
+            Err(error) => tracing::debug!(%error, "no runtime to work behind on"),
+        },
+    }
+}
+
+/// No threads to work behind on.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn spawn_on_runtime<F: std::future::Future<Output = ()>>(fut: F) {
+    drop(fut);
+}
+
 /// wasm32: no threads and no `block_on` — a sync-context CAS fetch cannot be
 /// bridged. Every CAS-backed sync read path short-circuits *before* reaching
 /// this bridge: it serves already-resident bytes via

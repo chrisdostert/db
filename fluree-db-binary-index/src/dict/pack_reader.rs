@@ -225,51 +225,65 @@ fn ranged_lookup(
     id: u64,
     out: &mut Vec<u8>,
 ) -> io::Result<bool> {
-    let value = value_range(units, checked, dir, id, out)?;
+    if !checked.load(Ordering::Acquire) {
+        check_page(units, dir, out)?;
+        checked.store(true, Ordering::Release);
+    }
+    let value = value_range(units, dir, id, out)?;
     units.extend_into(value, out)?;
     Ok(true)
 }
 
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("forward pack page: {what}"),
+    )
+}
+
+/// Where in its page the values begin, and how long they are.
+/// `parse_pack_meta_parts` checked the page is at least this long.
+fn data_of(dir: &PageDirEntry) -> (u64, u64) {
+    let start = 4 + (u64::from(dir.entry_count) + 1) * 4;
+    (start, u64::from(dir.page_len) - start)
+}
+
+/// A page's entry count and final offset must agree with the directory.
+fn check_page(units: &impl UnitRead, dir: &PageDirEntry, scratch: &mut Vec<u8>) -> io::Result<()> {
+    let base = u64::from(dir.page_offset);
+    let count = u64::from(dir.entry_count);
+    let [entries] = units.u32s::<1>(base, scratch)?;
+    let [last] = units.u32s::<1>(base + 4 + count * 4, scratch)?;
+    if u64::from(entries) != count {
+        return Err(invalid("entry count does not match its directory entry"));
+    }
+    if u64::from(last) != data_of(dir).1 {
+        return Err(invalid("final offset does not match its length"));
+    }
+    Ok(())
+}
+
 /// Where in a ranged pack the value of `id`, in page `dir`, is, read through
-/// `scratch`. On the page's first visit its entry count and final offset are
-/// read too, which must agree with the directory. Offsets are bounds-checked
-/// on every lookup.
+/// `scratch`. Its offsets are bounds-checked on every lookup.
 pub(super) fn value_range(
     units: &impl UnitRead,
-    checked: &AtomicBool,
     dir: &PageDirEntry,
     id: u64,
     scratch: &mut Vec<u8>,
 ) -> io::Result<std::ops::Range<u64>> {
-    let invalid = |what: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("forward pack page: {what}"),
-        )
-    };
     let base = u64::from(dir.page_offset);
-    let count = u64::from(dir.entry_count);
-    // `parse_pack_meta_parts` checked the page is at least this long.
-    let data_start = 4 + (count + 1) * 4;
-    let data_len = u64::from(dir.page_len) - data_start;
-    if !checked.load(Ordering::Acquire) {
-        let [entries] = units.u32s::<1>(base, scratch)?;
-        let [last] = units.u32s::<1>(base + 4 + count * 4, scratch)?;
-        if u64::from(entries) != count {
-            return Err(invalid("entry count does not match its directory entry"));
-        }
-        if u64::from(last) != data_len {
-            return Err(invalid("final offset does not match its length"));
-        }
-        checked.store(true, Ordering::Release);
-    }
-    let local = id - dir.page_first_id;
-    let [lo, hi] = units.u32s::<2>(base + 4 + local * 4, scratch)?;
-    if lo > hi || u64::from(hi) > data_len {
+    let (start, len) = data_of(dir);
+    let [lo, hi] = units.u32s::<2>(offsets_at(dir, id), scratch)?;
+    if lo > hi || u64::from(hi) > len {
         return Err(invalid("value offsets out of order or out of bounds"));
     }
-    let from = base + data_start + u64::from(lo);
+    let from = base + start + u64::from(lo);
     Ok(from..from + u64::from(hi - lo))
+}
+
+/// Where in a pack the two offsets of `id`'s value, in page `dir`, are.
+pub(super) fn offsets_at(dir: &PageDirEntry, id: u64) -> u64 {
+    u64::from(dir.page_offset) + 4 + (id - dir.page_first_id) * 4
 }
 
 pub(super) fn lookup_whole(
@@ -929,7 +943,7 @@ fn loaded_remote(
         .reads_ranges()
         .ok_or_else(|| io::Error::other("forward pack: no cache for its parts"))?;
     let (cs, cache) = (Arc::clone(&ctx.cs), Arc::clone(cache));
-    let pack = RemotePack::new(cs, pack_cid.clone(), cache, &meta, first, len)?;
+    let pack = RemotePack::new(cs, pack_cid.clone(), cache, first, len)?;
     Ok(LazyLoaded {
         meta,
         backing: PackBacking::Remote(Box::new(pack)),

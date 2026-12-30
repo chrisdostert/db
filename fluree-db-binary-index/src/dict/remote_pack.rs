@@ -1,34 +1,36 @@
-//! A forward pack on remote storage, read by range.
+//! A forward pack on remote storage, read by range until it is on this machine.
 //!
 //! A pack holds megabytes of names in id order, and what a query names is
 //! scattered across the packs, a few to each. So a lookup reads the pack's
-//! header and page directory once, then of its id's page the two offsets and
-//! the value, in units kept in the leaflet cache. A pack whose reads have
-//! cost as much as all of it is fetched whole, into the store's local tier.
+//! header and page directory once, then the id's two offsets and its value,
+//! in units kept in the leaflet cache. A pack read that way so often that
+//! fetching all of it had cost no more is fetched into the store's local tier,
+//! behind the reads, which go on by range meanwhile: nobody waits for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use fluree_db_core::{ContentBytes, ContentId, ContentStore};
 use futures::stream::{StreamExt, TryStreamExt};
-use once_cell::sync::OnceCell;
 
 use super::forward_pack::{
     find_page_in_dir, page_dir_range, PackHeader, PageDirEntry, ParsedPackMeta, PAGE_DIR_ENTRY_SIZE,
 };
-use super::pack_reader::{exact, lookup_whole, value_range, UnitRead};
-use crate::read::binary_index_store::{cas_sync_timeout, in_blocking_region, run_sync_on_runtime};
+use super::pack_reader::{exact, lookup_whole, offsets_at, value_range, UnitRead};
+use crate::read::binary_index_store::{cas_sync_timeout, run_sync_on_runtime, spawn_on_runtime};
 use crate::read::leaflet_cache::{LeafletCache, SourceUnitKey};
 
 /// Bytes read and kept as one.
 const UNIT: u64 = 16 * 1024;
 /// Reads under way at once: each holds no more than a few units.
-const AT_ONCE: usize = 32;
-/// What waiting for storage once costs, in the bytes it sends in that time.
-const WAIT: u64 = 1024 * 1024;
+const AT_ONCE: usize = 64;
+/// What waiting for storage once costs: the bytes it sends in that time.
+const WAIT: u64 = 4 * 1024 * 1024;
+/// Packs fetched whole at once, behind what people wait for.
+static WHOLE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// A pack's first bytes, and what they say of the rest.
 pub(super) enum Opened {
@@ -86,12 +88,10 @@ pub(super) struct RemotePack {
     /// The pack's units' in the cache.
     identity: u128,
     len: u64,
-    /// Per page: whether its own entry count and final offset have been
-    /// checked against its directory entry.
-    checked: Box<[AtomicBool]>,
     /// What reading it by range has cost, in bytes.
     spent: AtomicU64,
-    whole: OnceCell<ContentBytes>,
+    /// All of it, once it is on this machine.
+    whole: Arc<OnceLock<ContentBytes>>,
 }
 
 /// Units of packs, by the pack's identity and their place.
@@ -127,7 +127,6 @@ impl RemotePack {
         cs: Arc<dyn ContentStore>,
         cid: ContentId,
         cache: Arc<LeafletCache>,
-        meta: &ParsedPackMeta,
         first: Vec<u8>,
         len: u64,
     ) -> io::Result<Self> {
@@ -137,13 +136,8 @@ impl RemotePack {
             cid,
             cache,
             len,
-            checked: meta
-                .directory
-                .iter()
-                .map(|_| AtomicBool::new(false))
-                .collect(),
             spent: AtomicU64::new(0),
-            whole: OnceCell::new(),
+            whole: Arc::default(),
         };
         pack.keep(0, first)?;
         Ok(pack)
@@ -158,50 +152,46 @@ impl RemotePack {
         if let Some(whole) = self.whole.get() {
             return Ok(lookup_whole(whole, meta, id, out));
         }
-        let Some((page, checked)) = self.page(meta, id) else {
+        let Some(page) = page_of(meta, id) else {
             return Ok(false);
         };
-        if self.spent.load(Ordering::Relaxed) >= self.len {
-            return Ok(lookup_whole(self.fetch_whole()?, meta, id, out));
-        }
-        let units = self.units(&head_ranges(page, id))?;
-        let value = value_range(&units, checked, page, id, out)?;
-        let units = self.units(std::slice::from_ref(&value))?;
+        let units = self.units(offsets_of(page, id))?;
+        let value = value_range(&units, page, id, out)?;
+        let units = self.units(value.clone())?;
         units.extend_into(value, out)?;
         Ok(true)
     }
 
-    /// The page that holds `id`, and whether it was checked.
-    fn page<'m>(
-        &self,
-        meta: &'m ParsedPackMeta,
-        id: u64,
-    ) -> Option<(&'m PageDirEntry, &AtomicBool)> {
-        if id < meta.first_id || id > meta.last_id {
-            return None;
+    /// Count a read of `bytes`. The one that makes reading the pack by range
+    /// cost what all of it does fetches it, once, behind the reads.
+    fn count(&self, bytes: usize) {
+        let cost = WAIT + bytes as u64;
+        let before = self.spent.fetch_add(cost, Ordering::Relaxed);
+        if before >= self.len || before + cost < self.len {
+            return;
         }
-        let at = find_page_in_dir(&meta.directory, id)?;
-        Some((&meta.directory[at], &self.checked[at]))
+        let (cs, cid, whole) = (
+            Arc::clone(&self.cs),
+            self.cid.clone(),
+            Arc::clone(&self.whole),
+        );
+        spawn_on_runtime(async move {
+            let Ok(_turn) = WHOLE.acquire().await else {
+                return;
+            };
+            match cs.prefetch(&cid).await.and_then(|()| cs.get_local(&cid)) {
+                Ok(Some(bytes)) => drop(whole.set(bytes)),
+                Ok(None) => tracing::debug!(%cid, "no room for a forward pack on this machine"),
+                Err(error) => tracing::debug!(%cid, %error, "forward pack not fetched whole"),
+            }
+        });
     }
 
-    fn fetch_whole(&self) -> io::Result<&ContentBytes> {
-        in_blocking_region(|| {
-            self.whole.get_or_try_init(|| {
-                let (cs, cid) = (Arc::clone(&self.cs), self.cid.clone());
-                run_sync_on_runtime(async move {
-                    cs.get(&cid)
-                        .await
-                        .map_err(|e| io::Error::other(format!("forward pack {cid}: {e}")))
-                })
-            })
-        })
-    }
-
-    /// The units `ranges` lie in, those not kept read side by side.
-    fn units(&self, ranges: &[Range<u64>]) -> io::Result<Units> {
+    /// The units `range` lies in.
+    fn units(&self, range: Range<u64>) -> io::Result<Units> {
         let mut units = Units::default();
         let mut missing = BTreeSet::new();
-        for at in ranges.iter().flat_map(units_of) {
+        for at in units_of(&range) {
             match self.kept(at) {
                 Some(unit) => {
                     units.0.insert(at, unit);
@@ -212,7 +202,6 @@ impl RemotePack {
             }
         }
         if !missing.is_empty() {
-            self.spent.fetch_add(WAIT, Ordering::Relaxed);
             for (_, at, bytes) in fetch(vec![(self, missing)])? {
                 units.0.extend(self.keep(at, bytes)?);
             }
@@ -233,7 +222,7 @@ impl RemotePack {
 
     /// Keep `bytes`, the pack's from unit `at` on.
     fn keep(&self, at: u64, bytes: Vec<u8>) -> io::Result<Vec<(u64, Arc<[u8]>)>> {
-        self.spent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.count(bytes.len());
         (at..)
             .zip(bytes.chunks(UNIT as usize))
             .map(|(at, unit)| {
@@ -254,18 +243,16 @@ impl RemotePack {
     }
 }
 
-/// What finding `id`'s value reads of its `page`: the page's entry count and
-/// final offset, and the id's two offsets.
-fn head_ranges(page: &PageDirEntry, id: u64) -> [Range<u64>; 3] {
-    let base = u64::from(page.page_offset);
-    let offset = |at: u64| base + 4 + at * 4;
-    let last = u64::from(page.entry_count);
-    let local = id - page.page_first_id;
-    [
-        base..base + 4,
-        offset(local)..offset(local + 2),
-        offset(last)..offset(last + 1),
-    ]
+/// The page that holds `id`.
+fn page_of(meta: &ParsedPackMeta, id: u64) -> Option<&PageDirEntry> {
+    let held = (meta.first_id..=meta.last_id).contains(&id);
+    let at = held.then(|| find_page_in_dir(&meta.directory, id))??;
+    Some(&meta.directory[at])
+}
+
+fn offsets_of(page: &PageDirEntry, id: u64) -> Range<u64> {
+    let at = offsets_at(page, id);
+    at..at + 8
 }
 
 /// Read `wanted`, units of packs, side by side, neighbors as one: which of
@@ -297,29 +284,24 @@ fn fetch(wanted: Vec<(&RemotePack, BTreeSet<u64>)>) -> io::Result<Vec<(usize, u6
 /// Read what looking up each of `asked` reads, side by side: first where
 /// their values are, then the values.
 pub(super) fn fetch_ahead(asked: &[(&RemotePack, &ParsedPackMeta, u64)]) -> io::Result<()> {
-    let of_range = |pack: &RemotePack| {
-        pack.whole.get().is_none() && pack.spent.load(Ordering::Relaxed) < pack.len
-    };
     let asked: Vec<_> = asked
         .iter()
-        .filter(|(pack, ..)| of_range(pack))
-        .filter_map(|&(pack, meta, id)| Some((pack, pack.page(meta, id)?, id)))
+        .filter(|(pack, ..)| pack.whole.get().is_none())
+        .filter_map(|&(pack, meta, id)| Some((pack, page_of(meta, id)?, id)))
         .collect();
-    let heads = asked
+    let offsets = asked
         .iter()
-        .flat_map(|&(pack, (page, _), id)| head_ranges(page, id).map(|range| (pack, range)));
-    let heads = keep_missing(heads)?;
+        .map(|&(pack, page, id)| (pack, offsets_of(page, id)));
+    let offsets = keep_missing(offsets)?;
     let mut scratch = Vec::new();
     let mut values = Vec::with_capacity(asked.len());
-    for &(pack, (page, checked), id) in &asked {
-        let mut units = Units::default();
-        for at in head_ranges(page, id).iter().flat_map(units_of) {
-            let fetched = heads.get(&(pack.identity, at)).cloned();
-            units
-                .0
-                .extend(fetched.or_else(|| pack.kept(at)).map(|unit| (at, unit)));
-        }
-        values.push((pack, value_range(&units, checked, page, id, &mut scratch)?));
+    for &(pack, page, id) in &asked {
+        let units = units_of(&offsets_of(page, id)).filter_map(|at| {
+            let fetched = offsets.get(&(pack.identity, at)).cloned();
+            Some((at, fetched.or_else(|| pack.kept(at))?))
+        });
+        let units = Units(units.collect());
+        values.push((pack, value_range(&units, page, id, &mut scratch)?));
     }
     keep_missing(values)?;
     Ok(())
@@ -381,6 +363,7 @@ mod tests {
     use fluree_db_core::content_kind::DictKind;
     use fluree_db_core::{ContentKind, MemoryContentStore, Result};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     const WAITED: Duration = Duration::from_millis(20);
@@ -391,7 +374,10 @@ mod tests {
     struct Remote {
         inner: MemoryContentStore,
         bytes: AtomicU64,
+        reads: AtomicUsize,
+        /// Files fetched whole, and those on this machine since.
         whole: AtomicUsize,
+        local: Mutex<BTreeMap<String, ContentBytes>>,
         /// Reads give this many bytes at most.
         most: AtomicU64,
     }
@@ -403,14 +389,23 @@ mod tests {
         }
         async fn get(&self, id: &ContentId) -> Result<ContentBytes> {
             self.whole.fetch_add(1, Ordering::Relaxed);
-            tokio::time::sleep(WAITED).await;
+            tokio::time::sleep(WAITED * 10).await;
             self.inner.get(id).await
+        }
+        async fn prefetch(&self, id: &ContentId) -> Result<()> {
+            let bytes = self.get(id).await?;
+            self.local.lock().unwrap().insert(id.to_string(), bytes);
+            Ok(())
+        }
+        fn get_local(&self, id: &ContentId) -> Result<Option<ContentBytes>> {
+            Ok(self.local.lock().unwrap().get(&id.to_string()).cloned())
         }
         async fn get_range(&self, id: &ContentId, range: Range<u64>) -> Result<Vec<u8>> {
             tokio::time::sleep(WAITED).await;
             let mut bytes = self.inner.get_range(id, range).await?;
             bytes.truncate(self.most.load(Ordering::Relaxed) as usize);
             self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
             Ok(bytes)
         }
         fn supports_ranged_reads(&self) -> bool {
@@ -441,7 +436,9 @@ mod tests {
         let store = Arc::new(Remote {
             inner: MemoryContentStore::new(),
             bytes: AtomicU64::new(0),
+            reads: AtomicUsize::new(0),
             whole: AtomicUsize::new(0),
+            local: Mutex::default(),
             most: AtomicU64::new(u64::MAX),
         });
         let (mut refs, mut len) = (Vec::new(), 0);
@@ -493,23 +490,36 @@ mod tests {
         assert!(began.elapsed() < WAITED * 12, "{:?}", began.elapsed());
         let read = store.bytes.load(Ordering::Relaxed);
         assert!(read < PACKS * len / 4, "{read} of {}", PACKS * len);
+        let reads = store.reads.load(Ordering::Relaxed);
+        assert!(reads <= 4 * PACKS as usize, "{reads} reads");
         for &id in &asked {
             let read = reader.forward_lookup_str(id).unwrap();
             assert_eq!(read.as_deref(), Some(&*name(id)));
         }
-        assert_eq!(store.bytes.load(Ordering::Relaxed), read, "read ahead");
-        assert_eq!(store.whole.load(Ordering::Relaxed), 0);
+        assert_eq!(store.reads.load(Ordering::Relaxed), reads, "read ahead");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_pack_read_again_and_again_is_fetched_whole_once() {
-        let (store, reader, len) = stored(1).await;
-        for id in (0..NAMES).step_by(17) {
+    async fn a_pack_read_enough_comes_to_this_machine_behind_the_reads() {
+        let (store, reader, _) = stored(1).await;
+        let read = |id| {
             let read = reader.forward_lookup_str(id).unwrap();
             assert_eq!(read.as_deref(), Some(&*name(id)));
+        };
+        // None waits for the whole file, which takes ten times as long.
+        for id in [100, 20_000, 39_000] {
+            let began = Instant::now();
+            read(id);
+            assert!(began.elapsed() < WAITED * 8, "{:?}", began.elapsed());
         }
+        while store.local.lock().unwrap().is_empty() {
+            tokio::time::sleep(WAITED).await;
+        }
+        tokio::time::sleep(WAITED).await;
+        let reads = store.reads.load(Ordering::Relaxed);
+        (0..NAMES).step_by(17).for_each(read);
+        assert_eq!(store.reads.load(Ordering::Relaxed), reads);
         assert_eq!(store.whole.load(Ordering::Relaxed), 1);
-        assert!(store.bytes.load(Ordering::Relaxed) <= len);
     }
 
     #[tokio::test(flavor = "multi_thread")]
