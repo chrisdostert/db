@@ -7,6 +7,7 @@ use crate::clock::Instant;
 use crate::memory::memory;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -289,20 +290,16 @@ impl QueryCancellation {
     /// Run `work`, this handle's query: where the process's allocator counts
     /// ([`crate::taken`]), it is charged for what it is seen to take, up to
     /// each check of its memory ([`over_memory`](Self::over_memory)), and
-    /// what its steps say they hold is not counted beside that.
-    pub async fn measuring<F: Future>(&self, work: F) -> F::Output {
-        let Some(inner) = &self.inner else {
-            return work.await;
-        };
-        // Its own work alone until it ends: measured from the first of it.
-        let id = Arc::as_ptr(inner) as usize;
-        match crate::taken::Measuring::new(self.clone(), id, work) {
-            Ok(measuring) => {
-                inner.measured.store(true, Ordering::Relaxed);
-                measuring.await
-            }
-            Err(work) => work.await,
-        }
+    /// what its steps say they hold is not counted beside that. Boxed, since
+    /// a query's work is large and one runs within another's.
+    pub fn measuring<F: Future>(&self, work: Pin<Box<F>>) -> impl Future<Output = F::Output> {
+        let inner = self.inner.as_ref().filter(|_| crate::taken::counts());
+        let query = inner.map(|inner| {
+            // Its own work alone until it ends: measured from the first of it.
+            inner.measured.store(true, Ordering::Relaxed);
+            (self.clone(), Arc::as_ptr(inner) as usize)
+        });
+        crate::taken::Measuring { query, work }
     }
 
     /// Charge what the query took on this thread since last charged.

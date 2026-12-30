@@ -67,7 +67,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counted<A> {
 }
 
 /// Whether this process's allocator counts.
-fn counts() -> bool {
+pub(crate) fn counts() -> bool {
     static COUNTS: OnceLock<bool> = OnceLock::new();
     *COUNTS.get_or_init(|| {
         let before = TOOK.get();
@@ -102,20 +102,9 @@ pub(crate) fn given_away(bytes: usize) {
 
 /// See [`QueryCancellation::measuring`].
 pub(crate) struct Measuring<F> {
-    query: QueryCancellation,
-    id: usize,
-    work: Pin<Box<F>>,
-}
-
-impl<F: Future> Measuring<F> {
-    /// `work` as it was, where the allocator does not count.
-    pub(crate) fn new(query: QueryCancellation, id: usize, work: F) -> Result<Self, F> {
-        if !counts() {
-            return Err(work);
-        }
-        let work = Box::pin(work);
-        Ok(Self { query, id, work })
-    }
+    /// The query and its handle, if it is measured.
+    pub(crate) query: Option<(QueryCancellation, usize)>,
+    pub(crate) work: Pin<Box<F>>,
 }
 
 /// The query that ran before on this thread, and what it took that is not
@@ -139,12 +128,14 @@ impl<F: Future> Future for Measuring<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
-        let now = TOOK.get();
-        let _before = Before {
-            runs: RUNS.replace(this.id),
-            took: now.wrapping_sub(CHARGED.replace(now)),
-            query: &this.query,
-        };
+        let _before = this.query.as_ref().map(|(query, id)| {
+            let now = TOOK.get();
+            Before {
+                runs: RUNS.replace(*id),
+                took: now.wrapping_sub(CHARGED.replace(now)),
+                query,
+            }
+        });
         this.work.as_mut().poll(cx)
     }
 }
@@ -163,7 +154,7 @@ mod tests {
         let query = QueryCancellation::new();
         let near = |held: usize| query.allocated_bytes().abs_diff(held) < MB / 4;
         let answer = query
-            .measuring(async {
+            .measuring(Box::pin(async {
                 let rows = vec![1u8; 8 * MB];
                 query.over_memory(0);
                 assert!(near(8 * MB), "seen at a check");
@@ -178,7 +169,7 @@ mod tests {
                 assert!(near(0));
                 for_others(|| drop(shared));
                 vec![1u8; 2 * MB]
-            })
+            }))
             .await;
         assert!(near(2 * MB), "its answer, until its handle goes");
         drop(answer);
@@ -189,11 +180,11 @@ mod tests {
     async fn a_query_run_by_another_is_charged_apart() {
         let (outer, inner) = (QueryCancellation::new(), QueryCancellation::new());
         let held = outer
-            .measuring(async {
+            .measuring(Box::pin(async {
                 let own = vec![1u8; 4 * MB];
-                let its = inner.measuring(async { vec![1u8; 8 * MB] }).await;
+                let its = inner.measuring(Box::pin(async { vec![1u8; 8 * MB] })).await;
                 (own, its)
-            })
+            }))
             .await;
         assert!(outer.allocated_bytes().abs_diff(4 * MB) < MB / 4);
         assert!(inner.allocated_bytes().abs_diff(8 * MB) < MB / 4);

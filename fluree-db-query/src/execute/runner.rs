@@ -978,7 +978,9 @@ async fn run_operator_into<S: BatchSink>(
 
         Ok(())
     };
-    ctx.cancellation.measuring(run.instrument(span)).await
+    ctx.cancellation
+        .measuring(Box::pin(run.instrument(span)))
+        .await
 }
 
 /// Execution context configuration
