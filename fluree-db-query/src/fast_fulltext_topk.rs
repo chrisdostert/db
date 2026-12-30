@@ -443,9 +443,10 @@ fn search(
     }
 
     let gv = ctx.one_graph_view();
+    let texts = schema.contains(&spec.object_var).then_some(&page);
     store.fetch_names_ahead(
         page.iter().map(|f| f.s_id),
-        page.iter().map(|f| f.string_id as u32),
+        texts.into_iter().flatten().map(|f| f.string_id as u32),
     );
     let mut cols: Vec<Vec<Binding>> = Vec::with_capacity(schema.len());
     for var in schema.iter() {
