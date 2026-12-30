@@ -12,6 +12,9 @@ use fluree_db_novelty::Novelty;
 use serde_json::json;
 use std::sync::Arc;
 
+/// Held by a test while it switches the fast paths off: they are the process's.
+static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const LEDGER: &str = "it/prefix-blocks:main";
 const EX: &str = "http://example.org/";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -111,6 +114,7 @@ async fn staged_view(fluree: &Fluree) -> GraphDb {
 
 #[tokio::test]
 async fn prefix_blocks_indexed_and_with_novelty() {
+    let _switch = SWITCH.lock().await;
     let _reset = Reset;
     let db_dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
@@ -441,6 +445,7 @@ async fn check_indexed_lists(fluree: &Fluree) {
 /// pushdown reads (`IF(true, ...)`) agree.
 #[tokio::test]
 async fn a_prefix_filter_reads_only_the_types_strstarts_reads() {
+    let _switch = SWITCH.lock().await;
     let _reset = Reset;
     let db_dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
