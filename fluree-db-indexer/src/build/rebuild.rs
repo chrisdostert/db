@@ -146,6 +146,10 @@ where
         })
 }
 
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "`block_on` keeps the build, and so its phase spans, on one thread"
+)]
 async fn rebuild_from_store<C>(
     commit_store: C,
     tracker: fluree_db_core::tracking::Tracker,

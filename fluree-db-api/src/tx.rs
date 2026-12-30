@@ -31,6 +31,7 @@ use fluree_vocab::config_iris;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use tracing::Instrument;
 
 /// Routing stamp site for the streaming Turtle insert: `proceed` when the
 /// document parsed as Turtle, a fallback when it was TriG.
@@ -4792,118 +4793,120 @@ impl crate::Fluree {
             new_t = ledger.t() + 1,
             turtle_bytes = turtle.len()
         );
-        let _guard = span.enter();
+        async move {
+            let mut ns_registry = NamespaceRegistry::from_db(&ledger.snapshot);
+            let new_t = ledger.t() + 1;
+            // Captured before `ledger` moves into `stage_flakes`, so a max-novelty
+            // rejection can name the ledger and the t the indexer should build to.
+            let ledger_id_owned = ledger.snapshot.ledger_id.clone();
+            let base_t = ledger.t();
+            let txn_id = generate_txn_id();
 
-        let mut ns_registry = NamespaceRegistry::from_db(&ledger.snapshot);
-        let new_t = ledger.t() + 1;
-        // Captured before `ledger` moves into `stage_flakes`, so a max-novelty
-        // rejection can name the ledger and the t the indexer should build to.
-        let ledger_id_owned = ledger.snapshot.ledger_id.clone();
-        let base_t = ledger.t();
-        let txn_id = generate_txn_id();
+            let list_storage = write_list_storage(self, &ledger, request)
+                .await
+                .map_err(ApiError::from)?;
 
-        let list_storage = write_list_storage(self, &ledger, request)
-            .await
-            .map_err(ApiError::from)?;
+            // Parse Turtle directly to flakes
+            let parse_span =
+                tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = turtle.len());
+            let parsed = {
+                let _g = parse_span.enter();
+                let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone())
+                    .with_list_storage(list_storage);
+                fluree_graph_turtle::parse(turtle, &mut sink).map(|()| sink.into_flakes_and_lists())
+            };
+            let flakes = match parsed {
+                Ok(parts) => {
+                    stamp_fast_path(TURTLE_INSERT_SITE, FastPathOutcome::Proceed);
+                    let (mut flakes, lists) = parts.map_err(ApiError::from)?;
+                    // An insert retracts nothing, so every list member the ledger
+                    // holds survives it.
+                    flakes.extend(
+                        fluree_db_transact::lists::store_lists(&ledger, lists, &txn_id, |_| false)
+                            .await
+                            .map_err(ApiError::from)?,
+                    );
+                    flakes
+                }
+                Err(turtle_err) => {
+                    return self
+                        .stage_trig_insert(
+                            ledger,
+                            turtle,
+                            turtle_err.into(),
+                            txn_opts,
+                            index_config,
+                            tracker,
+                            policy,
+                            request,
+                        )
+                        .await;
+                }
+            };
+            tracing::info!(flake_count = flakes.len(), "turtle parsed to flakes");
 
-        // Parse Turtle directly to flakes
-        let parse_span =
-            tracing::debug_span!("turtle_parse_to_flakes", turtle_bytes = turtle.len());
-        let parsed = {
-            let _g = parse_span.enter();
-            let mut sink = FlakeSink::new(&mut ns_registry, new_t, txn_id.clone())
-                .with_list_storage(list_storage);
-            fluree_graph_turtle::parse(turtle, &mut sink).map(|()| sink.into_flakes_and_lists())
-        };
-        let flakes = match parsed {
-            Ok(parts) => {
-                stamp_fast_path(TURTLE_INSERT_SITE, FastPathOutcome::Proceed);
-                let (mut flakes, lists) = parts.map_err(ApiError::from)?;
-                // An insert retracts nothing, so every list member the ledger
-                // holds survives it.
-                flakes.extend(
-                    fluree_db_transact::lists::store_lists(&ledger, lists, &txn_id, |_| false)
-                        .await
-                        .map_err(ApiError::from)?,
-                );
-                flakes
+            // Stage the flakes (backpressure + optional policy)
+            // Carries f:modify policy for the parsed flakes. Without it a Turtle
+            // write would skip transaction-time enforcement entirely (the JSON/IR
+            // path applies it via StageOptions; the direct flake path must too).
+            let options = stage_options(index_config, policy, tracker)
+                .with_new_namespaces(ns_registry.delta());
+            let mut view = match stage_flakes(ledger, flakes, options).await {
+                Ok(view) => view,
+                Err(e) => {
+                    self.request_index_after_novelty_rejection(&ledger_id_owned, base_t, &e)
+                        .await;
+                    return Err(e.into());
+                }
+            };
+            // The checks every write lane runs on its staged view
+            // (`check_staged_write`): SHACL, uniqueness and the staged-config
+            // guard, under one config read. Plain Turtle has no named-graph
+            // metadata (that's TriG), so there is no graph delta: every flake
+            // `FlakeSink` produces is in the default graph. The text carries no
+            // request settings and no JSON-LD context, so the configured posture
+            // applies with the caller's programmatic options (inline shapes, a
+            // requested validation mode, inline uniqueness constraints), as for
+            // TriG, and violations name full IRIs.
+            let mut resolve_ctx = match request {
+                Some(request) => request.resolve_ctx(&ledger_id_owned, self),
+                None => crate::cross_ledger::ResolveCtx::new(&ledger_id_owned, self)
+                    .with_data_state(view.base().clone()),
             }
-            Err(turtle_err) => {
-                return self
-                    .stage_trig_insert(
-                        ledger,
-                        turtle,
-                        turtle_err.into(),
-                        txn_opts,
-                        index_config,
-                        tracker,
-                        policy,
-                        request,
-                    )
-                    .await;
+            .with_policy_heads(policy);
+            let checked = check_staged_write(
+                &mut view,
+                &mut ns_registry,
+                &rustc_hash::FxHashMap::default(),
+                WriteChecks {
+                    #[cfg(feature = "shacl")]
+                    shacl_request: ShaclRequest::take_opts(&mut txn_opts, policy),
+                    unique_properties: txn_opts.unique_properties.as_deref(),
+                    tracker,
+                    policy,
+                    request,
+                    ..WriteChecks::new(crate::config_guard::GuardScope::Authoring)
+                },
+                &mut resolve_ctx,
+            )
+            .await;
+            if let Some(request) = request {
+                request.pin_model_heads(&resolve_ctx);
             }
-        };
-        tracing::info!(flake_count = flakes.len(), "turtle parsed to flakes");
+            checked.map_err(|e| ApiError::from(fluree_db_transact::TransactError::from(e)))?;
 
-        // Stage the flakes (backpressure + optional policy)
-        // Carries f:modify policy for the parsed flakes. Without it a Turtle
-        // write would skip transaction-time enforcement entirely (the JSON/IR
-        // path applies it via StageOptions; the direct flake path must too).
-        let options =
-            stage_options(index_config, policy, tracker).with_new_namespaces(ns_registry.delta());
-        let mut view = match stage_flakes(ledger, flakes, options).await {
-            Ok(view) => view,
-            Err(e) => {
-                self.request_index_after_novelty_rejection(&ledger_id_owned, base_t, &e)
-                    .await;
-                return Err(e.into());
-            }
-        };
-        // The checks every write lane runs on its staged view
-        // (`check_staged_write`): SHACL, uniqueness and the staged-config
-        // guard, under one config read. Plain Turtle has no named-graph
-        // metadata (that's TriG), so there is no graph delta: every flake
-        // `FlakeSink` produces is in the default graph. The text carries no
-        // request settings and no JSON-LD context, so the configured posture
-        // applies with the caller's programmatic options (inline shapes, a
-        // requested validation mode, inline uniqueness constraints), as for
-        // TriG, and violations name full IRIs.
-        let mut resolve_ctx = match request {
-            Some(request) => request.resolve_ctx(&ledger_id_owned, self),
-            None => crate::cross_ledger::ResolveCtx::new(&ledger_id_owned, self)
-                .with_data_state(view.base().clone()),
+            // Plain Turtle doesn't support named graphs or txn-meta extraction (TriG support handles these)
+            Ok(StageResult {
+                view,
+                ns_registry,
+                scope: WriteScope::Unbounded,
+                txn_meta: Vec::new(),
+                graph_delta: rustc_hash::FxHashMap::default(),
+                sync_graph: None,
+            })
         }
-        .with_policy_heads(policy);
-        let checked = check_staged_write(
-            &mut view,
-            &mut ns_registry,
-            &rustc_hash::FxHashMap::default(),
-            WriteChecks {
-                #[cfg(feature = "shacl")]
-                shacl_request: ShaclRequest::take_opts(&mut txn_opts, policy),
-                unique_properties: txn_opts.unique_properties.as_deref(),
-                tracker,
-                policy,
-                request,
-                ..WriteChecks::new(crate::config_guard::GuardScope::Authoring)
-            },
-            &mut resolve_ctx,
-        )
-        .await;
-        if let Some(request) = request {
-            request.pin_model_heads(&resolve_ctx);
-        }
-        checked.map_err(|e| ApiError::from(fluree_db_transact::TransactError::from(e)))?;
-
-        // Plain Turtle doesn't support named graphs or txn-meta extraction (TriG support handles these)
-        Ok(StageResult {
-            view,
-            ns_registry,
-            scope: WriteScope::Unbounded,
-            txn_meta: Vec::new(),
-            graph_delta: rustc_hash::FxHashMap::default(),
-            sync_graph: None,
-        })
+        .instrument(span)
+        .await
     }
 
     /// Stage a document the streaming Turtle parser rejected as a TriG insert:

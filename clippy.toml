@@ -8,3 +8,11 @@ ignore-interior-mutability = [
     "bytes::Bytes",
     "fluree_db_binary_index::read::binary_index_store::ArenaVector",
 ]
+
+# An entered span is the thread's, and an await can resume on another thread:
+# the first is left inside a span that has closed, and the next span it opens
+# panics. Instrument the future instead.
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "instrument the future with the span instead" },
+    { path = "tracing::span::EnteredSpan", reason = "instrument the future with the span instead" },
+]

@@ -1228,16 +1228,17 @@ where
             tracing::debug!(%cid, bytes = bytes.len(), "referenced blob stored");
         }
         unpublished.pin(pinner.as_ref(), &commit_cid).await;
-        {
-            let span = tracing::debug_span!("commit_write_commit_blob");
-            let _g = span.enter();
+        async {
             content_store
                 .put_with_id(&commit_cid, &commit_bytes)
                 .await?;
             // What it changed is asked for next.
             content_store.keep_local(&commit_cid, &commit_bytes);
             tracing::info!(commit_bytes = commit_bytes.len(), "commit blob stored");
+            Ok::<_, fluree_db_core::Error>(())
         }
+        .instrument(tracing::debug_span!("commit_write_commit_blob"))
+        .await?;
         let blob_us = phase.elapsed().as_micros() as u64;
         let publish_started = fluree_db_core::clock::Instant::now();
 
