@@ -5,8 +5,9 @@
 //! before it, [`SEGMENT`] at most: what bounds the memory it takes to read or
 //! write an index of any size. An update writes one, merged with those before
 //! it no larger than itself twice over while they fit one, so there are never
-//! many small ones, and a vector is written again only a few times. Once the
-//! updates since are half the index, it is written whole, a new line of files.
+//! many small ones, and a vector is written again only a few times. Once most
+//! of what the segments hold has been replaced or is gone, it is written
+//! whole, a new line of files: one that only grows never is.
 //!
 //! An index held in memory ([`VectorIndex`]) reads only the segments newer
 //! than it ([`newer`]): each has the updates it covers, numbered along its
@@ -37,8 +38,13 @@ use crate::bm25::index::GraphSourceWatermark;
 const FORMAT: u32 = 2;
 /// The most documents in a segment.
 const SEGMENT: usize = if cfg!(test) { 256 } else { 4_096 };
-/// Segments read or written at a time.
+/// Segments read at a time. They are written one by one: a write costs the
+/// processor (it is hashed, and hashed again as it is sent), so several share
+/// what one would have, each holding its bytes for as long as they all take.
 const AT_ONCE: usize = 8;
+/// How often a segment's write is tried: an index may be hundreds of them, and
+/// one that failed is not to cost the others.
+const TRIES: usize = 3;
 
 /// How long a file is kept once no head needs it.
 const RETIRED_FOR: Duration = Duration::from_secs(600);
@@ -133,6 +139,34 @@ impl VectorIndex {
         store: &dyn ContentStore,
         now: u64,
     ) -> Result<Stored> {
+        let mut written = vec![];
+        let saved = self.save_as(changes, &watermark, over, store, now, &mut written);
+        match saved.await {
+            Ok(saved) => Ok(Stored {
+                written,
+                saved,
+                watermark,
+            }),
+            Err(e) => {
+                // No head names them, so no later save releases them.
+                for (id, e) in store.release_many(&written).await {
+                    tracing::warn!(%id, error = %e, "A file of a vector index not saved is not released");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::save_at`], each file in `written` as it is.
+    async fn save_as(
+        &self,
+        changes: &VectorChanges,
+        watermark: &GraphSourceWatermark,
+        over: Option<&ContentId>,
+        store: &dyn ContentStore,
+        now: u64,
+        written: &mut Vec<ContentId>,
+    ) -> Result<Saved> {
         let before = match (&self.saved, over) {
             (Some(saved), _) => Some(saved.clone()),
             (None, Some(over)) => Some(match read_head(store, over).await {
@@ -148,17 +182,18 @@ impl VectorIndex {
             }),
             (None, None) => None,
         };
-        let mut written = vec![];
-        let base = |segment: &&Segment| segment.to == 0;
-        let since = |s: &Saved| -> usize {
-            s.segments
-                .iter()
-                .skip_while(|s| base(s))
-                .map(|s| s.documents)
-                .sum()
-        };
+        let mut metadata = self.metadata.clone();
+        metadata.vector_count = self.len();
+        for ((ledger, iri), vector) in &changes.of {
+            match (self.contains(ledger, iri), vector) {
+                (false, Some(_)) => metadata.vector_count += 1,
+                (true, None) => metadata.vector_count -= 1,
+                _ => {}
+            }
+        }
+        let holds = |s: &Saved| s.segments.iter().map(|s| s.documents).sum::<usize>();
         let (line, segments) = match &self.saved {
-            Some(saved) if 2 * (since(saved) + changes.len()) <= self.len() => {
+            Some(saved) if holds(saved) + changes.len() <= 2 * metadata.vector_count => {
                 let mut segments = saved.segments.clone();
                 let next = updates(&segments) + 1;
                 let mut from = next;
@@ -177,9 +212,7 @@ impl VectorIndex {
                 }
                 let merged: Vec<_> = merged.into_iter().collect();
                 let covers = |part| (if part == 0 { from } else { next + part }, next + part);
-                let new = write_all(store, &merged, covers).await?;
-                written.extend(new.iter().map(|s| s.id.clone()));
-                segments.extend(new);
+                segments.extend(write_all(store, &merged, covers, written).await?);
                 (saved.line.clone(), segments)
             }
             _ => {
@@ -193,8 +226,7 @@ impl VectorIndex {
                     .iter()
                     .filter_map(|(d, v)| Some((named(d), v.as_deref()?)));
                 let all: Vec<_> = kept.chain(new).map(|(d, v)| (d, Some(v))).collect();
-                let segments = write_all(store, &all, |_| (0, 0)).await?;
-                written.extend(segments.iter().map(|s| s.id.clone()));
+                let segments = write_all(store, &all, |_| (0, 0), written).await?;
                 (uuid::Uuid::new_v4().to_string(), segments)
             }
         };
@@ -220,15 +252,6 @@ impl VectorIndex {
                 .chain([before.head]);
             retired.extend(replaced.map(|id| Retired { id, at: now }));
         }
-        let mut metadata = self.metadata.clone();
-        metadata.vector_count = self.len();
-        for ((ledger, iri), vector) in &changes.of {
-            match (self.contains(ledger, iri), vector) {
-                (false, Some(_)) => metadata.vector_count += 1,
-                (true, None) => metadata.vector_count -= 1,
-                _ => {}
-            }
-        }
         let head = Head {
             format: FORMAT,
             metadata,
@@ -246,15 +269,11 @@ impl VectorIndex {
             .await
             .map_err(storage)?;
         written.push(id.clone());
-        Ok(Stored {
-            written,
-            saved: Saved {
-                head: id,
-                line,
-                segments,
-                retired,
-            },
-            watermark,
+        Ok(Saved {
+            head: id,
+            line,
+            segments,
+            retired,
         })
     }
 
@@ -394,26 +413,27 @@ fn named((ledger, iri): &Document) -> (&str, &str) {
 /// A document's names, and its vector unless it is gone.
 type Entry<'a> = ((&'a str, &'a str), Option<&'a [f32]>);
 
-/// Write `documents` as segments, several at a time: the `n`th covers the
-/// updates `covers(n)` says.
+/// Write `documents` as segments, each in `written` once it is: the `n`th
+/// covers the updates `covers(n)` says.
 async fn write_all(
     store: &dyn ContentStore,
     documents: &[Entry<'_>],
     covers: impl Fn(u64) -> (u64, u64),
+    written: &mut Vec<ContentId>,
 ) -> Result<Vec<Segment>> {
-    let mut writes: Vec<BoxFuture<'_, Result<Segment>>> = vec![];
+    let mut segments = vec![];
     for (n, part) in documents.chunks(SEGMENT).enumerate() {
         let (from, to) = covers(n as u64);
-        writes.push(Box::pin(async move {
-            Ok(Segment {
-                id: write(store, part).await?,
-                from,
-                to,
-                documents: part.len(),
-            })
-        }));
+        let id = write(store, part).await?;
+        written.push(id.clone());
+        segments.push(Segment {
+            id,
+            from,
+            to,
+            documents: part.len(),
+        });
     }
-    stream::iter(writes).buffered(AT_ONCE).try_collect().await
+    Ok(segments)
 }
 
 /// Write a segment: its [`Documents`]' length (u32) and theirs, then every
@@ -438,10 +458,16 @@ async fn write(store: &dyn ContentStore, documents: &[Entry<'_>]) -> Result<Cont
     for vector in vectors() {
         bytes.extend(vector.iter().flat_map(|x| x.to_le_bytes()));
     }
-    store
-        .put(ContentKind::GraphSourceSnapshot, &bytes)
-        .await
-        .map_err(storage)
+    let mut tries = 1;
+    loop {
+        match store.put(ContentKind::GraphSourceSnapshot, &bytes).await {
+            Err(e) if tries < TRIES => {
+                tracing::warn!(tries, error = %e, "A vector index's file is written again");
+                tries += 1;
+            }
+            written => return written.map_err(storage),
+        }
+    }
 }
 
 /// Each of `segments`, in order, several read at a time.
@@ -606,6 +632,113 @@ mod tests {
             documents < 8 * changed,
             "{documents} written for {changed} changed"
         );
+    }
+
+    /// Adding to an index leaves nothing of it to clear away: however many
+    /// times over it grows, what is there is not written again.
+    #[tokio::test]
+    async fn an_index_that_only_grows_is_never_written_whole() {
+        let store = MemoryContentStore::new();
+        let mut index = VectorIndex::new(3, DistanceMetric::Dot).unwrap();
+        let (mut lines, mut documents) = (std::collections::HashSet::new(), 0);
+        for t in 0..400 {
+            let of = (0..40).map(|i| {
+                let document = (Arc::from("l:main"), Arc::from(format!("d{t}-{i}")));
+                (document, Some(vec![t as f32, i as f32, 0.0]))
+            });
+            let changes = VectorChanges { of: of.collect() };
+            let stored = index.save(&changes, at(t), None, &store).await.unwrap();
+            lines.insert(stored.saved.line.clone());
+            let new = |s: &&Segment| stored.written.contains(&s.id);
+            let new = stored.saved.segments.iter().filter(new);
+            documents += new.map(|s| s.documents).sum::<usize>();
+            index.saved(stored, changes);
+        }
+        assert_eq!(lines.len(), 1);
+        assert!(
+            documents < 5 * index.len(),
+            "{documents} written of {}",
+            index.len()
+        );
+        let afresh = VectorIndex::load(&store, index.head().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(all(&afresh), all(&index));
+    }
+
+    /// A store whose writes fail when `fails` says so of how many came before.
+    #[derive(Debug)]
+    struct Failing {
+        store: MemoryContentStore,
+        writes: std::sync::atomic::AtomicUsize,
+        fails: fn(usize) -> bool,
+        put: std::sync::Mutex<Vec<ContentId>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ContentStore for Failing {
+        async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+            self.store.has(id).await
+        }
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
+            self.store.get(id).await
+        }
+        async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
+            let before = self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if (self.fails)(before) {
+                return Err(fluree_db_core::Error::storage("timed out"));
+            }
+            let id = self.store.put(kind, bytes).await?;
+            self.put.lock().unwrap().push(id.clone());
+            Ok(id)
+        }
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+            self.store.put_with_id(id, bytes).await
+        }
+        async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+            self.store.release(id).await
+        }
+    }
+
+    /// A write that fails is made again, the rest kept; one that goes on
+    /// failing fails the save, which leaves no file behind.
+    #[tokio::test]
+    async fn a_write_that_fails_costs_no_other() {
+        let mut index = VectorIndex::new(3, DistanceMetric::Dot).unwrap();
+        for i in 0..6 * SEGMENT {
+            index
+                .add("l:main", &format!("d{i}"), &[1.0, 2.0, 3.0])
+                .unwrap();
+        }
+        let none = VectorChanges::default();
+        let failing = |fails| Failing {
+            store: MemoryContentStore::new(),
+            writes: Default::default(),
+            fails,
+            put: Default::default(),
+        };
+        let store = failing(|n| n % 3 == 1);
+        let stored = index.save(&none, at(0), None, &store).await.unwrap();
+        assert_eq!(stored.written.len(), 6 + 1);
+        let writes = store.writes.into_inner();
+        assert!(writes <= 7 + 4, "{writes} writes of 7 files");
+        let afresh = VectorIndex::load(&store.store, stored.head())
+            .await
+            .unwrap();
+        assert_eq!(all(&afresh), all(&index));
+
+        let store = failing(|n| n >= 4);
+        index.save(&none, at(0), None, &store).await.unwrap_err();
+        let put = store.put.into_inner().unwrap();
+        assert_eq!(put.len(), 4);
+        for id in &put {
+            assert!(!store.store.has(id).await.unwrap());
+        }
     }
 
     /// More changes at once than a segment holds are as many segments, and
