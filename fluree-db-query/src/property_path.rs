@@ -1253,7 +1253,8 @@ impl PropertyPathOperator {
             return Ok(None);
         };
         let (overlay, to_t) = (graph.overlay, graph.to_t);
-        let Some(dirty) = overlay_dirty_ids(overlay, ctx.binary_g_id, store) else {
+        let followed = (!self.pattern.wildcard).then_some(self.pattern.predicates.as_slice());
+        let Some(dirty) = overlay_dirty_ids(overlay, ctx.binary_g_id, followed, store) else {
             return Ok(None);
         };
         let store = Arc::clone(store);

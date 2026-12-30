@@ -22,7 +22,7 @@
 
 use crate::error::{QueryError, Result};
 use fluree_db_binary_index::BinaryIndexStore;
-use fluree_db_core::{FlakeValue, GraphId, IndexType, OverlayProvider, Sid};
+use fluree_db_core::{Flake, FlakeValue, GraphId, IndexType, OverlayProvider, Sid};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
@@ -47,12 +47,15 @@ pub(crate) struct DirtyIds {
     pub(crate) objects: FxHashSet<u64>,
 }
 
-/// Build (and LRU-cache, keyed on overlay content version) the overlay's
-/// dirty-id sets for one graph. `None` = the overlay can't be summarized
+/// The overlay's dirty-id sets for one graph and the `predicates` a path
+/// follows: only a write of one of those changes its edges, so a walk of few
+/// predicates reads their flakes and no others. For every predicate (`None`)
+/// the whole graph's, LRU-cached by the overlay's content version. `None` = the overlay can't be summarized
 /// (no content version) — the caller must decline the raw-id lane.
 pub(crate) fn overlay_dirty_ids(
     overlay: &dyn OverlayProvider,
     g_id: GraphId,
+    predicates: Option<&[Sid]>,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<DirtyIds>> {
     use std::sync::OnceLock;
@@ -69,38 +72,64 @@ pub(crate) fn overlay_dirty_ids(
             })
         })));
     }
+    if let Some(predicates) = predicates {
+        return Some(Arc::new(dirty_ids(overlay, g_id, predicates, store)));
+    }
     let version = overlay.content_version()?;
     // Store-instance id, not the raw pointer: a dropped store can be
     // reallocated at the same address, so a pointer-keyed cache is subject to
     // an ABA misread (ABA on the store, not just a coinciding version/g_id).
-    let store_key = store.store_id();
+    let key = (version, g_id, store.store_id());
     let cache = CACHE.get_or_init(|| {
         parking_lot::Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(8).expect("nonzero"),
         ))
     });
-    if let Some(hit) = cache.lock().get(&(version, g_id, store_key)) {
+    if let Some(hit) = cache.lock().get(&key) {
         return Some(Arc::clone(hit));
     }
+    let dirty = Arc::new(dirty_ids(overlay, g_id, &[], store));
+    cache.lock().put(key, Arc::clone(&dirty));
+    Some(dirty)
+}
 
-    // Collect with no to_t cap: a superset stays conservative (a node whose
-    // overlay flakes all lie beyond the view's t just takes the fallback).
+/// The dirty ids of the flakes of `predicates`, or of every flake for none.
+fn dirty_ids(
+    overlay: &dyn OverlayProvider,
+    g_id: GraphId,
+    predicates: &[Sid],
+    store: &BinaryIndexStore,
+) -> DirtyIds {
     let mut subject_sids: std::collections::HashSet<Sid> = std::collections::HashSet::new();
     let mut object_sids: std::collections::HashSet<Sid> = std::collections::HashSet::new();
-    overlay.for_each_overlay_flake(
-        g_id,
-        IndexType::Spot,
-        None,
-        None,
-        true,
-        i64::MAX,
-        &mut |f| {
-            subject_sids.insert(f.s.clone());
-            if let FlakeValue::Ref(o) = &f.o {
-                object_sids.insert(o.clone());
-            }
-        },
-    );
+    // No to_t cap: a superset stays conservative (a node whose overlay flakes
+    // all lie beyond the view's t just takes the fallback).
+    let mut add = |f: &Flake| {
+        subject_sids.insert(f.s.clone());
+        if let FlakeValue::Ref(o) = &f.o {
+            object_sids.insert(o.clone());
+        }
+    };
+    if predicates.is_empty() {
+        overlay.for_each_overlay_flake(g_id, IndexType::Spot, None, None, true, i64::MAX, &mut add);
+    }
+    for predicate in predicates {
+        let (first, rhs) = crate::fast_path_common::predicate_walk_bounds(predicate);
+        overlay.for_each_overlay_flake(
+            g_id,
+            IndexType::Psot,
+            Some(&first),
+            Some(&rhs),
+            false,
+            i64::MAX,
+            // The bounds are a superset.
+            &mut |f| {
+                if f.p == *predicate {
+                    add(f);
+                }
+            },
+        );
+    }
     let resolve = |sids: std::collections::HashSet<Sid>| -> FxHashSet<u64> {
         let mut out = FxHashSet::default();
         for sid in sids {
@@ -112,14 +141,10 @@ pub(crate) fn overlay_dirty_ids(
         }
         out
     };
-    let dirty = Arc::new(DirtyIds {
+    DirtyIds {
         subjects: resolve(subject_sids),
         objects: resolve(object_sids),
-    });
-    cache
-        .lock()
-        .put((version, g_id, store_key), Arc::clone(&dirty));
-    Some(dirty)
+    }
 }
 
 /// Reserved edge predicates (`rdf:type`, `f:reifies*`) as base `p_id`s, for

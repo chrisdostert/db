@@ -3676,7 +3676,27 @@ impl Operator for BinaryScanOperator {
             } else {
                 None
             };
-            let translated = if let Some(warm) = warm_hit {
+            // A predicate read whole is read from the translation each novelty
+            // segment keeps of it: a commit, or what a view stages, costs its
+            // own flakes of it and not every one since the index.
+            let kept = || {
+                let whole = s_sid.is_none() && object.is_none();
+                let pred_sid = p_sid.as_ref().filter(|_| whole)?;
+                let kept = crate::fast_path_common::kept_predicate_overlay(
+                    ctx,
+                    &store_arc,
+                    self.g_id,
+                    order.base(),
+                    pred_sid,
+                )?;
+                translate_span.record("cache_hit", true);
+                Some(Arc::new(TranslatedOverlayOps {
+                    ops: kept.ops,
+                    untranslated: resolve_current_flakes(kept.untranslated.to_vec(), self.index),
+                    ephemeral_preds: HashMap::new(),
+                }))
+            };
+            let translated = if let Some(warm) = warm_hit.or_else(kept) {
                 warm
             } else if let Some(walk) = bounded.as_ref() {
                 // Bounded path — uncached end to end. The per-execution memo

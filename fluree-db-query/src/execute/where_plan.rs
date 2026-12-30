@@ -532,53 +532,6 @@ pub(crate) fn choose_exists_strategy(
     }
 }
 
-/// Row estimate for the patterns ahead of an EXISTS. A term decomposition
-/// whose term a triple of the block binds decodes one term per row, joining
-/// its components to that triple; the branch estimate would price it as a
-/// scan of every term. Estimate it as that join: each component variable
-/// stands for the term variable.
-fn estimate_outer_rows(patterns: &[Pattern], stats: &StatsView) -> f64 {
-    let triple_vars: HashSet<VarId> = patterns
-        .iter()
-        .filter(|p| matches!(p, Pattern::Triple(_)))
-        .flat_map(Pattern::produced_vars)
-        .collect();
-    let mut alias: HashMap<VarId, VarId> = HashMap::new();
-    for p in patterns {
-        if let Pattern::TermComponents(tc) = p {
-            if triple_vars.contains(&tc.term) {
-                for c in tc.components() {
-                    if let crate::ir::Component::Var(v) = c {
-                        alias.insert(*v, tc.term);
-                    }
-                }
-            }
-        }
-    }
-    let aliased = |v: &VarId| *alias.get(v).unwrap_or(v);
-    let rows: Vec<Pattern> = patterns
-        .iter()
-        .filter(|p| !matches!(p, Pattern::TermComponents(tc) if triple_vars.contains(&tc.term)))
-        .map(|p| match p {
-            Pattern::Triple(tp) if !alias.is_empty() => {
-                let mut tp = tp.clone();
-                if let Ref::Var(v) = &mut tp.s {
-                    *v = aliased(v);
-                }
-                if let Ref::Var(v) = &mut tp.p {
-                    *v = aliased(v);
-                }
-                if let Term::Var(v) = &mut tp.o {
-                    *v = aliased(v);
-                }
-                Pattern::Triple(tp)
-            }
-            other => other.clone(),
-        })
-        .collect();
-    crate::planner::estimate_branch_cardinality(&rows, Some(stats))
-}
-
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
@@ -610,7 +563,7 @@ fn build_exists_strategy(
             );
             let estimates = stats.as_deref().map(|s| {
                 (
-                    estimate_outer_rows(outer_patterns, s),
+                    crate::planner::estimate_branch_cardinality(outer_patterns, Some(s)),
                     crate::planner::estimate_branch_cardinality(inner_patterns, Some(s)),
                 )
             });

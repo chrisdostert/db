@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use crate::ns_vec_bi_dict::{lookup_key, with_lookup_key, NsVecBiDict};
 use crate::vec_bi_dict::{SharedMap, VecBiDict};
-use crate::{Flake, FlakeValue, TripleTermValue};
+use crate::{Flake, FlakeValue, Sid, TripleTermValue};
 use imbl::Vector;
 
 /// Does not match `namespaces::OVERFLOW` (0xFFFE); no production path assigns this
@@ -557,12 +557,24 @@ impl StringDictNovelty {
 /// dictionary first, so a term the index interned keeps its handle.
 #[derive(Clone, Debug, Default)]
 pub struct TermDictNovelty {
-    /// `(term, earliest t seen)`, by index minus `base`.
-    entries: Vector<(Arc<TripleTermValue>, i64)>,
+    /// By index minus `base`.
+    entries: Vector<TermEntry>,
     by_term: SharedMap<Arc<TripleTermValue>, u32>,
+    /// The last term of each subject here; its entry leads to the one before.
+    by_subject: SharedMap<Sid, u32>,
     /// Index of this layer's first entry: a layer allocates above its parent.
     base: u32,
     parent: Option<Arc<DictNovelty>>,
+}
+
+#[derive(Clone, Debug)]
+struct TermEntry {
+    term: Arc<TripleTermValue>,
+    /// The earliest `t` it was seen at.
+    seen: i64,
+    /// The index of the term of the same subject before this one, if any is
+    /// in the same layer.
+    before: Option<u32>,
 }
 
 impl TermDictNovelty {
@@ -570,8 +582,8 @@ impl TermDictNovelty {
     pub fn assign_or_lookup_at(&mut self, term: &Arc<TripleTermValue>, t: i64) -> u32 {
         if let Some(&local) = self.by_term.get(term) {
             let index = (local - self.base) as usize;
-            if self.entries[index].1 > t {
-                self.entries[index].1 = t;
+            if self.entries[index].seen > t {
+                self.entries[index].seen = t;
             }
             return local;
         }
@@ -580,9 +592,33 @@ impl TermDictNovelty {
         }
         let index = self.next_index();
         // The flake's own: a term is held once, however many hold it.
-        self.by_term.insert(Arc::clone(term), index);
-        self.entries.push_back((Arc::clone(term), t));
+        self.push(Arc::clone(term), t);
         index
+    }
+
+    fn push(&mut self, term: Arc<TripleTermValue>, seen: i64) {
+        let index = self.next_index();
+        let before = self.by_subject.insert(term.s.clone(), index);
+        self.by_term.insert(Arc::clone(&term), index);
+        self.entries.push_back(TermEntry { term, seen, before });
+    }
+
+    /// The terms whose subject is `s`, here and in the parents.
+    pub fn of_subject<'a>(
+        &'a self,
+        s: &'a Sid,
+    ) -> impl Iterator<Item = &'a Arc<TripleTermValue>> + 'a {
+        let layers = std::iter::successors(Some(self), |dict| {
+            dict.parent.as_ref().map(|parent| &parent.terms)
+        });
+        layers.flat_map(move |dict| {
+            let entry = move |index: u32| dict.entries.get((index - dict.base) as usize);
+            std::iter::successors(
+                dict.by_subject.get(s).and_then(|&last| entry(last)),
+                move |e| e.before.and_then(entry),
+            )
+            .map(|e| &e.term)
+        })
     }
 
     /// The index of `term`, here or in a parent.
@@ -604,14 +640,14 @@ impl TermDictNovelty {
                 return dict
                     .entries
                     .get((index - dict.base) as usize)
-                    .map(|(term, _)| term.as_ref());
+                    .map(|entry| entry.term.as_ref());
             }
             dict = &dict.parent.as_ref()?.terms;
         }
     }
 
     /// Every term, parents first, with its index.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &TripleTermValue)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Arc<TripleTermValue>)> + '_ {
         let mut chain = vec![self];
         let mut dict = self;
         while let Some(parent) = dict.parent.as_ref() {
@@ -623,7 +659,7 @@ impl TermDictNovelty {
             dict.entries
                 .iter()
                 .enumerate()
-                .map(move |(i, (term, _))| (dict.base + i as u32, term.as_ref()))
+                .map(move |(i, entry)| (dict.base + i as u32, &entry.term))
         })
     }
 
@@ -635,14 +671,13 @@ impl TermDictNovelty {
     /// and renumber the rest from zero. Returns the number dropped.
     fn retire_seen_through(&mut self, t: i64) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|(_, seen)| *seen > t);
-        self.by_term = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, (term, _))| (Arc::clone(term), i as u32))
-            .collect();
+        let kept = std::mem::take(&mut self.entries);
+        self.by_term = SharedMap::default();
+        self.by_subject = SharedMap::default();
         self.base = 0;
+        for entry in kept.into_iter().filter(|entry| entry.seen > t) {
+            self.push(entry.term, entry.seen);
+        }
         before - self.entries.len()
     }
 
@@ -1137,11 +1172,19 @@ mod tests {
         assert_eq!(layer.terms.resolve(1), Some(&term("b", 2)));
         assert_eq!(layer.terms.resolve(2), Some(&term("c", 3)));
         assert_eq!(parent.terms.find(&term("c", 3)), None);
-        assert_eq!(layer.terms.len(), 3);
+        let of = |dict: &DictNovelty, s: &str| {
+            let s = crate::Sid::new(9, s);
+            dict.terms.of_subject(&s).count()
+        };
+        layer.terms.assign_or_lookup_at(&Arc::new(term("a", 7)), 3);
+        assert_eq!([of(&layer, "a"), of(&layer, "c")], [2, 1]);
+        assert_eq!([of(&parent, "a"), of(&parent, "c")], [1, 0]);
+        assert_eq!(layer.terms.len(), 4);
 
         d.retire_seen_through(1, &[], 0).unwrap();
         assert_eq!(d.terms.find(&term("a", 1)), None);
         assert_eq!(d.terms.find(&term("b", 2)), Some(0));
+        assert_eq!([of(&d, "a"), of(&d, "b")], [0, 1]);
         assert_eq!(d.terms.resolve(0), Some(&term("b", 2)));
     }
 

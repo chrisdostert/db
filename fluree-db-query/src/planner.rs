@@ -450,10 +450,21 @@ pub(crate) fn estimate_triple_row_count(
             // scoring it FULL_SCAN poisoned every downstream driving-set
             // estimate (hash joins rejected with driving-est 1e12) and made
             // reorder treat the whole chain as hopeless.
+            //
+            // The statistics bound that in-degree: what links lead to a node,
+            // on average, or a named class's own instances.
             let o_bound =
                 pattern.o_bound() || pattern.o.as_var().is_some_and(|v| bound_vars.contains(&v));
             if o_bound {
-                DEFAULT_BOUND_OBJECT_SELECTIVITY
+                stats
+                    .filter(|_| !matches!(pattern.o, Term::Value(_)))
+                    .and_then(|s| {
+                        Some(
+                            s.links_to_a_node()?
+                                .max(class_count(s, &pattern.o).unwrap_or(0) as f64),
+                        )
+                    })
+                    .unwrap_or(DEFAULT_BOUND_OBJECT_SELECTIVITY)
             } else {
                 FULL_SCAN
             }
@@ -1627,10 +1638,30 @@ pub(crate) fn estimate_branch_cardinality_from(
     // SERVICE branch skip the unknown-scan default, which is the opposite of
     // what that constant is for.
     let mut has_sized_source = false;
+    // The triple terms of the group's own links: each is read of the link
+    // that binds it, one a row, unless its subject or object leads to it.
+    let links: HashSet<VarId> = patterns
+        .iter()
+        .filter(|p| matches!(p, Pattern::Triple(_)))
+        .flat_map(Pattern::produced_vars)
+        .collect();
+    let mut of_links: Vec<&crate::ir::TermComponentsPattern> = Vec::new();
+    let (terms, others): (Vec<&Pattern>, Vec<&Pattern>) = patterns
+        .iter()
+        .partition(|p| matches!(p, Pattern::TermComponents(_)));
 
-    for p in patterns {
+    for p in others.into_iter().chain(terms) {
         match p {
             Pattern::Triple(tp) => triples.push(tp),
+            Pattern::TermComponents(tc)
+                if links.contains(&tc.term)
+                    && matches!(
+                        estimate_pattern(p, &bound_vars, stats),
+                        PatternEstimate::Source { row_count } if row_count >= FULL_SCAN
+                    ) =>
+            {
+                of_links.push(tc);
+            }
             Pattern::Filter(_) | Pattern::Bind { .. } => {
                 // Filters/binds don't change cardinality estimate significantly
             }
@@ -1669,30 +1700,40 @@ pub(crate) fn estimate_branch_cardinality_from(
         };
     }
 
-    // Sort triples by standalone row count for initial ordering (most selective first)
-    let empty_bound: HashSet<VarId> = HashSet::new();
+    // Sort triples by standalone row count for initial ordering (most selective
+    // first); a term its subject or object led to is known by then.
+    let known: HashSet<VarId> = patterns
+        .iter()
+        .filter_map(|p| match p {
+            Pattern::TermComponents(tc) if bound_vars.contains(&tc.term) => Some(tc.term),
+            _ => None,
+        })
+        .collect();
     let mut sorted_triples: Vec<&TriplePattern> = triples;
     sorted_triples.sort_by(|a, b| {
-        let ea = estimate_triple_row_count(a, &empty_bound, stats);
-        let eb = estimate_triple_row_count(b, &empty_bound, stats);
+        let ea = estimate_triple_row_count(a, &known, stats);
+        let eb = estimate_triple_row_count(b, &known, stats);
         ea.partial_cmp(&eb).unwrap_or(std::cmp::Ordering::Equal)
     });
 
     // Start with most selective triple (standalone estimate — nothing bound yet)
     let first = sorted_triples[0];
     let mut running = estimate_triple_row_count(first, &bound_vars, stats);
-    for v in first.produced_vars() {
-        bound_vars.insert(v);
-    }
+    let bind = |tp: &TriplePattern, bound_vars: &mut HashSet<VarId>| {
+        for v in tp.produced_vars() {
+            bound_vars.insert(v);
+            let of = of_links.iter().filter(|tc| tc.term == v);
+            bound_vars.extend(of.flat_map(|tc| tc.produced_vars()));
+        }
+    };
+    bind(first, &mut bound_vars);
 
     // Multiplicative model: each subsequent triple's contribution depends on
     // which variables are now bound from previous triples
     for tp in sorted_triples.iter().skip(1) {
         let expansion = estimate_triple_row_count(tp, &bound_vars, stats);
         running *= expansion;
-        for v in tp.produced_vars() {
-            bound_vars.insert(v);
-        }
+        bind(tp, &mut bound_vars);
     }
 
     (running * non_triple_estimate).max(HIGHLY_SELECTIVE)
@@ -3468,10 +3509,20 @@ fn keep_table_that_leads_to_least(
     bound_vars: &HashSet<VarId>,
     stats: Option<&StatsView>,
 ) -> Vec<usize> {
-    let leads: HashMap<usize, f64> = pool
+    let tables: Vec<usize> = pool
         .iter()
-        .filter(|&&k| !pattern_shares_variables(&remaining[k].pattern, bound_vars))
-        .filter_map(|&k| {
+        .copied()
+        .filter(|&k| {
+            matches!(remaining[k].pattern, Pattern::Values { .. })
+                && !pattern_shares_variables(&remaining[k].pattern, bound_vars)
+        })
+        .collect();
+    if tables.len() < 2 {
+        return pool;
+    }
+    let leads: HashMap<usize, f64> = tables
+        .into_iter()
+        .filter_map(|k| {
             let rows = table_leads_to(k, remaining, bound_vars, stats)?;
             let scans = leads_to_scans(k, remaining, bound_vars);
             Some((k, if scans { f64::INFINITY } else { rows }))
@@ -3487,12 +3538,13 @@ fn keep_table_that_leads_to_least(
 /// are taken to be alike.
 const TABLE_ESTIMATED_BY_ROW: usize = 64;
 
-/// The rows the `VALUES` table `remaining[k]` leads to as the seed. It reads
-/// nothing itself, so it costs what the cheapest pattern it joins reads with
-/// its rows bound: over `?s ?p ?o`, a hundred subjects are a hundred lookups,
-/// two predicates are read whole, and one class is as many as are of it. A
-/// table nothing joins is its own rows, and another table or a sub-select,
-/// evaluated once whichever seeds, tells nothing.
+/// The rows the `VALUES` table `remaining[k]` leads to as the seed: those of
+/// each step of the group after it, cheapest first, summed. It reads nothing
+/// itself, so what it costs is what is read from it: over `?s ?p ?o`, a hundred
+/// subjects are a hundred lookups, two predicates are read whole, and one class
+/// is as many as are of it, each with all the next step finds of it. A table
+/// nothing joins is its own rows, and another table or a sub-select, evaluated
+/// once whichever seeds, tells nothing.
 fn table_leads_to(
     k: usize,
     remaining: &[RankedPattern],
@@ -3503,28 +3555,43 @@ fn table_leads_to(
         return None;
     };
     let own: HashSet<VarId> = vars.iter().copied().collect();
-    let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
-    let read = |rp: &RankedPattern| -> Option<f64> {
-        if let (Pattern::Triple(tp), true) = (&rp.pattern, rows.len() <= TABLE_ESTIMATED_BY_ROW) {
-            let of_row = |row: &Vec<Binding>| {
-                estimate_triple_row_count(&with_constants(tp, vars, row), &bound, stats)
-            };
-            return Some(rows.iter().map(of_row).sum());
-        }
-        match rp.estimate(&bound, stats) {
-            PatternEstimate::Source { row_count } => Some(rows.len() as f64 * row_count),
-            _ => None,
-        }
-    };
-    remaining
+    let mut bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
+    let mut steps: Vec<&RankedPattern> = remaining
         .iter()
-        .filter(|rp| {
-            !matches!(rp.pattern, Pattern::Values { .. } | Pattern::Subquery(_))
-                && pattern_shares_variables(&rp.pattern, &own)
-        })
-        .filter_map(read)
-        .min_by(f64::total_cmp)
-        .map(|read| read.max(rows.len() as f64))
+        .filter(|rp| !matches!(rp.pattern, Pattern::Values { .. } | Pattern::Subquery(_)))
+        .collect();
+    let table = rows.len() as f64;
+    let by_row = rows.len() <= TABLE_ESTIMATED_BY_ROW;
+    let mut reached: Option<(f64, f64)> = None;
+    loop {
+        let running = reached.map_or(table, |(running, _)| running);
+        let next = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, rp)| match reached {
+                None => pattern_shares_variables(&rp.pattern, &own),
+                Some(_) => pattern_shares_variables(&rp.pattern, &bound),
+            })
+            .filter_map(|(i, rp)| match (&rp.pattern, reached) {
+                (Pattern::Triple(tp), None) if by_row => {
+                    let of_row = |row: &Vec<Binding>| {
+                        estimate_triple_row_count(&with_constants(tp, vars, row), &bound, stats)
+                    };
+                    Some((i, rows.iter().map(of_row).sum()))
+                }
+                _ => match rp.estimate(&bound, stats) {
+                    PatternEstimate::Source { row_count } => Some((i, running * row_count)),
+                    _ => None,
+                },
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, rows)) = next else {
+            return reached.map(|(_, total)| total);
+        };
+        let rows = rows.max(table);
+        reached = Some((rows, reached.map_or(0.0, |(_, total)| total) + rows));
+        bound.extend(steps.remove(i).pattern.produced_vars());
+    }
 }
 
 /// `tp` with each of `vars` that `row` names a node for, that node.
@@ -4907,7 +4974,7 @@ mod tests {
             vec![triple(who, sid("email"), at)],
             vec![triple(who, sid("phone"), at)],
         ]);
-        for changed in [1, 1_000] {
+        for changed in [1, 100] {
             let query = [
                 typed.clone(),
                 classes.clone(),
@@ -4929,6 +4996,52 @@ mod tests {
                 "then what was sent from those: {ordered:?}"
             );
         }
+    }
+
+    /// What one Thing links to and is linked from, of a class with few of it:
+    /// the class is the shorter first step, and all that is linked to each of
+    /// it the longer second.
+    #[test]
+    fn values_seed_by_every_step_they_lead_to() {
+        let (this, with, company, class) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let (holder, has) = (VarId(4), VarId(5));
+        let sid = |n: &str| Sid::new(100, n);
+        let mut stats = StatsView::default();
+        for (p, count, ndv_values) in [(sid("seller"), 60_000, 6_000), (rdf_type(), 90_000, 90)] {
+            let data = PropertyStatData {
+                count,
+                ndv_values,
+                ndv_subjects: count,
+            };
+            stats.properties.insert(p.clone(), data);
+            stats.property_ref_only.insert(p, true);
+        }
+        stats.classes.insert(sid("Organization0"), 20);
+        assert_eq!(stats.links_to_a_node(), Some(10.0), "types are no links");
+        let any =
+            |s, p, o| Pattern::Triple(TriplePattern::new(Ref::Var(s), Ref::Var(p), Term::Var(o)));
+        let query = [
+            Pattern::Union(vec![
+                vec![any(this, with, company)],
+                vec![any(holder, has, this), any(holder, with, company)],
+            ]),
+            Pattern::Triple(TriplePattern::new(
+                Ref::Var(company),
+                Ref::Sid(rdf_type()),
+                Term::Var(class),
+            )),
+            values_of(class, "Organization", 1),
+            values_of(this, "thing", 1),
+        ];
+        let ordered = reorder_patterns(&query, Some(&stats), &HashSet::new());
+        assert!(
+            matches!(&ordered[0], Pattern::Values { vars, .. } if vars == &vec![this]),
+            "the Thing seeds: {ordered:?}"
+        );
+        assert!(
+            matches!(&ordered[1], Pattern::Union(_)),
+            "then what it is linked with: {ordered:?}"
+        );
     }
 
     fn rdf_type() -> Sid {

@@ -539,7 +539,8 @@ impl ShortestPathOperator {
             return Ok(None);
         };
         let (overlay, to_t) = (graph.overlay, graph.to_t);
-        let Some(dirty) = overlay_dirty_ids(overlay, ctx.binary_g_id, store) else {
+        let followed = self.pattern.predicate.as_ref().map(std::slice::from_ref);
+        let Some(dirty) = overlay_dirty_ids(overlay, ctx.binary_g_id, followed, store) else {
             return Ok(None);
         };
         let store = Arc::clone(store);

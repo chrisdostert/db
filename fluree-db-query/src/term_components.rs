@@ -16,8 +16,8 @@
 //! the graph, time, policy and novelty checks.
 //!
 //! Terms the index has not interned yet appear only in novelty's links; they
-//! are collected once, when a row first needs them, and offered alongside the
-//! dictionary's. Output is emitted a batch at a time, resuming mid-row, and
+//! are offered alongside the dictionary's: those of the row's subject when it
+//! is known, else all of them, collected once, when a row first needs them. Output is emitted a batch at a time, resuming mid-row, and
 //! the dictionary reads a batch caches are charged to the query budget.
 
 use crate::binding::{Batch, Binding};
@@ -29,6 +29,7 @@ use crate::operator::{BoxedOperator, Operator, OperatorState};
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::BinaryIndexStore;
+use fluree_db_core::dict_novelty::DictNovelty;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::triple_term::{novelty_term_index, TermKey};
 use fluree_db_core::value_id::ObjKind;
@@ -71,14 +72,22 @@ struct RowCursor {
     single: Option<Candidate>,
     found: Option<Found>,
     found_pos: usize,
-    /// Novelty's terms follow the dictionary's for an unbound term.
-    with_novelty: bool,
+    /// Novelty's terms, which follow the dictionary's for an unbound term.
+    novelty: Option<Arc<Vec<NoveltyTerm>>>,
     novelty_pos: usize,
 }
 
 /// Query-budget bytes for `n` cached dictionary terms.
 fn found_bytes(n: usize) -> usize {
     n * std::mem::size_of::<(TermKey, u64)>()
+}
+
+/// Charge the query budget for `terms`; the bytes charged.
+fn charge(terms: &[NoveltyTerm], ctx: &ExecutionContext<'_>) -> Result<usize> {
+    let bytes = std::mem::size_of_val(terms);
+    ctx.record_alloc(bytes);
+    ctx.checkpoint()?;
+    Ok(bytes)
 }
 
 pub struct TermComponentsOperator {
@@ -91,8 +100,7 @@ pub struct TermComponentsOperator {
     constants: Option<EncodedConstants>,
     reifies_p_id: u32,
     /// Collected when a row first needs them.
-    novelty_terms: Option<Vec<NoveltyTerm>>,
-    novelty_bytes: usize,
+    novelty_terms: Option<Arc<Vec<NoveltyTerm>>>,
     input: Option<Batch>,
     input_row: usize,
     cursor: Option<RowCursor>,
@@ -100,6 +108,7 @@ pub struct TermComponentsOperator {
     by_prefix: HashMap<(u64, Option<u32>), Found>,
     by_predicate: HashMap<Option<u32>, Found>,
     by_object: HashMap<(u16, u64, Option<u32>), Found>,
+    novelty_by_subject: HashMap<Sid, Arc<Vec<NoveltyTerm>>>,
     cache_bytes: usize,
 }
 
@@ -122,13 +131,13 @@ impl TermComponentsOperator {
             constants: None,
             reifies_p_id: 0,
             novelty_terms: None,
-            novelty_bytes: 0,
             input: None,
             input_row: 0,
             cursor: None,
             by_prefix: HashMap::new(),
             by_predicate: HashMap::new(),
             by_object: HashMap::new(),
+            novelty_by_subject: HashMap::new(),
             cache_bytes: 0,
         }
     }
@@ -137,6 +146,7 @@ impl TermComponentsOperator {
         self.by_prefix.clear();
         self.by_predicate.clear();
         self.by_object.clear();
+        self.novelty_by_subject.clear();
         ctx.release(self.cache_bytes);
         self.cache_bytes = 0;
     }
@@ -150,16 +160,56 @@ impl TermComponentsOperator {
         Ok(Arc::new(found))
     }
 
-    fn ensure_novelty_terms(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
-        if self.novelty_terms.is_none() {
-            let terms = self.collect_novelty_terms(ctx)?;
-            self.novelty_bytes = terms.len()
-                * (std::mem::size_of::<NoveltyTerm>() + std::mem::size_of::<TripleTermValue>());
-            ctx.record_alloc(self.novelty_bytes);
-            ctx.checkpoint()?;
-            self.novelty_terms = Some(terms);
+    /// Novelty's terms `row` can match: its subject's where the subject is
+    /// known, so a lookup costs what it finds and not what is unindexed.
+    fn novelty_candidates(
+        &mut self,
+        row: &[Binding],
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Arc<Vec<NoveltyTerm>>> {
+        let dict_novelty = ctx.dict_novelty().filter(|dn| dn.is_initialized());
+        if let Some(dn) = dict_novelty {
+            if let Some(subject) = self.novelty_subject(row, dn)? {
+                if let Some(found) = self.novelty_by_subject.get(&subject) {
+                    return Ok(Arc::clone(found));
+                }
+                let of = dn.terms.of_subject(&subject).cloned().collect();
+                let found = Arc::new(self.encode_novelty_terms(of, ctx)?);
+                self.cache_bytes += charge(&found, ctx)?;
+                self.novelty_by_subject.insert(subject, Arc::clone(&found));
+                return Ok(found);
+            }
         }
-        Ok(())
+        if let Some(all) = &self.novelty_terms {
+            return Ok(Arc::clone(all));
+        }
+        let all = Arc::new(self.collect_novelty_terms(ctx)?);
+        charge(&all, ctx)?;
+        self.novelty_terms = Some(Arc::clone(&all));
+        Ok(all)
+    }
+
+    /// The subject the row's term must have, when the pattern or the row
+    /// names one of this ledger's.
+    fn novelty_subject(&self, row: &[Binding], dn: &DictNovelty) -> Result<Option<Sid>> {
+        match &self.pattern.subject {
+            Component::Node(sid) => Ok(Some(sid.clone())),
+            Component::Var(v) => match (self.value(row, *v), &self.store) {
+                (Some(Binding::Sid { sid, .. }), _) => Ok(Some(sid.clone())),
+                (Some(Binding::EncodedSid { s_id, .. }), Some(store)) => {
+                    let sid = match dn.subjects.resolve_subject(*s_id) {
+                        Some((ns, name)) => Ok(Sid::new(ns, name)),
+                        None => store
+                            .resolve_subject_parts(*s_id)
+                            .and_then(|(ns, name)| store.subject_sid_of_parts(ns, name)),
+                    };
+                    sid.map(Some)
+                        .map_err(|e| QueryError::from_io("term components: subject", e))
+                }
+                _ => Ok(None),
+            },
+            Component::Literal(..) | Component::Any => Ok(None),
+        }
     }
 
     /// The next input row with candidates, as a cursor; `None` once the
@@ -212,7 +262,7 @@ impl TermComponentsOperator {
             single,
             found,
             found_pos: 0,
-            with_novelty: false,
+            novelty: None,
             novelty_pos: 0,
         };
         match self.value(&row, self.pattern.term).cloned() {
@@ -258,9 +308,9 @@ impl TermComponentsOperator {
                     Some(store) => self.dictionary_candidates(&row, &store, ctx)?,
                     None => None,
                 };
-                self.ensure_novelty_terms(ctx)?;
+                let novelty = self.novelty_candidates(&row, ctx)?;
                 let mut cursor = cursor(row, 0, None, found);
-                cursor.with_novelty = true;
+                cursor.novelty = Some(novelty);
                 Ok(Some(cursor))
             }
         }
@@ -358,8 +408,7 @@ impl TermComponentsOperator {
                 key: *key,
             });
         }
-        if cursor.with_novelty {
-            let terms = self.novelty_terms.as_deref().unwrap_or(&[]);
+        if let Some(terms) = &cursor.novelty {
             while let Some(nt) = terms.get(cursor.novelty_pos) {
                 cursor.novelty_pos += 1;
                 if self.novelty_anchor_matches(&cursor.row, nt) {
@@ -378,9 +427,9 @@ impl TermComponentsOperator {
     /// asserted flake still holds; the pattern binding the term joins it out.
     fn collect_novelty_terms(&self, ctx: &ExecutionContext<'_>) -> Result<Vec<NoveltyTerm>> {
         let dict_novelty = ctx.dict_novelty();
-        let mut seen: HashSet<TripleTermValue> = HashSet::new();
+        let mut seen: HashSet<Arc<TripleTermValue>> = HashSet::new();
         match dict_novelty.filter(|dn| dn.is_initialized()) {
-            Some(dn) => seen.extend(dn.terms.iter().map(|(_, term)| term.clone())),
+            Some(dn) => seen.extend(dn.terms.iter().map(|(_, term)| Arc::clone(term))),
             None => {
                 let mut visit = |overlay: &dyn fluree_db_core::OverlayProvider, g_id, to_t| {
                     overlay.for_each_overlay_flake(
@@ -393,7 +442,7 @@ impl TermComponentsOperator {
                         &mut |f| {
                             let mut value = &f.o;
                             while let FlakeValue::TripleTerm(term) = value {
-                                seen.insert((**term).clone());
+                                seen.insert(Arc::clone(term));
                                 value = &term.o;
                             }
                         },
@@ -411,8 +460,19 @@ impl TermComponentsOperator {
                 }
             }
         }
+        self.encode_novelty_terms(seen.into_iter().collect(), ctx)
+    }
+
+    /// Those of `terms` the dictionary does not offer already, each under its
+    /// provisional handle when it has one.
+    fn encode_novelty_terms(
+        &self,
+        terms: Vec<Arc<TripleTermValue>>,
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Vec<NoveltyTerm>> {
+        let dict_novelty = ctx.dict_novelty();
         let mut out = Vec::new();
-        for term in seen {
+        for term in terms {
             let encoded = match &self.store {
                 Some(store) => {
                     let handle = missing(crate::binary_scan::compose_term_handle(
@@ -433,10 +493,7 @@ impl TermComponentsOperator {
                 }
                 None => None,
             };
-            out.push(NoveltyTerm {
-                term: std::sync::Arc::new(term),
-                encoded,
-            });
+            out.push(NoveltyTerm { term, encoded });
         }
         Ok(out)
     }
@@ -895,6 +952,7 @@ impl Operator for TermComponentsOperator {
         self.by_prefix.clear();
         self.by_predicate.clear();
         self.by_object.clear();
+        self.novelty_by_subject.clear();
         self.novelty_terms = None;
         self.state = OperatorState::Closed;
     }

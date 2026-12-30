@@ -678,6 +678,22 @@ impl StatsView {
         self.property_ref_only_by_iri.get(iri).copied()
     }
 
+    /// How many links lead to a node, on average and at most: the links there
+    /// are, over the most nodes one property is known to lead to. Types are
+    /// left out: they lead to classes, whose instances are counted. `None`
+    /// when the stats know of no links.
+    pub fn links_to_a_node(&self) -> Option<f64> {
+        let mut links = 0u64;
+        let mut nodes = 0u64;
+        for (sid, property) in &self.properties {
+            if self.property_ref_only.get(sid) == Some(&true) && !crate::is_rdf_type(sid) {
+                links += property.count;
+                nodes = nodes.max(property.ndv_values);
+            }
+        }
+        (nodes > 0).then(|| (links as f64 / nodes as f64).max(1.0))
+    }
+
     /// Get property statistics by SID.
     pub fn get_property(&self, sid: &Sid) -> Option<&PropertyStatData> {
         self.properties.get(sid)

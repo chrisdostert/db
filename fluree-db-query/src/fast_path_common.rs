@@ -2455,21 +2455,41 @@ pub(crate) fn translate_predicate_overlay(
     order: RunSortOrder,
     pred_sid: &Sid,
 ) -> Result<Option<TranslatedOverlay>> {
-    let dn = ctx.dict_novelty().cloned().unwrap_or_else(|| {
-        Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized())
-    });
-    if let Some(kept) = predicate_ops_by_segment(ctx, store, g_id, order, pred_sid, &dn) {
-        debug_assert_eq!(
-            walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)
-                .map(|walked| (walked.ops, walked.untranslated.len())),
-            Some((Arc::clone(&kept.ops), kept.untranslated.len())),
-            "per-segment overlay ops differ from the overlay walk"
-        );
+    if let Some(kept) = kept_predicate_overlay(ctx, store, g_id, order, pred_sid) {
         return Ok(Some(kept));
     }
+    let dn = dictionary_of_overlay(ctx);
     Ok(walk_predicate_overlay_ops(
         ctx, store, g_id, order, pred_sid, &dn,
     ))
+}
+
+fn dictionary_of_overlay(
+    ctx: &ExecutionContext<'_>,
+) -> Arc<fluree_db_core::dict_novelty::DictNovelty> {
+    ctx.dict_novelty()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(fluree_db_core::dict_novelty::DictNovelty::new_uninitialized()))
+}
+
+/// [`translate_predicate_overlay`] where the predicate's translation is kept
+/// per novelty segment ([`predicate_ops_by_segment`]), or `None`.
+pub(crate) fn kept_predicate_overlay(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    order: RunSortOrder,
+    pred_sid: &Sid,
+) -> Option<TranslatedOverlay> {
+    let dn = dictionary_of_overlay(ctx);
+    let kept = predicate_ops_by_segment(ctx, store, g_id, order, pred_sid, &dn)?;
+    debug_assert_eq!(
+        walk_predicate_overlay_ops(ctx, store, g_id, order, pred_sid, &dn)
+            .map(|walked| (walked.ops, walked.untranslated.len())),
+        Some((Arc::clone(&kept.ops), kept.untranslated.len())),
+        "per-segment overlay ops differ from the overlay walk"
+    );
+    Some(kept)
 }
 
 /// [`translate_predicate_overlay`] by walking the overlay and translating
@@ -2562,6 +2582,10 @@ fn walk_predicate_overlay_ops(
 /// overlay: no segments to key on, no cache to keep them in, an order the
 /// predicate doesn't lead, or a flake the overlay could not read.
 ///
+/// A staged view reads its committed segments the same way, under the
+/// committed dictionary its own is layered over, and translates only what it
+/// stages: that names ids of the view's own, so it is kept for no one.
+///
 /// The kept translation is keyed as a whole segment's is
 /// ([`fluree_db_binary_index::LeafletCache::segment_ops_key`]), so it holds
 /// for the store instance. A predicate the store has no id for is left out:
@@ -2594,16 +2618,27 @@ fn predicate_ops_by_segment(
     }
     let cache = store.leaflet_cache()?;
     store.sid_to_p_id(pred_sid)?;
-    // A layered dictionary's own ids are its view's.
-    if dict_novelty.parent().is_some() {
-        return None;
-    }
-    let dictionary = dict_novelty.frontier();
     let overlay = ctx.overlay();
-    let segments = overlay.overlay_segments(g_id);
+    let mut segments = overlay.overlay_segments(g_id);
     if segments.len() == 1 && segments[0].seg_id == u64::MAX {
         return None;
     }
+
+    // The dictionary of the commits, and the segments it covers.
+    let mut committed = dict_novelty;
+    while let Some(parent) = committed.parent() {
+        committed = parent;
+    }
+    let staged = if Arc::ptr_eq(committed, dict_novelty) {
+        Vec::new()
+    } else {
+        let own = segments
+            .iter()
+            .position(|segment| !committed.covers(segment.max_t))
+            .unwrap_or(segments.len());
+        segments.split_off(own)
+    };
+    let dictionary = committed.frontier();
 
     let index = crate::binary_scan::sort_order_to_index_type(order);
     let twin_index = crate::binary_scan::sort_order_to_index_type(match order {
@@ -2611,6 +2646,70 @@ fn predicate_ops_by_segment(
         _ => RunSortOrder::Psot,
     });
     let (first, rhs) = predicate_walk_bounds(pred_sid);
+
+    // The predicate's ops of one segment, unsorted, and what has none.
+    let translate =
+        |seg_idx: usize,
+         segment: &fluree_db_core::OverlaySegmentMeta,
+         dictionary: &Arc<fluree_db_core::dict_novelty::DictNovelty>| {
+            let mut segment_ops = Vec::new();
+            let mut untranslated = Vec::new();
+            let mut unreadable = false;
+            let mut ephemeral_preds = std::collections::HashMap::new();
+            let mut next_ephemeral = store.predicate_count();
+            overlay.for_each_overlay_segment_range_flake(
+                g_id,
+                segment.seg_id,
+                seg_idx,
+                index,
+                &first,
+                &rhs,
+                &mut |flake| {
+                    if unreadable || flake.p != *pred_sid {
+                        return;
+                    }
+                    match crate::binary_scan::translate_one_flake_v3_pub(
+                        flake,
+                        store,
+                        Some(dictionary),
+                        ctx.runtime_small_dicts,
+                        &mut ephemeral_preds,
+                        &mut next_ephemeral,
+                        g_id,
+                    ) {
+                        Ok(op) => segment_ops.push(op),
+                        // A value the encoding can't hold stays that way
+                        // for the store, so the segment keeps the flake.
+                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                            untranslated.push(flake.clone());
+                        }
+                        // Any other failure may be this context's
+                        // dictionaries.
+                        Err(_) => unreadable = true,
+                    }
+                },
+            );
+            (!unreadable).then_some((segment_ops, untranslated))
+        };
+
+    // What the view stages goes over what is committed.
+    let over = |base: TranslatedOverlay| -> Option<TranslatedOverlay> {
+        let (mut fresh, mut raw) = (Vec::new(), Vec::new());
+        for (at, segment) in staged.iter().enumerate() {
+            let (ops, untranslated) = translate(segments.len() + at, segment, dict_novelty)?;
+            fresh.extend(ops.into_iter().filter(|op| op.t <= ctx.to_t));
+            raw.extend(untranslated.into_iter().filter(|flake| flake.t <= ctx.to_t));
+        }
+        if fresh.is_empty() && raw.is_empty() {
+            return Some(base);
+        }
+        sort_overlay_ops(&mut fresh, order);
+        resolve_overlay_ops(&mut fresh);
+        Some(TranslatedOverlay {
+            ops: merge_resolved_overlay_ops(&base.ops, &fresh, order).into(),
+            untranslated: base.untranslated.iter().cloned().chain(raw).collect(),
+        })
+    };
 
     // Ops assembled for a read of every segment hold at any `to_t` that
     // covers them all.
@@ -2631,7 +2730,7 @@ fn predicate_ops_by_segment(
         });
     let covered = base.as_ref().map_or(0, |base| base.segments.len());
     if let Some(base) = base.as_ref().filter(|_| covered == ids.len()) {
-        return Some(TranslatedOverlay {
+        return over(TranslatedOverlay {
             ops: Arc::clone(&base.ops),
             untranslated: Arc::clone(&base.untranslated),
         });
@@ -2684,46 +2783,7 @@ fn predicate_ops_by_segment(
             }
             Some(kept) => kept,
             None => {
-                let mut segment_ops = Vec::new();
-                let mut untranslated = Vec::new();
-                let mut unreadable = false;
-                let mut ephemeral_preds = std::collections::HashMap::new();
-                let mut next_ephemeral = store.predicate_count();
-                overlay.for_each_overlay_segment_range_flake(
-                    g_id,
-                    segment.seg_id,
-                    seg_idx,
-                    index,
-                    &first,
-                    &rhs,
-                    &mut |flake| {
-                        if unreadable || flake.p != *pred_sid {
-                            return;
-                        }
-                        match crate::binary_scan::translate_one_flake_v3_pub(
-                            flake,
-                            store,
-                            Some(dict_novelty),
-                            ctx.runtime_small_dicts,
-                            &mut ephemeral_preds,
-                            &mut next_ephemeral,
-                            g_id,
-                        ) {
-                            Ok(op) => segment_ops.push(op),
-                            // A value the encoding can't hold stays that way
-                            // for the store, so the segment keeps the flake.
-                            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                untranslated.push(flake.clone());
-                            }
-                            // Any other failure may be this context's
-                            // dictionaries.
-                            Err(_) => unreadable = true,
-                        }
-                    },
-                );
-                if unreadable {
-                    return None;
-                }
+                let (mut segment_ops, untranslated) = translate(seg_idx, segment, committed)?;
                 if segment_ops.is_empty() && untranslated.is_empty() {
                     continue;
                 }
@@ -2795,7 +2855,7 @@ fn predicate_ops_by_segment(
             }),
         );
     }
-    Some(TranslatedOverlay { ops, untranslated })
+    over(TranslatedOverlay { ops, untranslated })
 }
 
 /// Shared, immutable translated overlay ops for one `(graph, order, predicate)`.
@@ -3610,16 +3670,24 @@ pub(crate) fn pooled_probe_lane(ctx: &ExecutionContext<'_>, pred_sids: &[&Sid]) 
     }
 }
 
-/// An eager caller declines a predicate the index lacks before translating
-/// its ops, which could only decide between declining and an empty lane: a
-/// derived-only extent is translated in full for nothing, and the fallback is
-/// correct either way.
-fn eager_declines_unindexed(
+/// The lane of a predicate the index lacks, told without translating its ops,
+/// which could only decide between declining and an empty lane: all it has is
+/// in the overlay, and the per-row fallback reads that by the row's own key.
+fn unindexed_lane(
     ctx: &ExecutionContext<'_>,
     store: &BinaryIndexStore,
     pred_sid: &Sid,
-) -> bool {
-    eager_with_overlay(ctx) && store.sid_to_p_id(pred_sid).is_none()
+) -> Option<ProbeLanePlan> {
+    if store.sid_to_p_id(pred_sid).is_some() {
+        return None;
+    }
+    let nothing = !eager_with_overlay(ctx)
+        && predicate_overlay_extent(ctx, ctx.binary_g_id, pred_sid) == Some(0);
+    Some(if nothing {
+        ProbeLanePlan::Clean
+    } else {
+        ProbeLanePlan::Decline
+    })
 }
 
 /// Plan a single-predicate PSOT subject probe under the active overlay.
@@ -3635,8 +3703,8 @@ pub fn subject_probe_lane_plan(
     if let Some(plan) = probe_lane_admission(ctx, &[pred_sid], output) {
         return Ok(plan);
     }
-    if eager_declines_unindexed(ctx, store, pred_sid) {
-        return Ok(ProbeLanePlan::Decline);
+    if let Some(plan) = unindexed_lane(ctx, store, pred_sid) {
+        return Ok(plan);
     }
     let Some(ops) = cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Psot, pred_sid)?
     else {
@@ -3645,10 +3713,6 @@ pub fn subject_probe_lane_plan(
     };
     if ops.is_empty() {
         return Ok(ProbeLanePlan::Clean);
-    }
-    if store.sid_to_p_id(pred_sid).is_none() {
-        tracing::debug!("subject probe: predicate exists only in novelty; declining");
-        return Ok(ProbeLanePlan::Decline);
     }
     if store
         .dedicated_branch(ctx.binary_g_id, RunSortOrder::Psot)
@@ -3673,8 +3737,8 @@ pub fn object_probe_lane_plan(
     if let Some(plan) = probe_lane_admission(ctx, &[pred_sid], output) {
         return Ok(plan);
     }
-    if eager_declines_unindexed(ctx, store, pred_sid) {
-        return Ok(ProbeLanePlan::Decline);
+    if let Some(plan) = unindexed_lane(ctx, store, pred_sid) {
+        return Ok(plan);
     }
     let Some(ops) = cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Psot, pred_sid)?
     else {
@@ -3683,10 +3747,6 @@ pub fn object_probe_lane_plan(
     };
     if ops.is_empty() {
         return Ok(ProbeLanePlan::Clean);
-    }
-    if store.sid_to_p_id(pred_sid).is_none() {
-        tracing::debug!("object probe: predicate exists only in novelty; declining");
-        return Ok(ProbeLanePlan::Decline);
     }
     if store
         .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
@@ -3713,8 +3773,8 @@ pub fn post_walk_lane_plan(
     if let Some(plan) = probe_lane_admission(ctx, &[pred_sid], output) {
         return Ok(plan);
     }
-    if eager_declines_unindexed(ctx, store, pred_sid) {
-        return Ok(ProbeLanePlan::Decline);
+    if let Some(plan) = unindexed_lane(ctx, store, pred_sid) {
+        return Ok(plan);
     }
     let Some(ops) = cached_overlay_ops(ctx, store, ctx.binary_g_id, RunSortOrder::Post, pred_sid)?
     else {
@@ -3723,10 +3783,6 @@ pub fn post_walk_lane_plan(
     };
     if ops.is_empty() {
         return Ok(ProbeLanePlan::Clean);
-    }
-    if store.sid_to_p_id(pred_sid).is_none() {
-        tracing::debug!("POST walk: predicate exists only in novelty; declining");
-        return Ok(ProbeLanePlan::Decline);
     }
     if store
         .dedicated_branch(ctx.binary_g_id, RunSortOrder::Post)
@@ -3755,7 +3811,7 @@ pub fn star_probe_lane_plan(
     }
     if pred_sids
         .iter()
-        .any(|pred_sid| eager_declines_unindexed(ctx, store, pred_sid))
+        .any(|p| matches!(unindexed_lane(ctx, store, p), Some(ProbeLanePlan::Decline)))
     {
         return Ok(ProbeLanePlan::Decline);
     }

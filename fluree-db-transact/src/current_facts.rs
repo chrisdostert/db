@@ -360,13 +360,27 @@ fn same_term(stored: &Flake, intent: &Flake) -> bool {
 /// that hold it. Other kinds read their slot: a tagged or otherwise typed
 /// string has its own key type per tag or datatype, a bare number spans
 /// numeric types, and the kinds whose key can merge terms
-/// ([`IndexKeys`]) need the slot's keys.
+/// ([`IndexKeys`]) need the slot's keys. A triple term carries its object's
+/// datatype and is one handle, so it is found alone wherever its object's key
+/// is one term's; a tag compares without its case, so a tagged one is not.
 fn point_keyable(f: &Flake) -> bool {
     match &f.o {
         FlakeValue::Ref(_) => true,
+        FlakeValue::TripleTerm(term) => term.lang.is_none() && !term.o.index_key_may_merge_terms(),
         FlakeValue::String(_) => lang_of(f).is_none() && f.dt == *crate::generate::DT_STRING,
         _ => false,
     }
+}
+
+/// How a slot named by few values is read.
+#[derive(Debug)]
+struct PointRead {
+    /// The distinct values named.
+    values: Vec<FlakeValue>,
+    /// Read the slot itself while it holds no more than this many rows and
+    /// ops, and the values beyond: what reading them costs, in facts. Zero
+    /// reads the values at once.
+    slot_up_to: usize,
 }
 
 /// A hash of a flake's term that agrees with [`same_term`]: `FlakeValue`'s
@@ -1032,7 +1046,8 @@ impl<'l> CurrentFacts<'l> {
         let novelty = NoveltyPlan::for_slots(self.ledger, slots, self.to_t);
         let mut out = Vec::with_capacity(slots.len());
         for slot in slots {
-            out.push(self.read_slot(slot, None, &novelty).await?);
+            let facts = self.read_slot(slot, None, usize::MAX, &novelty).await?;
+            out.push(facts.unwrap_or_default());
         }
         Ok(out)
     }
@@ -1138,49 +1153,67 @@ impl<'l> CurrentFacts<'l> {
             .collect()
     }
 
-    /// [`Self::of_slots`], except that a slot given `Some(values)` is read
-    /// for those values alone: per value, the index rows of `(s, p, value)`
-    /// and the novelty ops in its bounds. Its answer is then the slot's
-    /// current facts that hold one of the values, under any datatype, tag
-    /// or list position, each value's in slot order.
+    /// [`Self::of_slots`], except that a slot given a [`PointRead`] is read
+    /// for its values alone, at once or when the slot turns out wider than it
+    /// says: per value, the index rows of `(s, p, value)` and the novelty ops
+    /// in its bounds. Its answer is then the slot's current facts that hold one
+    /// of the values, under any datatype, tag or list position, each value's in
+    /// slot order. Beside each answer, whether it is the slot's own.
     async fn of_slots_or_values(
         &self,
         slots: &[Slot],
-        values: &[Option<Vec<FlakeValue>>],
-    ) -> Result<Vec<Vec<StoredFact>>> {
+        points: &[Option<PointRead>],
+    ) -> Result<Vec<(Vec<StoredFact>, bool)>> {
         let novelty = NoveltyPlan::for_slots(self.ledger, slots, self.to_t);
         let mut out = Vec::with_capacity(slots.len());
-        for (slot, values) in slots.iter().zip(values) {
-            match values {
-                None => out.push(self.read_slot(slot, None, &novelty).await?),
-                Some(values) => {
-                    let mut facts = Vec::new();
-                    for o in values {
-                        facts.extend(self.read_slot(slot, Some(o), &novelty).await?);
-                    }
-                    out.push(facts);
+        for (slot, point) in slots.iter().zip(points) {
+            let up_to = point.as_ref().map_or(usize::MAX, |point| point.slot_up_to);
+            if up_to > 0 {
+                if let Some(facts) = self.read_slot(slot, None, up_to, &novelty).await? {
+                    out.push((facts, true));
+                    continue;
                 }
             }
+            let mut facts = Vec::new();
+            for o in point.iter().flat_map(|point| &point.values) {
+                let of_value = self.read_slot(slot, Some(o), usize::MAX, &novelty);
+                facts.extend(of_value.await?.unwrap_or_default());
+            }
+            out.push((facts, false));
         }
         Ok(out)
     }
 
     /// The current facts of one slot, or of its facts whose value is `o`.
+    /// `None` once it has more than `up_to` rows and ops, which are then not
+    /// read to their end.
     async fn read_slot(
         &self,
         slot: &Slot,
         o: Option<&FlakeValue>,
+        up_to: usize,
         novelty: &NoveltyPlan,
-    ) -> Result<Vec<StoredFact>> {
+    ) -> Result<Option<Vec<StoredFact>>> {
         let rm = RangeMatch {
             o: o.cloned(),
             ..RangeMatch::subject_predicate(slot.s.clone(), slot.p.clone())
         };
-        let mut flakes = self.base(slot.g_id, rm).await?;
+        let mut flakes = self
+            .base_up_to(slot.g_id, rm, up_to.saturating_add(1))
+            .await?;
         let index_rows = flakes.len();
-        novelty.collect_slot(self.ledger, slot, o, self.to_t, &mut flakes);
+        if index_rows > up_to
+            || !novelty.collect_slot(self.ledger, slot, o, self.to_t, up_to, &mut flakes)
+        {
+            return Ok(None);
+        }
         let index_only = flakes.len() == index_rows;
-        Ok(self.resolve(slot.g_id, flakes, slot.g_sid.as_ref(), index_only))
+        Ok(Some(self.resolve(
+            slot.g_id,
+            flakes,
+            slot.g_sid.as_ref(),
+            index_only,
+        )))
     }
 
     /// The current facts of one subject in graph `g_id`, in SPOT order.
@@ -1260,6 +1293,11 @@ impl<'l> CurrentFacts<'l> {
     /// Every reader that reads the index reads it here, so this is where an
     /// index this process has not loaded is refused.
     async fn base(&self, g_id: GraphId, rm: RangeMatch) -> Result<Vec<Flake>> {
+        self.base_up_to(g_id, rm, usize::MAX).await
+    }
+
+    /// The first `rows` rows of [`Self::base`].
+    async fn base_up_to(&self, g_id: GraphId, rm: RangeMatch, rows: usize) -> Result<Vec<Flake>> {
         crate::check_index_loaded(&self.ledger.snapshot)?;
         Ok(range_with_overlay(
             &self.ledger.snapshot,
@@ -1268,7 +1306,9 @@ impl<'l> CurrentFacts<'l> {
             IndexType::Spot,
             RangeTest::Eq,
             rm,
-            RangeOptions::new().with_to_t(self.to_t),
+            RangeOptions::new()
+                .with_to_t(self.to_t)
+                .with_flake_limit(rows),
         )
         .await?)
     }
@@ -1463,12 +1503,12 @@ impl<'l> DeleteResolver<'l> {
 
     /// For each slot this batch reads (`at`'s `Read` places), the values
     /// to read it for, or `None` to read the slot (see [`DeleteResolver`]).
-    fn point_values(
+    fn point_reads(
         &self,
         pending: &[RetractIntent],
         at: &[SlotAt],
         slots: &[Slot],
-    ) -> Vec<Option<Vec<FlakeValue>>> {
+    ) -> Vec<Option<PointRead>> {
         let mut named = vec![0usize; slots.len()];
         let mut keyable = vec![true; slots.len()];
         for (intent, place) in pending.iter().zip(at) {
@@ -1482,8 +1522,7 @@ impl<'l> DeleteResolver<'l> {
         // come in runs, so the previous slot's is checked before hashing.
         let mut bounds: HashMap<(GraphId, &Sid), usize> = HashMap::new();
         let mut previous: Option<(GraphId, &Sid, usize)> = None;
-        let mut any = false;
-        let mut values: Vec<Option<Vec<FlakeValue>>> = slots
+        let mut points: Vec<Option<PointRead>> = slots
             .iter()
             .zip(named.iter().zip(&keyable))
             .map(|(slot, (&named, &keyable))| {
@@ -1500,25 +1539,32 @@ impl<'l> DeleteResolver<'l> {
                         bound
                     }
                 };
-                any |= named <= bound;
-                (named <= bound).then(Vec::new)
+                let slot_up_to = match self.point_bound_override {
+                    _ if named <= bound => 0,
+                    Some(_) => return None,
+                    None => named.saturating_mul(POINT_READ_FACTS as usize),
+                };
+                Some(PointRead {
+                    values: Vec::new(),
+                    slot_up_to,
+                })
             })
             .collect();
-        if !any {
-            return values;
+        if points.iter().all(Option::is_none) {
+            return points;
         }
         // Each slot's distinct values, in the order its intents name them.
         let mut seen: HashSet<(usize, &FlakeValue)> = HashSet::new();
         for (intent, place) in pending.iter().zip(at) {
             if let SlotAt::Read(i) = *place {
-                if let Some(slot_values) = &mut values[i] {
+                if let Some(point) = &mut points[i] {
                     if seen.insert((i, &intent.flake.o)) {
-                        slot_values.push(intent.flake.o.clone());
+                        point.values.push(intent.flake.o.clone());
                     }
                 }
             }
         }
-        values
+        points
     }
 
     /// How many intents naming one slot of predicate `p` in graph `g_id`
@@ -1527,10 +1573,11 @@ impl<'l> DeleteResolver<'l> {
     /// statistics for `p` in the graph (current facts over distinct
     /// subjects). With no index row of `p` possible, a value read is a
     /// narrower seek into novelty than the slot's, and one intent takes it.
-    /// With an index but no statistics for `p`, the slot is read. The width
-    /// is the predicate's average over its subjects, so one wide subject
-    /// among narrow ones reads its slot and the reverse reads by value: the
-    /// choice costs time when it is wrong, never results.
+    /// The width is the predicate's average over its subjects, or unknown, so
+    /// a slot thought narrow is read only as far as its values would cost
+    /// ([`PointRead::slot_up_to`]): one subject with a hundred thousand among
+    /// many with four is then read by value. The choice costs time, never
+    /// results.
     fn point_bound(&self, g_id: GraphId, p: &Sid) -> usize {
         if let Some(bound) = self.point_bound_override {
             return bound;
@@ -1625,8 +1672,9 @@ impl<'l> DeleteResolver<'l> {
             at.push(place);
             previous = Some((g_id, f, place));
         }
-        let values = self.point_values(&pending, &at, &to_read);
-        stats.point_reads = values.iter().filter(|v| v.is_some()).count();
+        let points = self.point_reads(&pending, &at, &to_read);
+        let read_facts = self.current.of_slots_or_values(&to_read, &points).await?;
+        stats.point_reads = read_facts.iter().filter(|(_, whole)| !whole).count();
         stats.slot_reads = to_read.len() - stats.point_reads;
         if !to_read.is_empty() {
             stamp_fast_path(
@@ -1638,14 +1686,13 @@ impl<'l> DeleteResolver<'l> {
                 },
             );
         }
-        let read_facts = self.current.of_slots_or_values(&to_read, &values).await?;
         let mut read: Vec<ReadSlot> = Vec::with_capacity(to_read.len());
         let mut narrow: Vec<(SlotKey, SlotFacts)> = Vec::with_capacity(to_read.len());
-        for ((slot, facts), by_value) in to_read.into_iter().zip(read_facts).zip(&values) {
+        for (slot, (facts, whole)) in to_read.into_iter().zip(read_facts) {
             let facts = SlotFacts::new(slot.g_id, slot.p.clone(), facts, self.narrow_slot);
             let key = (slot.g_id, slot.s, slot.p);
             // Facts read by value are not the slot: they stay with the batch.
-            if by_value.is_none() && facts.is_wide() {
+            if whole && facts.is_wide() {
                 let w = self.wide.len();
                 self.wide_index.insert(key.clone(), w);
                 self.wide.push((key, facts));
@@ -2313,26 +2360,30 @@ impl NoveltyPlan {
     }
 
     /// Append the novelty ops of `slot` to `out`, or with `o` only those
-    /// whose value is `o`.
+    /// whose value is `o`. `false` once `out` would hold more than `up_to`.
     fn collect_slot(
         &self,
         ledger: &LedgerState,
         slot: &Slot,
         o: Option<&FlakeValue>,
         to_t: i64,
+        up_to: usize,
         out: &mut Vec<Flake>,
-    ) {
+    ) -> bool {
         if self.empty_graphs.contains(&slot.g_id) {
-            return;
+            return true;
         }
         if self.walked_graphs.contains(&slot.g_id) {
             if let Some(ops) = self
                 .walked
                 .get(&(slot.g_id, slot.s.clone(), slot.p.clone()))
             {
+                if o.is_none() && out.len() + ops.len() > up_to {
+                    return false;
+                }
                 out.extend(ops.iter().filter(|f| o.is_none_or(|o| f.o == *o)).cloned());
             }
-            return;
+            return true;
         }
         let mut lo = Flake::min_for_subject_predicate(slot.s.clone(), slot.p.clone());
         let mut hi = Flake::max_for_subject_predicate(slot.s.clone(), slot.p.clone());
@@ -2342,6 +2393,7 @@ impl NoveltyPlan {
             lo.o = o.clone();
             hi.o = o.clone();
         }
+        let mut fits = true;
         ledger.novelty.for_each_overlay_flake(
             slot.g_id,
             IndexType::Spot,
@@ -2349,8 +2401,14 @@ impl NoveltyPlan {
             Some(&hi),
             false,
             to_t,
-            &mut |f| out.push(f.clone()),
+            &mut |f| {
+                fits &= out.len() < up_to;
+                if fits {
+                    out.push(f.clone());
+                }
+            },
         );
+        fits
     }
 }
 
@@ -3288,6 +3346,40 @@ mod tests {
         assert!(unmatched.is_empty(), "{unmatched:?}");
         // `y`'s two list entries and its plain value, and `x`.
         assert_eq!(out.len(), 4, "{out:?}");
+    }
+
+    /// A slot wider than its named values cost is read for those alone,
+    /// however narrow its predicate is on average, and answers the same.
+    #[tokio::test]
+    async fn a_slot_that_turns_out_wide_is_read_by_value() {
+        let term = |i: i64| {
+            FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
+                s: sid(&format!("s{i}")),
+                p: sid("q"),
+                o: FlakeValue::Long(i),
+                dt: Sid::new(fluree_vocab::namespaces::XSD, "integer"),
+                lang: None,
+            }))
+        };
+        let link = |i: i64, t: i64, op: bool| {
+            let mut link = flake("a", "p", "x", t, op, None);
+            link.o = term(i);
+            link
+        };
+        for (width, by_value) in [(2 * POINT_READ_FACTS as i64, 0), (100, 1)] {
+            let links = (0..width).map(|i| link(i, 1, true)).collect();
+            let ledger = ledger(vec![links], &HashMap::new());
+            let batches = vec![vec![
+                RetractIntent::new(link(1, 9, false), false),
+                RetractIntent::new(link(width - 1, 9, false), false),
+                RetractIntent::new(link(width, 9, false), false),
+            ]];
+            let scanned = resolve_reading_values(&ledger, &batches, Some(0), NARROW_SLOT).await;
+            let bounded = resolve_reading_values(&ledger, &batches, None, NARROW_SLOT).await;
+            assert_eq!((scanned.0.len(), scanned.1.len(), scanned.2), (2, 1, 0));
+            assert_eq!((&scanned.0, &scanned.1), (&bounded.0, &bounded.1));
+            assert_eq!(bounded.2, by_value, "{width} links");
+        }
     }
 
     /// Witnessed rows read their slot even when one row names it: the k-th
