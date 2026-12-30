@@ -32,6 +32,7 @@ tracing.workspace = true
 # Index format dependencies
 zstd.workspace = true
 rustc-hash = "2"
+indexmap = { workspace = true }
 ciborium = "0.2"
 
 # Cache

@@ -29,12 +29,13 @@ use fluree_db_core::{Flake, FlakeValue, GraphId, Sid};
 use indexmap::IndexSet;
 use rustc_hash::FxHashMap;
 
-use crate::binary_scan::{resolve_string_v3, resolve_subject_v3};
+use crate::binary_scan::{resolve_string_v3, resolve_subject_v3, sort_order_to_index_type};
 use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::eval::fulltext::analyzed;
 use crate::fast_path_common::{
-    build_range_cursor, translate_predicate_overlay, SharedOverlayOps, TranslatedOverlay,
+    build_range_cursor, predicate_walk_bounds, translate_predicate_overlay, SharedOverlayOps,
+    TranslatedOverlay,
 };
 
 /// A kind of text: one that names its language (by its tag), a
@@ -449,9 +450,9 @@ fn read(
         }
     }
     let none = Words::default();
-    // An indexed string not read before is read from the index: its text, and
-    // the predicate's facts of it.
-    let unread: Vec<(u32, u16)> = written
+    // Of an indexed string not read before, the text is what novelty wrote,
+    // and the index is asked which of those facts it holds.
+    let unread: Vec<&[OverlayOp]> = written
         .iter()
         .flat_map(|(of, written)| {
             let had = base.of.get(of).unwrap_or(&none);
@@ -459,13 +460,14 @@ fn read(
                 .iter()
                 .filter(|(new, facts)| !had.holds(new) && !novel(ctx, facts[0].o_key))
         })
-        .map(|(new, facts)| (new.string_id, facts[0].o_type))
+        .map(|(_, facts)| *facts)
         .collect();
-    store.fetch_names_ahead([], unread.iter().map(|(string_id, _)| *string_id));
+    let since = if base.to_t <= ctx.to_t { base.to_t } else { 0 };
+    let texts = written_texts(ctx, store, g_id, pred_sid, &unread, since)?;
     if let Some(p_id) = p_id {
         let ranges = unread
             .iter()
-            .map(|&(string_id, o_type)| range_of(g_id, p_id, o_type, string_id.into()));
+            .filter_map(|facts| indexable(ctx, g_id, p_id, facts));
         store.fetch_ahead(g_id, RunSortOrder::Post, ranges);
     }
     let of = written
@@ -480,16 +482,22 @@ fn read(
                 let asserted = facts.iter().filter(|op| op.op).count();
                 let indexed = match p_id {
                     Some(p_id) if !novel(ctx, facts[0].o_key) => {
-                        indexed_facts(ctx, store, g_id, p_id, facts)?
-                            .into_iter()
-                            .filter(|&(s_id, o_i)| writes(facts, s_id, o_i))
-                            .count()
+                        match indexable(ctx, g_id, p_id, facts) {
+                            Some((least, most)) => facts_between(ctx, store, &least, &most)?
+                                .into_iter()
+                                .filter(|&(s_id, o_i)| writes(facts, s_id, o_i))
+                                .count(),
+                            None => 0,
+                        }
                     }
                     _ => 0,
                 };
                 Ok(asserted as i64 - indexed as i64)
             };
-            let text = |id: u32| string_text(ctx, store, id.into());
+            let text = |id: u32| match texts.get(&id) {
+                Some(text) => Ok(text.clone()),
+                None => string_text(ctx, store, id.into()),
+            };
             let words = had.with(strings, of.language(), change, text)?;
             Ok((of, words))
         })
@@ -500,6 +508,51 @@ fn read(
         to_t: ctx.to_t,
         dictionary: [0; 3],
     })
+}
+
+/// The texts of the indexed strings `facts` are of, by id, out of what
+/// novelty wrote of `pred_sid` after `since`: in memory, where the index's
+/// dictionary keeps each in one of many files.
+fn written_texts(
+    ctx: &ExecutionContext<'_>,
+    store: &Arc<BinaryIndexStore>,
+    g_id: GraphId,
+    pred_sid: &Sid,
+    facts: &[&[OverlayOp]],
+    since: i64,
+) -> Result<FxHashMap<u32, String>> {
+    if facts.is_empty() {
+        return Ok(FxHashMap::default());
+    }
+    let dicts = ctx.dict_novelty();
+    let (first, last) = predicate_walk_bounds(pred_sid);
+    let mut texts: Vec<String> = Vec::new();
+    ctx.overlay().for_each_overlay_flake(
+        g_id,
+        sort_order_to_index_type(RunSortOrder::Post),
+        Some(&first),
+        Some(&last),
+        false,
+        ctx.to_t,
+        &mut |flake| {
+            let FlakeValue::String(text) = &flake.o else {
+                return;
+            };
+            if flake.t > since
+                && flake.p == *pred_sid
+                && texts.last() != Some(text)
+                && dicts.is_none_or(|d| d.strings.find_string(text).is_none())
+            {
+                texts.push(text.clone());
+            }
+        },
+    );
+    let asked: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let ids = store
+        .find_string_ids(&asked)
+        .map_err(|e| QueryError::from_io("find_string_ids", e))?;
+    let texts = ids.into_iter().zip(texts);
+    Ok(texts.filter_map(|(id, text)| Some((id?, text))).collect())
 }
 
 /// The text of string `string_id`, from novelty's dictionary or the index's.
@@ -744,16 +797,14 @@ fn facts_between(
     Ok(rows)
 }
 
-/// The indexed facts among `facts`, novelty's of one string, and maybe
-/// others of it between them.
-fn indexed_facts(
+/// The POST range of those of `facts`, novelty's of one string, that the
+/// index can hold: none of a subject novelty was the first to write.
+fn indexable(
     ctx: &ExecutionContext<'_>,
-    store: &Arc<BinaryIndexStore>,
     g_id: GraphId,
     p_id: u32,
     facts: &[OverlayOp],
-) -> Result<Vec<(u64, u64)>> {
-    // Sorted by list place, then subject, as the index is.
+) -> Option<(RunRecordV2, RunRecordV2)> {
     let at = |op: &OverlayOp, t: u32| RunRecordV2 {
         s_id: SubjectId(op.s_id),
         o_key: op.o_key,
@@ -763,12 +814,13 @@ fn indexed_facts(
         o_type: op.o_type,
         g_id,
     };
-    facts_between(
-        ctx,
-        store,
-        &at(&facts[0], 0),
-        &at(&facts[facts.len() - 1], u32::MAX),
-    )
+    let novel = |op: &&OverlayOp| {
+        (ctx.dict_novelty()).is_some_and(|d| d.subjects.resolve_subject(op.s_id).is_some())
+    };
+    // Sorted by list place, then subject, as the index is.
+    let first = facts.iter().find(|op| !novel(op))?;
+    let last = facts.iter().rfind(|op| !novel(op))?;
+    Some((at(first, 0), at(last, u32::MAX)))
 }
 
 /// Whether novelty writes the fact at `s_id` and `o_i`, of `facts`, its of

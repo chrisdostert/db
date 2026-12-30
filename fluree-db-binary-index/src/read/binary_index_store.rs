@@ -2619,36 +2619,26 @@ impl BinaryIndexStore {
         Ok((ns_code, suffix))
     }
 
-    /// Fetch, side by side, the dictionary files that hold the names of
-    /// `subjects` and the values of `strings` and are not on this machine: for
-    /// a reader about to resolve many, one after another.
+    /// Fetch, side by side, what resolving the names of `subjects` and the
+    /// values of `strings` reads and is not on this machine: for a reader
+    /// about to resolve many, one after another.
     pub fn fetch_names_ahead(
         &self,
         subjects: impl IntoIterator<Item = u64>,
         strings: impl IntoIterator<Item = u32>,
     ) {
-        let Some(cs) = self.cas.as_ref() else {
-            return;
-        };
-        #[cfg(feature = "residency")]
+        #[cfg(any(target_arch = "wasm32", feature = "residency"))]
         if self.residency_mode() {
             return;
         }
-        let mut wanted = std::collections::BTreeSet::new();
-        for s_id in subjects {
+        let subjects = subjects.into_iter().filter_map(|s_id| {
             let id = fluree_db_core::subject_id::SubjectId::from_u64(s_id);
-            if let Some(packs) = self.dicts.subject_forward_packs.get(&id.ns_code()) {
-                wanted.extend(packs.unread(id.local_id()));
-            }
-        }
-        for str_id in strings {
-            wanted.extend(self.dicts.string_forward_packs.unread(u64::from(str_id)));
-        }
-        fetch_side_by_side(
-            cs,
-            wanted.into_iter().cloned().collect(),
-            "names read ahead",
-        );
+            let packs = self.dicts.subject_forward_packs.get(&id.ns_code())?;
+            Some((packs, id.local_id()))
+        });
+        let packs = &self.dicts.string_forward_packs;
+        let strings = strings.into_iter().map(|id| (packs, u64::from(id)));
+        crate::dict::pack_reader::ForwardPackReader::fetch_ahead(subjects.chain(strings));
     }
 
     /// Fetch, side by side, what finding the ids of `names` (a namespace's

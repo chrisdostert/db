@@ -19,6 +19,7 @@ use super::forward_pack::{
     find_page_in_dir, lookup_in_pack, page_dir_range, parse_pack_meta, parse_pack_meta_parts,
     PackHeader, PageDirEntry, ParsedPackMeta, PACK_HEADER_SIZE,
 };
+use super::remote_pack::{self, Opened, RemotePack};
 use crate::format::wire_helpers::PackBranchEntry;
 use crate::read::cached_units::{CachedUnits, MissMeter};
 use crate::read::leaflet_cache::LeafletCache;
@@ -67,6 +68,8 @@ enum PackBacking {
     /// reading only its entry's two offsets and its value through the
     /// leaflet cache's decrypted units.
     Adaptive(Box<AdaptivePack>),
+    /// A pack no machine here holds, read by range from remote storage.
+    Remote(Box<RemotePack>),
 }
 
 /// A pack read by range until its ranged reads have decrypted, on cache
@@ -174,7 +177,7 @@ impl AdaptivePack {
 }
 
 /// Exact byte ranges of a ranged pack.
-trait UnitRead {
+pub(super) trait UnitRead {
     /// Append exactly the bytes of `range`, which must lie in the pack.
     fn extend_into(&self, range: std::ops::Range<u64>, out: &mut Vec<u8>) -> io::Result<()>;
 
@@ -193,7 +196,7 @@ trait UnitRead {
 }
 
 /// Fail a read that came back short of `want` bytes appended since `mark`.
-fn exact(out: &mut Vec<u8>, mark: usize, want: usize) -> io::Result<()> {
+pub(super) fn exact(out: &mut Vec<u8>, mark: usize, want: usize) -> io::Result<()> {
     if out.len() - mark != want {
         out.truncate(mark);
         return Err(io::Error::new(
@@ -213,9 +216,8 @@ impl UnitRead for CachedUnits {
 }
 
 /// Look `id` up in page `dir` of a ranged pack, appending its value to
-/// `out`. Reads the page's two offsets for `id` and then the value; on the
-/// page's first visit also its entry count and final offset, which must
-/// agree with the directory. Offsets are bounds-checked on every lookup.
+/// `out`: the page's two offsets for `id` are read ([`value_range`]) and then
+/// the value.
 fn ranged_lookup(
     units: &impl UnitRead,
     checked: &AtomicBool,
@@ -223,6 +225,22 @@ fn ranged_lookup(
     id: u64,
     out: &mut Vec<u8>,
 ) -> io::Result<bool> {
+    let value = value_range(units, checked, dir, id, out)?;
+    units.extend_into(value, out)?;
+    Ok(true)
+}
+
+/// Where in a ranged pack the value of `id`, in page `dir`, is, read through
+/// `scratch`. On the page's first visit its entry count and final offset are
+/// read too, which must agree with the directory. Offsets are bounds-checked
+/// on every lookup.
+pub(super) fn value_range(
+    units: &impl UnitRead,
+    checked: &AtomicBool,
+    dir: &PageDirEntry,
+    id: u64,
+    scratch: &mut Vec<u8>,
+) -> io::Result<std::ops::Range<u64>> {
     let invalid = |what: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -235,8 +253,8 @@ fn ranged_lookup(
     let data_start = 4 + (count + 1) * 4;
     let data_len = u64::from(dir.page_len) - data_start;
     if !checked.load(Ordering::Acquire) {
-        let [entries] = units.u32s::<1>(base, out)?;
-        let [last] = units.u32s::<1>(base + 4 + count * 4, out)?;
+        let [entries] = units.u32s::<1>(base, scratch)?;
+        let [last] = units.u32s::<1>(base + 4 + count * 4, scratch)?;
         if u64::from(entries) != count {
             return Err(invalid("entry count does not match its directory entry"));
         }
@@ -246,16 +264,20 @@ fn ranged_lookup(
         checked.store(true, Ordering::Release);
     }
     let local = id - dir.page_first_id;
-    let [lo, hi] = units.u32s::<2>(base + 4 + local * 4, out)?;
+    let [lo, hi] = units.u32s::<2>(base + 4 + local * 4, scratch)?;
     if lo > hi || u64::from(hi) > data_len {
         return Err(invalid("value offsets out of order or out of bounds"));
     }
     let from = base + data_start + u64::from(lo);
-    units.extend_into(from..from + u64::from(hi - lo), out)?;
-    Ok(true)
+    Ok(from..from + u64::from(hi - lo))
 }
 
-fn lookup_whole(bytes: &[u8], meta: &ParsedPackMeta, id: u64, out: &mut Vec<u8>) -> bool {
+pub(super) fn lookup_whole(
+    bytes: &[u8],
+    meta: &ParsedPackMeta,
+    id: u64,
+    out: &mut Vec<u8>,
+) -> bool {
     match lookup_in_pack(bytes, meta, id) {
         Some(value) => {
             out.extend_from_slice(value);
@@ -271,6 +293,7 @@ impl PackBacking {
         match self {
             PackBacking::Whole(bytes) => Ok(lookup_whole(bytes, meta, id, out)),
             PackBacking::Adaptive(pack) => pack.lookup_into(meta, id, out),
+            PackBacking::Remote(pack) => pack.lookup_into(meta, id, out),
         }
     }
 }
@@ -324,6 +347,15 @@ struct LoadContext {
     /// The share of a pack its ranged misses must have covered, besides
     /// renting its size, before it is promoted.
     promote_coverage: f64,
+}
+
+impl LoadContext {
+    /// The cache that keeps parts of packs, where the store reads a part of
+    /// a remote one for less than all of it.
+    fn reads_ranges(&self) -> Option<&Arc<LeafletCache>> {
+        let cache = self.page_cache.as_ref()?;
+        self.cs.supports_ranged_reads().then_some(cache)
+    }
 }
 
 /// The share of a pack a rental must have covered before it is promoted: a
@@ -570,7 +602,7 @@ impl ForwardPackReader {
                 Ok((_, PackBacking::Whole(bytes))) => bytes,
                 // Values decrypt on use; opening read the header and
                 // directory, which is what counts against the budget.
-                Ok((meta, PackBacking::Adaptive(_))) => {
+                Ok((meta, PackBacking::Adaptive(_) | PackBacking::Remote(_))) => {
                     warmed += (PACK_HEADER_SIZE + meta.directory.len() * 20) as u64;
                     continue;
                 }
@@ -631,11 +663,63 @@ impl ForwardPackReader {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// The pack that holds `id`, when nothing has read it yet.
-    pub(crate) fn unread(&self, id: u64) -> Option<&ContentId> {
-        match &self.find_pack(id)?.inner {
-            PackInner::Lazy { pack_cid, loaded } if loaded.get().is_none() => Some(pack_cid),
-            _ => None,
+    /// Read, side by side, what looking up each of `asked` reads and is not
+    /// on this machine: for a reader about to look up many, one after
+    /// another. What could not be read, its own lookup reads.
+    pub(crate) fn fetch_ahead<'r>(asked: impl IntoIterator<Item = (&'r Self, u64)>) {
+        let asked: Vec<(&PackHandle, &LoadContext, u64)> = asked
+            .into_iter()
+            .filter_map(|(reader, id)| Some((reader.find_pack(id)?, reader.load_ctx.as_ref()?, id)))
+            .collect();
+        let mut closed: Vec<(&PackHandle, &LoadContext, &ContentId, &OnceCell<LazyLoaded>)> = asked
+            .iter()
+            .filter_map(|&(handle, ctx, _)| match &handle.inner {
+                PackInner::Lazy { pack_cid, loaded } if loaded.get().is_none() => {
+                    Some((handle, ctx, pack_cid, loaded))
+                }
+                _ => None,
+            })
+            .collect();
+        closed.sort_unstable_by_key(|(handle, ..)| std::ptr::from_ref(*handle));
+        closed.dedup_by_key(|(handle, ..)| std::ptr::from_ref(*handle));
+        let (ranged, whole): (Vec<_>, Vec<_>) = closed
+            .into_iter()
+            .filter(|(_, ctx, cid, _)| !matches!(ctx.cs.get_local(cid), Ok(Some(_)) | Err(_)))
+            .partition(|(_, ctx, ..)| ctx.reads_ranges().is_some());
+        if let Some((_, ctx, ..)) = whole.first() {
+            let cids = whole.iter().map(|(_, _, cid, _)| (*cid).clone()).collect();
+            crate::read::binary_index_store::fetch_side_by_side(&ctx.cs, cids, "names read ahead");
+        }
+        let packs = ranged
+            .iter()
+            .map(|(_, ctx, cid, _)| (Arc::clone(&ctx.cs), (*cid).clone()))
+            .collect();
+        let read = || -> io::Result<()> {
+            if !ranged.is_empty() {
+                let opened = remote_pack::open_side_by_side(packs)?;
+                for ((handle, ctx, cid, loaded), opened) in ranged.iter().zip(opened) {
+                    let pack = loaded_remote(opened?, handle.first_id, handle.last_id, cid, ctx)?;
+                    // Another reader may have opened it meanwhile.
+                    let _ = loaded.set(pack);
+                }
+            }
+            let remote: Vec<(&RemotePack, &ParsedPackMeta, u64)> = asked
+                .iter()
+                .filter_map(|&(handle, _, id)| match &handle.inner {
+                    PackInner::Lazy { loaded, .. } => match loaded.get()? {
+                        LazyLoaded {
+                            meta,
+                            backing: PackBacking::Remote(pack),
+                        } => Some((&**pack, meta, id)),
+                        _ => None,
+                    },
+                    PackInner::Loaded { .. } => None,
+                })
+                .collect();
+            remote_pack::fetch_ahead(&remote)
+        };
+        if let Err(error) = read() {
+            tracing::debug!(%error, "names not read ahead");
         }
     }
 
@@ -747,6 +831,12 @@ fn fetch_and_load(
         return loaded(backing, expected_first_id, expected_last_id, ctx);
     }
 
+    if ctx.reads_ranges().is_some() {
+        let opened = remote_pack::open(Arc::clone(&ctx.cs), pack_cid.clone());
+        let opened = crate::read::binary_index_store::run_sync_on_runtime(opened)?;
+        return loaded_remote(opened, expected_first_id, expected_last_id, pack_cid, ctx);
+    }
+
     // Remote fetch: bridge the sync lookup to the async CAS get via the shared
     // `run_sync_on_runtime` helper. It uses `block_in_place(handle.block_on)`
     // on a multi-thread runtime (a replacement worker keeps driving the
@@ -811,6 +901,38 @@ fn loaded(
     Ok(LazyLoaded {
         meta,
         backing: PackBacking::Whole(backing),
+    })
+}
+
+/// A remote pack read by range, once `opened`.
+fn loaded_remote(
+    opened: Opened,
+    expected_first_id: u64,
+    expected_last_id: u64,
+    pack_cid: &ContentId,
+    ctx: &LoadContext,
+) -> io::Result<LazyLoaded> {
+    let (first, header, directory, len) = match opened {
+        Opened::Whole(bytes) => {
+            return loaded(bytes.into(), expected_first_id, expected_last_id, ctx)
+        }
+        Opened::Head {
+            first,
+            header,
+            directory,
+            len,
+        } => (first, header, directory, len),
+    };
+    let meta = parse_pack_meta_parts(&header, &directory, len)?;
+    validate_lazy_meta(&meta, expected_first_id, expected_last_id, ctx)?;
+    let cache = ctx
+        .reads_ranges()
+        .ok_or_else(|| io::Error::other("forward pack: no cache for its parts"))?;
+    let (cs, cache) = (Arc::clone(&ctx.cs), Arc::clone(cache));
+    let pack = RemotePack::new(cs, pack_cid.clone(), cache, &meta, first, len)?;
+    Ok(LazyLoaded {
+        meta,
+        backing: PackBacking::Remote(Box::new(pack)),
     })
 }
 

@@ -1,6 +1,6 @@
-//! A word search reads the texts written since the last index build that the
-//! index holds already (a name another Thing has too) from the index's
-//! dictionary: side by side, not each once the last has come.
+//! A word search reads the words written since the last index build out of
+//! what was written, not out of the index's dictionary, whose files hold each
+//! text among a million others; and a load finds the ids of all of it at once.
 
 use crate::support;
 use async_trait::async_trait;
@@ -8,6 +8,7 @@ use fluree_db_api::tx::IndexingMode;
 use fluree_db_api::{
     BackgroundIndexerWorker, FlureeBuilder, IndexerConfig, NameServiceMode, ReindexOptions,
 };
+use fluree_db_binary_index::dict::forward_pack::KIND_STRING_FWD;
 use fluree_db_core::storage::{
     ContentAddressedWrite, ContentWriteResult, MemoryStorage, StorageMethod, StorageRead,
     StorageWrite,
@@ -15,19 +16,17 @@ use fluree_db_core::storage::{
 use fluree_db_nameservice::memory::MemoryNameService;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
 
 const LEDGER: &str = "it/novel-words-reads:main";
 /// Index builds, each of which writes its texts in a dictionary file.
 const BUILDS: usize = 8;
 
-/// Storage that is not on this machine, and how many reads of string
-/// dictionary files were waited for at once, at most.
+/// Storage that is not on this machine, and how many files of texts by id
+/// were read.
 #[derive(Debug, Clone)]
 struct Remote {
     inner: MemoryStorage,
-    now: Arc<AtomicUsize>,
-    most: Arc<AtomicUsize>,
+    texts: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -46,11 +45,8 @@ impl StorageRead for Remote {
 
     async fn read_bytes(&self, address: &str) -> fluree_db_core::Result<Vec<u8>> {
         let bytes = self.inner.read_bytes(address).await?;
-        if bytes.starts_with(b"FPK1") {
-            self.most
-                .fetch_max(self.now.fetch_add(1, Relaxed) + 1, Relaxed);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            self.now.fetch_sub(1, Relaxed);
+        if bytes.starts_with(b"FPK1") && bytes[5] == KIND_STRING_FWD {
+            self.texts.fetch_add(1, Relaxed);
         }
         Ok(bytes)
     }
@@ -97,11 +93,10 @@ impl StorageMethod for Remote {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn texts_the_index_holds_already_are_read_side_by_side() {
+async fn texts_the_index_holds_already_are_read_from_what_was_written() {
     let storage = Remote {
         inner: MemoryStorage::new(),
-        now: Arc::default(),
-        most: Arc::default(),
+        texts: Arc::default(),
     };
     let ns = Arc::new(MemoryNameService::new());
     let mode = || {
@@ -155,11 +150,10 @@ async fn texts_the_index_holds_already_are_read_side_by_side() {
     // A server that has read nothing.
     let reader = FlureeBuilder::memory().build_with(storage.clone(), mode());
     let db = reader.db(LEDGER).await.expect("load");
-    storage.most.store(0, Relaxed);
+    storage.texts.store(0, Relaxed);
     let search = "SELECT ?s ?score WHERE { ?s <http://example.org/name> ?n . \
         BIND(fulltext(?n, \"street\") AS ?score) FILTER(?score > 0) } ORDER BY DESC(?score) LIMIT 100";
     let found = reader.query(&db, search).await.expect("search");
     assert_eq!(found.row_count(), 2 * BUILDS);
-    let most = storage.most.load(Relaxed);
-    assert!(most >= BUILDS / 2, "{most} at once");
+    assert_eq!(storage.texts.load(Relaxed), 0, "files of texts read");
 }

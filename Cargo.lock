@@ -3399,6 +3399,7 @@ dependencies = [
  "fluree-vocab",
  "futures",
  "hex",
+ "indexmap 2.13.0",
  "memmap2",
  "moka",
  "num-bigint",

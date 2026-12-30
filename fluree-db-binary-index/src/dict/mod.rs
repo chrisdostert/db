@@ -42,6 +42,7 @@ pub mod key_scheme;
 pub mod pack_builder;
 pub mod pack_reader;
 pub mod reader;
+mod remote_pack;
 pub mod reverse_leaf;
 pub mod term_dict;
 pub mod varint;

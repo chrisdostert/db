@@ -5,23 +5,54 @@
 //! decoding to the same logical IRI / string.
 
 use crate::BinaryIndexStore;
-use fluree_db_core::{DictNovelty, Flake, FlakeValue, Sid};
-use std::collections::HashSet;
+use fluree_db_core::{DictNovelty, Flake, FlakeValue, Sid, TripleTermValue};
+use indexmap::map::Entry;
+use indexmap::IndexMap;
+use rustc_hash::FxBuildHasher;
+use std::hash::Hash;
 use std::io;
+use std::sync::Arc;
 
-#[inline]
-fn subject_is_persisted(store: &BinaryIndexStore, sid: &Sid) -> io::Result<bool> {
-    // Canonical encoding guarantees exact-parts match: if the SID was encoded
-    // correctly, `find_subject_id_by_parts` will find it. No IRI-reconstruction
-    // fallback is needed (no legacy data to accommodate).
-    Ok(store
-        .find_subject_id_by_parts(sid.namespace_code, &sid.name)?
-        .is_some())
+/// Entries some flakes name, in the order they first do, and the earliest
+/// commit that names each.
+type Named<K> = IndexMap<K, i64, FxBuildHasher>;
+
+fn name<K: Hash + Eq>(named: &mut Named<K>, key: K, t: i64) {
+    match named.entry(key) {
+        Entry::Occupied(mut seen) => *seen.get_mut() = t.min(*seen.get()),
+        Entry::Vacant(new) => {
+            new.insert(t);
+        }
+    }
 }
 
-#[inline]
-fn string_is_persisted(store: &BinaryIndexStore, s: &str) -> io::Result<bool> {
-    Ok(store.find_string_id(s)?.is_some())
+/// What some flakes name that a dictionary gives an id.
+#[derive(Default)]
+struct Names<'a> {
+    subjects: Named<(u16, &'a str)>,
+    strings: Named<&'a str>,
+    /// A nested term before the one that names it: the outer term's key
+    /// names its handle.
+    terms: Vec<(&'a Arc<TripleTermValue>, i64)>,
+}
+
+impl<'a> Names<'a> {
+    fn subject(&mut self, sid: &'a Sid, t: i64) {
+        name(&mut self.subjects, (sid.namespace_code, &*sid.name), t);
+    }
+
+    fn object(&mut self, value: &'a FlakeValue, t: i64) {
+        match value {
+            FlakeValue::Ref(sid) => self.subject(sid, t),
+            FlakeValue::String(s) | FlakeValue::Json(s) => name(&mut self.strings, s, t),
+            FlakeValue::TripleTerm(term) => {
+                self.subject(&term.s, t);
+                self.object(&term.o, t);
+                self.terms.push((term, t));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Populate `DictNovelty` from a flake iterator, without shadowing persisted entries.
@@ -30,6 +61,9 @@ fn string_is_persisted(store: &BinaryIndexStore, s: &str) -> io::Result<bool> {
 /// - persisted dict wins (no novelty allocation)
 /// - then novelty dict wins (no duplicate novelty allocation)
 /// - then allocate
+///
+/// The persisted dictionary is asked for all of them at once: each of its
+/// leaves is read once, and those not on this machine side by side.
 pub fn populate_dict_novelty_safe<'a>(
     dict_novelty: &mut DictNovelty,
     store: Option<&BinaryIndexStore>,
@@ -37,81 +71,39 @@ pub fn populate_dict_novelty_safe<'a>(
 ) -> io::Result<()> {
     dict_novelty.ensure_initialized();
 
-    // A commit names the same subject and the same strings many times over;
-    // each persisted-dictionary probe is a tree lookup, so an entry is probed
-    // once per call. An entry the novelty layer already knows was settled by
-    // an earlier probe (or minted here), so it is not probed at all.
-    let mut persisted_subjects: HashSet<(u16, &'a str)> = HashSet::new();
-    let mut persisted_strings: HashSet<&'a str> = HashSet::new();
-
-    let mut subject = |dict_novelty: &mut DictNovelty, sid: &'a Sid, t: i64| -> io::Result<()> {
-        if dict_novelty
-            .subjects
-            .find_subject(sid.namespace_code, &sid.name)
-            .is_some()
-            || persisted_subjects.contains(&(sid.namespace_code, &*sid.name))
-        {
-            return Ok(());
-        }
-        let persisted = match store {
-            Some(store) => subject_is_persisted(store, sid)?,
-            None => false,
-        };
-        if persisted {
-            persisted_subjects.insert((sid.namespace_code, &sid.name));
-        } else {
-            dict_novelty
-                .subjects
-                .assign_or_lookup_at(sid.namespace_code, &sid.name, t);
-        }
-        Ok(())
-    };
-
-    let mut string = |dict_novelty: &mut DictNovelty, s: &'a str, t: i64| -> io::Result<()> {
-        if dict_novelty.strings.find_string(s).is_some() || persisted_strings.contains(s) {
-            return Ok(());
-        }
-        let persisted = match store {
-            Some(store) => string_is_persisted(store, s)?,
-            None => false,
-        };
-        if persisted {
-            persisted_strings.insert(s);
-        } else {
-            dict_novelty.strings.assign_or_lookup_at(s, t);
-        }
-        Ok(())
-    };
-
+    let mut names = Names::default();
     for flake in flakes {
-        subject(dict_novelty, &flake.s, flake.t)?;
-        match &flake.o {
-            FlakeValue::Ref(sid) => subject(dict_novelty, sid, flake.t)?,
-            FlakeValue::String(s) | FlakeValue::Json(s) => string(dict_novelty, s, flake.t)?,
-            // A term's components need ids for its provisional handle's key.
-            // The term itself is registered whether or not the index holds
-            // it: readers try the persisted dictionary first.
-            // A nested term goes first: the outer term's key names its handle.
-            FlakeValue::TripleTerm(term) => {
-                let mut chain = vec![term];
-                while let FlakeValue::TripleTerm(inner) = &chain[chain.len() - 1].o {
-                    chain.push(inner);
-                }
-                for term in chain.into_iter().rev() {
-                    subject(dict_novelty, &term.s, flake.t)?;
-                    match &term.o {
-                        FlakeValue::Ref(sid) => subject(dict_novelty, sid, flake.t)?,
-                        FlakeValue::String(s) | FlakeValue::Json(s) => {
-                            string(dict_novelty, s, flake.t)?;
-                        }
-                        _ => {}
-                    }
-                    dict_novelty.terms.assign_or_lookup_at(term, flake.t);
-                }
-            }
-            _ => {}
-        }
+        names.subject(&flake.s, flake.t);
+        names.object(&flake.o, flake.t);
+    }
+    let Names {
+        mut subjects,
+        mut strings,
+        terms,
+    } = names;
+    // What the novelty layer knows was settled when it was named before.
+    subjects.retain(|(ns, name), _| dict_novelty.subjects.find_subject(*ns, name).is_none());
+    strings.retain(|value, _| dict_novelty.strings.find_string(value).is_none());
+
+    if let Some(store) = store {
+        let asked: Vec<(u16, &str)> = subjects.keys().copied().collect();
+        let mut held = store.find_subject_ids_by_parts(&asked)?.into_iter();
+        subjects.retain(|_, _| held.next().flatten().is_none());
+        let asked: Vec<&str> = strings.keys().copied().collect();
+        let mut held = store.find_string_ids(&asked)?.into_iter();
+        strings.retain(|_, _| held.next().flatten().is_none());
     }
 
+    for ((ns, name), t) in subjects {
+        dict_novelty.subjects.assign_or_lookup_at(ns, name, t);
+    }
+    for (value, t) in strings {
+        dict_novelty.strings.assign_or_lookup_at(value, t);
+    }
+    // A term is registered whether or not the index holds it: readers try
+    // the persisted dictionary first.
+    for (term, t) in terms {
+        dict_novelty.terms.assign_or_lookup_at(term, t);
+    }
     Ok(())
 }
