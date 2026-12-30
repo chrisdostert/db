@@ -3409,6 +3409,10 @@ fn connected_or_fallback_pool(
 ///     instead of driving the concrete base edge / `f:reifiesPredicate`
 ///     discriminator (the IC5 `HAS_MEMBER` reified-edge case).
 ///
+///   * a path anchored at one end (`?k rdfs:subClassOf* :Street`) beside a
+///     `VALUES` table that leads to lookups: what it reaches (each kind of
+///     street) would be paired with every row before anything joins the two.
+///
 /// Applies ONLY when a pipeline is active (bound vars or a producer) AND a
 /// connected alternative exists — otherwise the broad source IS the legitimate
 /// seed and is kept. Deliberately narrow: a selective property-value anchor such
@@ -3440,12 +3444,16 @@ fn demote_disconnected_class_anchors(
     let has_non_chain_alt = remaining
         .iter()
         .any(|rp| connected(rp) && !is_annotation_chain_triple(&rp.pattern));
+    let table_leads = (0..remaining.len()).any(|k| leads_to_lookups(k, remaining, bound_vars));
     let demoted: Vec<usize> = base_pool
         .iter()
         .copied()
         .filter(|&i| {
             let p = &remaining[i].pattern;
             !is_disconnected_class_anchor(p, bound_vars, anchor_vars)
+                && !(table_leads
+                    && matches!(p, Pattern::PropertyPath(_))
+                    && !connected(&remaining[i]))
                 && !(has_non_chain_alt
                     && is_broad_annotation_sidecar(p)
                     && !reifier_subject_bound(p, bound_vars))
@@ -3456,6 +3464,19 @@ fn demote_disconnected_class_anchors(
     } else {
         demoted
     }
+}
+
+/// Whether `remaining[k]` is a `VALUES` table some pattern joins, and looks up
+/// by its rows ([`leads_to_scans`]).
+fn leads_to_lookups(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
+    let table = &remaining[k].pattern;
+    let own: HashSet<VarId> = table.produced_vars().into_iter().collect();
+    matches!(table, Pattern::Values { .. })
+        && remaining
+            .iter()
+            .enumerate()
+            .any(|(i, rp)| i != k && pattern_shares_variables(&rp.pattern, &own))
+        && !leads_to_scans(k, remaining, bound_vars)
 }
 
 /// Whether every pattern the `VALUES` table `remaining[k]` joins still scans once

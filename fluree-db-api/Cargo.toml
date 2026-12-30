@@ -526,6 +526,10 @@ name = "it_integer_summary_queries"
 path = "tests/it_integer_summary_queries.rs"
 
 [[test]]
+name = "it_class_path_lookup"
+path = "tests/it_class_path_lookup.rs"
+
+[[test]]
 name = "it_value_table_queries"
 path = "tests/it_value_table_queries.rs"
 
