@@ -864,6 +864,12 @@ pub trait ContentStore: Debug + Send + Sync {
         Ok(())
     }
 
+    /// The most bytes the store's local tier keeps: 0 for a store with none,
+    /// the default. What a reader that would warm all it reads fits within.
+    fn local_budget(&self) -> u64 {
+        0
+    }
+
     /// Offer `bytes`, just written as `id`, to the store's local tier for
     /// reads about to follow in this process: an index build seeds what its
     /// readers open next. A hint, never required for correctness; a store
@@ -985,6 +991,10 @@ impl ContentStore for Arc<dyn ContentStore> {
 
     async fn prefetch(&self, id: &ContentId) -> Result<()> {
         self.as_ref().prefetch(id).await
+    }
+
+    fn local_budget(&self) -> u64 {
+        self.as_ref().local_budget()
     }
 }
 
@@ -1876,6 +1886,10 @@ impl ContentStore for BranchedContentStore {
     /// Writes land in the branch's own store, so it is the one to keep them.
     fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
         self.branch_store.keep_local(id, bytes);
+    }
+
+    fn local_budget(&self) -> u64 {
+        self.branch_store.local_budget()
     }
 
     /// Warms whichever store in the ancestry holds `id`, as `get` reads it.

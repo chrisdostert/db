@@ -22,7 +22,7 @@ use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::io;
 
 use fluree_db_binary_index::format::history_sidecar::{
-    decode_history_segment, HistEntryV2, HistSidecarBuilder, HistorySegmentRef,
+    decode_segment_bytes, is_packed, HistEntryV2, HistSidecarBuilder, LeafletHistory,
 };
 use fluree_db_binary_index::format::leaf::{
     build_leaf_blob_raw_keys, compute_cid_leaf, compute_cid_sidecar, decode_leaf_dir_v3_with_base,
@@ -185,8 +185,8 @@ struct ProcessedLeafletV3 {
     encoded: EncodedLeafletInfo,
     /// Index of the source leaflet in the leaf being updated.
     source_idx: u32,
-    /// History entries for this leaflet (merged: new + existing).
-    history: Vec<HistEntryV2>,
+    /// This leaflet's history: new and existing merged, or as it was.
+    history: LeafletHistory,
 }
 
 /// Encoded leaflet representation — either raw passthrough bytes or newly encoded.
@@ -312,11 +312,10 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
     for leaflet in pending {
         processed.push(match leaflet {
             PendingLeaflet::Copied { source_idx } => passthrough_leaflet(
-                input.leaf_bytes,
                 &dir.entries[source_idx as usize],
                 source_idx,
                 dir.payload_base,
-                input.sidecar_bytes,
+                input,
             )?,
             PendingLeaflet::Rows {
                 records,
@@ -328,7 +327,7 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
                 ProcessedLeafletV3 {
                     encoded: EncodedLeafletInfo::Encoded(encoded),
                     source_idx,
-                    history,
+                    history: LeafletHistory::Entries(history),
                 }
             }
             // Valid in V3: the source leaflet's key range and constants keep
@@ -341,7 +340,7 @@ pub fn update_leaf(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOutput> 
                     &dir.entries[source_idx as usize],
                 )),
                 source_idx,
-                history,
+                history: LeafletHistory::Entries(history),
             },
         });
     }
@@ -506,34 +505,35 @@ fn rewrite_leaf_history(input: &LeafUpdateInput<'_>) -> io::Result<LeafUpdateOut
         .entries
         .iter()
         .enumerate()
-        .map(|(i, entry)| {
-            passthrough_leaflet(
-                input.leaf_bytes,
-                entry,
-                i as u32,
-                dir.payload_base,
-                input.sidecar_bytes,
-            )
-        })
+        .map(|(i, entry)| passthrough_leaflet(entry, i as u32, dir.payload_base, input))
         .collect::<io::Result<Vec<_>>>()?;
     assemble_output_leaves(processed, input)
 }
 
 /// Passthrough a single untouched leaflet.
 fn passthrough_leaflet(
-    leaf_bytes: &[u8],
     entry: &LeafletDirEntryV3,
     source_idx: u32,
     payload_base: usize,
-    sidecar_bytes: Option<&[u8]>,
+    input: &LeafUpdateInput<'_>,
 ) -> io::Result<ProcessedLeafletV3> {
     // Extract raw payload bytes.
     let start = payload_base + entry.payload_offset as usize;
     let end = start + entry.payload_len as usize;
-    let payload = leaf_bytes[start..end].to_vec();
+    let payload = input.leaf_bytes[start..end].to_vec();
 
-    // Carry forward existing history entries from sidecar.
-    let history = load_existing_history(entry, sidecar_bytes)?;
+    // Its history as it is, unless retention may leave some of it out.
+    let segment = existing_segment(entry, input.sidecar_bytes)?;
+    let history = match segment {
+        Some(segment) if input.history_drop.is_none() && is_packed(segment) => {
+            LeafletHistory::Copied {
+                bytes: segment.to_vec(),
+                min_t: entry.history_min_t,
+                max_t: entry.history_max_t,
+            }
+        }
+        _ => LeafletHistory::Entries(load_existing_history(entry, input.sidecar_bytes)?),
+    };
 
     Ok(ProcessedLeafletV3 {
         encoded: EncodedLeafletInfo::Passthrough {
@@ -934,11 +934,11 @@ fn assemble_output_leaves(
         });
     }
 
-    // Convert ProcessedLeafletV3 into (EncodedLeaflet, Vec<HistEntryV2>, was_re_encoded)
+    // Convert ProcessedLeafletV3 into (EncodedLeaflet, LeafletHistory, was_re_encoded)
     // triples for assembly. `was_re_encoded` distinguishes passthrough byte-copies
     // from leaflets that the merge actually re-encoded; the count is propagated
     // into LeafInfo and drives the per-leaflet portion of CAS-write fuel.
-    let mut leaflet_data: Vec<(EncodedLeaflet, Vec<HistEntryV2>, bool)> =
+    let mut leaflet_data: Vec<(EncodedLeaflet, LeafletHistory, bool)> =
         Vec::with_capacity(processed.len());
     let mut origins: Vec<LeafletOrigin> = Vec::with_capacity(processed.len());
 
@@ -958,7 +958,7 @@ fn assemble_output_leaves(
 
     // Group leaflets into leaves by row count.
     let mut leaves = Vec::new();
-    let mut current_group: Vec<(EncodedLeaflet, Vec<HistEntryV2>, bool)> = Vec::new();
+    let mut current_group: Vec<(EncodedLeaflet, LeafletHistory, bool)> = Vec::new();
     let mut current_rows: u64 = 0;
 
     for item in leaflet_data {
@@ -1005,9 +1005,9 @@ fn assemble_output_leaves(
 /// `dropped`, when given, takes each graph's history entries that retention
 /// leaves out.
 fn build_leaf_from_group(
-    mut group: Vec<(
+    group: Vec<(
         fluree_db_binary_index::format::leaflet::EncodedLeaflet,
-        Vec<HistEntryV2>,
+        LeafletHistory,
         bool,
     )>,
     order: RunSortOrder,
@@ -1019,8 +1019,11 @@ fn build_leaf_from_group(
     // Build sidecar from history entries, leaving out what retention drops
     // (carried-forward history included).
     let mut sidecar_builder = HistSidecarBuilder::for_order(order);
-    for (_, history, _) in &mut group {
-        if let Some(drop) = history_drop {
+    let mut owned_leaflets: Vec<EncodedLeaflet> = Vec::with_capacity(group.len());
+    let mut re_encoded_leaflet_count = 0;
+    for (leaflet, mut history, re_encoded) in group {
+        // Copied history is only of a leaf nothing is dropped from.
+        if let (Some(drop), LeafletHistory::Entries(history)) = (history_drop, &mut history) {
             let tally = |deltas: &mut GraphDeltas, history: &[HistEntryV2], by: i64| {
                 for e in history {
                     deltas.entry(e.g_id).or_default().history += by;
@@ -1034,14 +1037,13 @@ fn build_leaf_from_group(
                 tally(deltas, history, 1);
             }
         }
-        sidecar_builder.start_leaflet();
-        for entry in history.iter() {
-            sidecar_builder.push_entry(*entry);
-        }
+        sidecar_builder.push_leaflet(history);
+        owned_leaflets.push(leaflet);
+        re_encoded_leaflet_count += u32::from(re_encoded);
     }
 
     let (sidecar_cid, sidecar_bytes, seg_refs) = if sidecar_builder.has_history() {
-        let (bytes, refs) = sidecar_builder.build();
+        let (bytes, refs) = sidecar_builder.build()?;
         let cid = compute_cid_sidecar(&bytes);
         (Some(cid), Some(bytes), refs)
     } else {
@@ -1049,17 +1051,14 @@ fn build_leaf_from_group(
     };
 
     // Extract first/last routing keys (raw ordered key bytes).
-    let first_key_bytes = group
+    let first_key_bytes = owned_leaflets
         .first()
-        .map(|(e, _, _)| e.first_key)
+        .map(|e| e.first_key)
         .unwrap_or([0u8; ORDERED_KEY_V2_SIZE]);
-    let last_key_bytes = group
+    let last_key_bytes = owned_leaflets
         .last()
-        .map(|(e, _, _)| e.last_key)
+        .map(|e| e.last_key)
         .unwrap_or([0u8; ORDERED_KEY_V2_SIZE]);
-
-    let re_encoded_leaflet_count = group.iter().filter(|(_, _, was_re)| *was_re).count() as u32;
-    let owned_leaflets: Vec<EncodedLeaflet> = group.into_iter().map(|(e, _, _)| e).collect();
 
     let leaf_bytes = build_leaf_blob_raw_keys(
         order,
@@ -1093,19 +1092,19 @@ fn build_leaf_from_group(
 // Helpers
 // ============================================================================
 
-/// Load existing history entries for a leaflet from the sidecar.
+/// A leaflet's history in the sidecar, as it is stored; `None` without any.
 ///
 /// Returns an error if the leaflet claims to have history (`history_len > 0`)
 /// but no sidecar bytes are available — this indicates a missing sidecar that
 /// would silently corrupt time-travel.
-fn load_existing_history(
+fn existing_segment<'a>(
     entry: &LeafletDirEntryV3,
-    sidecar_bytes: Option<&[u8]>,
-) -> io::Result<Vec<HistEntryV2>> {
+    sidecar_bytes: Option<&'a [u8]>,
+) -> io::Result<Option<&'a [u8]>> {
     if entry.history_len == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let sb = sidecar_bytes.ok_or_else(|| {
+    let sidecar = sidecar_bytes.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -1115,13 +1114,22 @@ fn load_existing_history(
             ),
         )
     })?;
-    let seg_ref = HistorySegmentRef {
-        offset: entry.history_offset,
-        len: entry.history_len,
-        min_t: entry.history_min_t,
-        max_t: entry.history_max_t,
-    };
-    decode_history_segment(sb, &seg_ref)
+    let start = entry.history_offset as usize;
+    let segment = sidecar.get(start..start + entry.history_len as usize);
+    segment.map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "a leaflet's history lies past its sidecar's end",
+        )
+    })
+}
+
+/// The history entries of a leaflet in the sidecar.
+fn load_existing_history(
+    entry: &LeafletDirEntryV3,
+    sidecar_bytes: Option<&[u8]>,
+) -> io::Result<Vec<HistEntryV2>> {
+    existing_segment(entry, sidecar_bytes)?.map_or_else(|| Ok(Vec::new()), decode_segment_bytes)
 }
 
 /// Placeholder RunRecordV2 with all fields zeroed.
@@ -1213,6 +1221,9 @@ fn empty_encoded_leaflet_with_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluree_db_binary_index::format::history_sidecar::{
+        decode_history_segment, HistorySegmentRef,
+    };
     use fluree_db_binary_index::format::leaf::LeafWriter;
     use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
     use fluree_db_core::o_type::OType;

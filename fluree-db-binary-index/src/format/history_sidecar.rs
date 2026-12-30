@@ -16,18 +16,25 @@
 //! [HistorySegment for leaflet N]
 //! ```
 //!
-//! Each segment:
+//! Each segment, its entries sorted by t descending (newest first):
 //! ```text
-//! entry_count: u32
-//! [HistEntryV2 × entry_count]   — sorted by t descending (newest first)
+//! entry_count: u32              — with the top bit set ([`PACKED`])
+//! width: u32                    — of an entry
+//! packed_len: u32
+//! [packed_len bytes]            — zstd of every entry's first byte, then of
+//!                                 every entry's second, and so on
 //! ```
+//! Entries of one leaflet differ in few of their bytes, so this is a tenth of
+//! them. A segment it would not make smaller (a few entries), and one written
+//! before there was such a form, is `entry_count`, then the entries as they are.
 //!
 //! A pooled tree's sidecar (version 4) appends each entry's graph, so its
 //! entries are [`HIST_ENTRY_V2_G_SIZE`] bytes. A v4 index's sidecar (version
 //! one) stores a 32-bit `o_i` ([`HIST_ENTRY_V2_NARROW_SIZE`]). The three
-//! entry widths differ, so a segment's width follows from its length and
-//! count.
+//! entry widths differ, so the width of a segment not packed follows from its
+//! length and count.
 
+use super::column_block::{compress, with_decompressed};
 use fluree_db_core::subject_id::SubjectId;
 
 /// Magic bytes for history sidecar.
@@ -47,6 +54,14 @@ pub const SIDECAR_HEADER_SIZE: usize = 8;
 
 /// Length of a segment that holds no entries: its zero entry count.
 pub const EMPTY_HISTORY_SEGMENT_LEN: u32 = 4;
+
+/// Set in the entry count of a segment whose entries are packed.
+const PACKED: u32 = 1 << 31;
+
+/// A packed segment's bytes before its entries: count, width, length.
+const PACKED_HEADER: usize = 12;
+
+const ZSTD_LEVEL: i32 = 1;
 
 /// Wire size of a single `HistEntryV2` record.
 ///
@@ -178,8 +193,12 @@ pub fn decode_sidecar_entries(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>>
     let mut out = Vec::new();
     let mut pos = SIDECAR_HEADER_SIZE;
     while pos + 4 <= bytes.len() {
-        let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let end = pos + 4 + count * width;
+        let count = u32_at(bytes, pos)?;
+        let end = if count & PACKED == 0 {
+            pos + 4 + count as usize * width
+        } else {
+            pos + PACKED_HEADER + u32_at(bytes, pos + 8)? as usize
+        };
         if end > bytes.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -192,13 +211,80 @@ pub fn decode_sidecar_entries(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>>
     Ok(out)
 }
 
-/// Decode one segment's bytes (count prefix, then entries), taking the entry
-/// width from the segment's own length.
+fn u32_at(bytes: &[u8], at: usize) -> std::io::Result<u32> {
+    let four = bytes.get(at..at + 4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "history segment: cut short",
+        )
+    })?;
+    Ok(u32::from_le_bytes(four.try_into().unwrap()))
+}
+
+/// Whether a segment's bytes hold its entries packed.
+pub fn is_packed(segment: &[u8]) -> bool {
+    u32_at(segment, 0).is_ok_and(|count| count & PACKED != 0)
+}
+
+/// The segment of `entries`, each of `width` bytes, packed if that is smaller.
+fn encode_segment(entries: &[u8], width: usize) -> std::io::Result<Vec<u8>> {
+    let count = entries.len() / width;
+    let mut planes = Vec::with_capacity(entries.len());
+    for byte in 0..width {
+        planes.extend(entries.iter().skip(byte).step_by(width));
+    }
+    let packed = compress(&planes, ZSTD_LEVEL)?;
+    let mut out = Vec::with_capacity(PACKED_HEADER + packed.len().min(entries.len()));
+    if packed.len() + 8 < entries.len() {
+        out.extend_from_slice(&(count as u32 | PACKED).to_le_bytes());
+        out.extend_from_slice(&(width as u32).to_le_bytes());
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+    } else {
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        out.extend_from_slice(entries);
+    }
+    Ok(out)
+}
+
+fn unpack(bytes: &[u8], count: usize) -> std::io::Result<Vec<HistEntryV2>> {
+    let invalid = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("history segment of {count} entries: {what}"),
+        )
+    };
+    let width = u32_at(bytes, 4)? as usize;
+    if width != HIST_ENTRY_V2_SIZE && width != HIST_ENTRY_V2_G_SIZE {
+        return Err(invalid("no such entry width"));
+    }
+    let packed = bytes
+        .get(PACKED_HEADER..PACKED_HEADER + u32_at(bytes, 8)? as usize)
+        .ok_or_else(|| invalid("cut short"))?;
+    with_decompressed(packed, count * width, |planes| {
+        let mut entry = [0u8; HIST_ENTRY_V2_G_SIZE];
+        (0..count)
+            .map(|i| {
+                for (byte, at) in entry[..width].iter_mut().zip((i..).step_by(count)) {
+                    *byte = planes[at];
+                }
+                HistEntryV2::read_le_width(&entry[..width], width)
+            })
+            .collect()
+    })?
+}
+
+/// Decode one segment's bytes. The entry width of one not packed is taken
+/// from the segment's own length.
 pub fn decode_segment_bytes(bytes: &[u8]) -> std::io::Result<Vec<HistEntryV2>> {
     let Some(count) = bytes.get(0..4) else {
         return Ok(Vec::new());
     };
-    let count = u32::from_le_bytes(count.try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(count.try_into().unwrap());
+    if count & PACKED != 0 {
+        return unpack(bytes, (count & !PACKED) as usize);
+    }
+    let count = count as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -234,13 +320,32 @@ pub struct HistorySegmentRef {
     pub max_t: u32,
 }
 
+/// A leaflet's history on its way into a sidecar.
+#[derive(Debug, Clone)]
+pub enum LeafletHistory {
+    Entries(Vec<HistEntryV2>),
+    /// A packed segment of another sidecar, copied as it is: a leaflet nothing
+    /// was written to keeps its history without decoding it.
+    Copied {
+        bytes: Vec<u8>,
+        min_t: u32,
+        max_t: u32,
+    },
+}
+
+impl LeafletHistory {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Entries(entries) if entries.is_empty())
+    }
+}
+
 /// Builder for a per-leaf history sidecar blob.
 ///
-/// Accumulates per-leaflet history entry lists, then produces the
-/// concatenated sidecar bytes and per-leaflet segment references.
+/// Accumulates per-leaflet history, then produces the concatenated sidecar
+/// bytes and per-leaflet segment references.
 pub struct HistSidecarBuilder {
-    /// One entry vec per leaflet.
-    leaflet_entries: Vec<Vec<HistEntryV2>>,
+    /// One per leaflet.
+    leaflets: Vec<LeafletHistory>,
     /// Entries carry their graph (a pooled tree's sidecar).
     with_graph: bool,
 }
@@ -248,7 +353,7 @@ pub struct HistSidecarBuilder {
 impl HistSidecarBuilder {
     pub fn new() -> Self {
         Self {
-            leaflet_entries: Vec::new(),
+            leaflets: Vec::new(),
             with_graph: false,
         }
     }
@@ -256,26 +361,31 @@ impl HistSidecarBuilder {
     /// A builder for a leaf of `order`: pooled orders keep each entry's graph.
     pub fn for_order(order: crate::format::run_record::RunSortOrder) -> Self {
         Self {
-            leaflet_entries: Vec::new(),
+            leaflets: Vec::new(),
             with_graph: order.is_pooled(),
         }
     }
 
     /// Start a new leaflet's history segment.
     pub fn start_leaflet(&mut self) {
-        self.leaflet_entries.push(Vec::new());
+        self.push_leaflet(LeafletHistory::Entries(Vec::new()));
     }
 
-    /// Add a history entry to the current (last) leaflet segment.
+    /// Add the next leaflet's history, whole.
+    pub fn push_leaflet(&mut self, history: LeafletHistory) {
+        self.leaflets.push(history);
+    }
+
+    /// Add a history entry to the leaflet started last.
     pub fn push_entry(&mut self, entry: HistEntryV2) {
-        if let Some(last) = self.leaflet_entries.last_mut() {
+        if let Some(LeafletHistory::Entries(last)) = self.leaflets.last_mut() {
             last.push(entry);
         }
     }
 
     /// Returns true if the builder has any history entries across all leaflets.
     pub fn has_history(&self) -> bool {
-        self.leaflet_entries.iter().any(|v| !v.is_empty())
+        self.leaflets.iter().any(|history| !history.is_empty())
     }
 
     /// Build the sidecar blob.
@@ -285,7 +395,7 @@ impl HistSidecarBuilder {
     /// - `segment_refs`: per-leaflet `HistorySegmentRef` (one per leaflet)
     ///
     /// Entries within each segment are sorted by `t` descending (newest first).
-    pub fn build(mut self) -> (Vec<u8>, Vec<HistorySegmentRef>) {
+    pub fn build(self) -> std::io::Result<(Vec<u8>, Vec<HistorySegmentRef>)> {
         let mut out = Vec::new();
 
         // Header.
@@ -298,47 +408,42 @@ impl HistSidecarBuilder {
         out.push(version);
         out.extend_from_slice(&[0u8; 3]); // padding
 
-        let mut segment_refs = Vec::with_capacity(self.leaflet_entries.len());
-
-        for entries in &mut self.leaflet_entries {
+        let mut segment_refs = Vec::with_capacity(self.leaflets.len());
+        for history in self.leaflets {
             let offset = out.len() as u64;
-
-            if entries.is_empty() {
-                // Empty segment: 0 entries.
-                out.extend_from_slice(&0u32.to_le_bytes());
-                segment_refs.push(HistorySegmentRef {
-                    offset,
-                    len: EMPTY_HISTORY_SEGMENT_LEN,
-                    min_t: 0,
-                    max_t: 0,
-                });
-                continue;
-            }
-
-            // Sort by t descending (newest first).
-            entries.sort_unstable_by_key(|b| std::cmp::Reverse(b.t));
-
-            let entry_count = entries.len() as u32;
-            let min_t = entries.last().unwrap().t;
-            let max_t = entries[0].t;
-
-            out.extend_from_slice(&entry_count.to_le_bytes());
-            for entry in entries.iter() {
-                let start = out.len();
-                out.resize(start + width, 0);
-                entry.write_le_width(&mut out[start..], width);
-            }
-
-            let len = (out.len() as u64 - offset) as u32;
+            let (min_t, max_t) = match history {
+                LeafletHistory::Copied {
+                    bytes,
+                    min_t,
+                    max_t,
+                } => {
+                    out.extend_from_slice(&bytes);
+                    (min_t, max_t)
+                }
+                LeafletHistory::Entries(entries) if entries.is_empty() => {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    (0, 0)
+                }
+                LeafletHistory::Entries(mut entries) => {
+                    // Newest first.
+                    entries.sort_unstable_by_key(|b| std::cmp::Reverse(b.t));
+                    let mut bytes = vec![0; entries.len() * width];
+                    for (entry, bytes) in entries.iter().zip(bytes.chunks_mut(width)) {
+                        entry.write_le_width(bytes, width);
+                    }
+                    out.extend(encode_segment(&bytes, width)?);
+                    (entries[entries.len() - 1].t, entries[0].t)
+                }
+            };
             segment_refs.push(HistorySegmentRef {
                 offset,
-                len,
+                len: (out.len() as u64 - offset) as u32,
                 min_t,
                 max_t,
             });
         }
 
-        (out, segment_refs)
+        Ok((out, segment_refs))
     }
 }
 
@@ -548,9 +653,9 @@ mod tests {
         builder.start_leaflet();
         builder.push_entry(entry(7, 3));
         builder.push_entry(entry(300, 5));
-        let (bytes, refs) = builder.build();
+        let (bytes, refs) = builder.build().unwrap();
         assert_eq!(bytes[4], SIDECAR_VERSION_GRAPH);
-        assert_eq!(refs[0].len as usize, 4 + 2 * HIST_ENTRY_V2_G_SIZE);
+        assert!(refs[0].len as usize <= 4 + 2 * HIST_ENTRY_V2_G_SIZE);
         let decoded = decode_history_segment(&bytes, &refs[0]).unwrap();
         assert_eq!(decoded, vec![entry(300, 5), entry(7, 3)]);
         let at = refs[0].offset as usize;
@@ -574,7 +679,7 @@ mod tests {
         builder.start_leaflet();
         builder.push_entry(entry(9, 4));
         builder.push_entry(entry(9, 6));
-        let (bytes, _) = builder.build();
+        let (bytes, _) = builder.build().unwrap();
         assert_eq!(
             decode_sidecar_entries(&bytes).unwrap(),
             vec![entry(7, 3), entry(9, 6), entry(9, 4)]
@@ -587,12 +692,54 @@ mod tests {
         let build = |mut builder: HistSidecarBuilder| {
             builder.start_leaflet();
             builder.push_entry(make_entry(1, 10, OType::XSD_INTEGER.as_u16(), 100, 3, 1));
-            builder.build()
+            builder.build().unwrap()
         };
         let (bytes, refs) = build(HistSidecarBuilder::for_order(RunSortOrder::Spot));
         assert_eq!(bytes, build(HistSidecarBuilder::new()).0);
         assert_eq!(bytes[4], SIDECAR_VERSION);
         assert_eq!(refs[0].len as usize, 4 + HIST_ENTRY_V2_SIZE);
+    }
+
+    /// Many entries are packed to a fraction of their size, a few are not
+    /// worth it, and a segment copied from one sidecar to another reads as it
+    /// did there.
+    #[test]
+    fn a_long_history_is_packed_and_copied_as_it_is() {
+        use crate::format::run_record::RunSortOrder;
+        for order in [RunSortOrder::Spot, RunSortOrder::Gspo] {
+            let entries: Vec<_> = (0..5000u32)
+                .rev()
+                .map(|i| make_entry(u64::from(i % 40), 7, 3, u64::from(i), i, (i % 2) as u8))
+                .collect();
+            let few = make_entry(1, 2, 3, 4, 5, 1);
+            let mut builder = HistSidecarBuilder::for_order(order);
+            builder.push_leaflet(LeafletHistory::Entries(entries.clone()));
+            builder.start_leaflet();
+            builder.push_entry(few);
+            let (bytes, refs) = builder.build().unwrap();
+            let segment = |i: usize| {
+                let from = refs[i].offset as usize;
+                &bytes[from..from + refs[i].len as usize]
+            };
+            assert!(is_packed(segment(0)) && !is_packed(segment(1)));
+            assert!(segment(0).len() * 5 < 5000 * HIST_ENTRY_V2_SIZE);
+            assert_eq!(decode_segment_bytes(segment(0)).unwrap(), entries);
+            let all: Vec<_> = entries.iter().copied().chain([few]).collect();
+            assert_eq!(decode_sidecar_entries(&bytes).unwrap(), all);
+
+            let mut builder = HistSidecarBuilder::for_order(order);
+            builder.start_leaflet();
+            builder.push_leaflet(LeafletHistory::Copied {
+                bytes: segment(0).to_vec(),
+                min_t: refs[0].min_t,
+                max_t: refs[0].max_t,
+            });
+            assert!(builder.has_history());
+            let (copy, copied) = builder.build().unwrap();
+            assert_eq!((copied[1].min_t, copied[1].max_t), (0, 4999));
+            assert_eq!(decode_history_segment(&copy, &copied[1]).unwrap(), entries);
+            assert!(decode_segment_bytes(&segment(0)[..100]).is_err());
+        }
     }
 
     #[test]
@@ -608,7 +755,7 @@ mod tests {
         builder.start_leaflet();
         builder.start_leaflet();
         assert!(!builder.has_history());
-        let (bytes, refs) = builder.build();
+        let (bytes, refs) = builder.build().unwrap();
 
         assert_eq!(&bytes[0..4], SIDECAR_MAGIC);
         assert_eq!(bytes[4], SIDECAR_VERSION);
@@ -635,7 +782,7 @@ mod tests {
         builder.push_entry(make_entry(2, 20, OType::XSD_STRING.as_u16(), 200, 7, 1));
 
         assert!(builder.has_history());
-        let (bytes, refs) = builder.build();
+        let (bytes, refs) = builder.build().unwrap();
 
         assert_eq!(refs.len(), 3);
 

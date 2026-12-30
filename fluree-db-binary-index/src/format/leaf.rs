@@ -776,7 +776,7 @@ impl LeafWriter {
         self.current_segment_started = false;
         let (sidecar_cid, sidecar_bytes, seg_refs) =
             if !self.skip_history && sidecar_builder.has_history() {
-                let (bytes, refs) = sidecar_builder.build();
+                let (bytes, refs) = sidecar_builder.build()?;
                 let cid = compute_cid_sidecar(&bytes);
                 (Some(cid), Some(bytes), refs)
             } else {

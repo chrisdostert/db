@@ -1374,6 +1374,10 @@ impl ContentStore for CachedContentStore {
         self.fetch(id, Some(&path)).await.map(drop)
     }
 
+    fn local_budget(&self) -> u64 {
+        self.disk.as_ref().map_or(0, |disk| disk.budget_bytes())
+    }
+
     fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
         if let Some(commit) = self.commit(id) {
             return self.recent.put(commit, Arc::from(bytes));

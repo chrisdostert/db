@@ -754,7 +754,7 @@ mod tests {
         builder.start_leaflet();
         builder.push_entry(make_hist(1, 10, 2, 1)); // assert at t=2
         builder.push_entry(make_hist(1, 10, 5, 0)); // retract at t=5
-        let (sidecar_bytes, segs) = builder.build();
+        let (sidecar_bytes, segs) = builder.build().unwrap();
         assert_eq!(segs.len(), 1);
         let seg = &segs[0];
 

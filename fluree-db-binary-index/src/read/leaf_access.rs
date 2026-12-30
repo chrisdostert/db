@@ -937,7 +937,7 @@ mod tests {
         for entry in &hist_entries {
             builder.push_entry(*entry);
         }
-        let (sidecar_bytes, seg_refs) = builder.build();
+        let (sidecar_bytes, seg_refs) = builder.build().unwrap();
         let sidecar_cid = fluree_db_core::ContentId::new(
             fluree_db_core::content_kind::ContentKind::Commit,
             b"test-sidecar-cid",
@@ -1014,7 +1014,7 @@ mod tests {
         for entry in &hist_entries {
             builder.push_entry(*entry);
         }
-        let (sidecar_bytes, seg_refs) = builder.build();
+        let (sidecar_bytes, seg_refs) = builder.build().unwrap();
         let sidecar_cid = fluree_db_core::ContentId::new(
             fluree_db_core::content_kind::ContentKind::Commit,
             b"test-sidecar-2",

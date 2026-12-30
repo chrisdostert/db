@@ -677,6 +677,23 @@ impl ForwardPackReader {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// The packs' content ids.
+    pub(crate) fn cids(&self) -> impl Iterator<Item = &ContentId> {
+        self.packs.iter().filter_map(|pack| pack.cid.as_ref())
+    }
+
+    /// Read every pack that is on this machine from it, those opened before
+    /// they were here too.
+    pub(crate) fn settle(&self) {
+        for pack in &self.packs {
+            if let PackInner::Lazy { loaded, .. } = &pack.inner {
+                if let Some(PackBacking::Remote(pack)) = loaded.get().map(|l| &l.backing) {
+                    pack.settle();
+                }
+            }
+        }
+    }
+
     /// Read, side by side, what looking up each of `asked` reads and is not
     /// on this machine: for a reader about to look up many, one after
     /// another. What could not be read, its own lookup reads.

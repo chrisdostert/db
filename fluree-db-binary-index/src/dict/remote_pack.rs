@@ -2,8 +2,9 @@
 //!
 //! A pack holds megabytes of names in id order, and what a query names is
 //! scattered across the packs, a few to each. So a lookup reads the pack's
-//! header and page directory once, then the id's two offsets and its value,
-//! in units kept in the leaflet cache. A pack read that way so often that
+//! header and page directory once, then the id's page, or of a page too long
+//! to read for one name, the id's two offsets and then its value, in units
+//! kept in the leaflet cache. A pack read that way so often that
 //! fetching all of it had cost no more is fetched into the store's local tier,
 //! behind the reads, which go on by range meanwhile: nobody waits for it.
 
@@ -25,6 +26,9 @@ use crate::read::leaflet_cache::{LeafletCache, SourceUnitKey};
 
 /// Bytes read and kept as one.
 const UNIT: u64 = 16 * 1024;
+/// The longest page read whole for one name: waiting for storage once more
+/// costs more than its bytes.
+const PAGE: u32 = 4 * UNIT as u32;
 /// Reads under way at once: each holds no more than a few units.
 const AT_ONCE: usize = 64;
 /// What waiting for storage once costs: the bytes it sends in that time.
@@ -155,11 +159,23 @@ impl RemotePack {
         let Some(page) = page_of(meta, id) else {
             return Ok(false);
         };
-        let units = self.units(offsets_of(page, id))?;
+        let units = self.units(first_of(page, id))?;
         let value = value_range(&units, page, id, out)?;
-        let units = self.units(value.clone())?;
-        units.extend_into(value, out)?;
+        if page.page_len > PAGE {
+            self.units(value.clone())?.extend_into(value, out)?;
+        } else {
+            units.extend_into(value, out)?;
+        }
         Ok(true)
+    }
+
+    /// Read it from this machine from here on, if it is here.
+    pub(super) fn settle(&self) {
+        if self.whole.get().is_none() {
+            if let Ok(Some(bytes)) = self.cs.get_local(&self.cid) {
+                let _ = self.whole.set(bytes);
+            }
+        }
     }
 
     /// Count a read of `bytes`. The one that makes reading the pack by range
@@ -250,7 +266,13 @@ fn page_of(meta: &ParsedPackMeta, id: u64) -> Option<&PageDirEntry> {
     Some(&meta.directory[at])
 }
 
-fn offsets_of(page: &PageDirEntry, id: u64) -> Range<u64> {
+/// What a lookup of `id` reads first: all of its `page`, or of a long one
+/// the id's two offsets.
+fn first_of(page: &PageDirEntry, id: u64) -> Range<u64> {
+    if page.page_len <= PAGE {
+        let at = u64::from(page.page_offset);
+        return at..at + u64::from(page.page_len);
+    }
     let at = offsets_at(page, id);
     at..at + 8
 }
@@ -281,8 +303,8 @@ fn fetch(wanted: Vec<(&RemotePack, BTreeSet<u64>)>) -> io::Result<Vec<(usize, u6
     })
 }
 
-/// Read what looking up each of `asked` reads, side by side: first where
-/// their values are, then the values.
+/// Read what looking up each of `asked` reads, side by side: their pages, or
+/// of long ones first where their values are, then the values.
 pub(super) fn fetch_ahead(asked: &[(&RemotePack, &ParsedPackMeta, u64)]) -> io::Result<()> {
     let asked: Vec<_> = asked
         .iter()
@@ -291,12 +313,12 @@ pub(super) fn fetch_ahead(asked: &[(&RemotePack, &ParsedPackMeta, u64)]) -> io::
         .collect();
     let offsets = asked
         .iter()
-        .map(|&(pack, page, id)| (pack, offsets_of(page, id)));
+        .map(|&(pack, page, id)| (pack, first_of(page, id)));
     let offsets = keep_missing(offsets)?;
     let mut scratch = Vec::new();
     let mut values = Vec::with_capacity(asked.len());
     for &(pack, page, id) in &asked {
-        let units = units_of(&offsets_of(page, id)).filter_map(|at| {
+        let units = units_of(&first_of(page, id)).filter_map(|at| {
             let fetched = offsets.get(&(pack.identity, at)).cloned();
             Some((at, fetched.or_else(|| pack.kept(at))?))
         });
@@ -358,6 +380,7 @@ pub(super) fn open_side_by_side(
 mod tests {
     use super::*;
     use crate::dict::forward_pack::{encode_forward_pack, KIND_STRING_FWD};
+    use crate::dict::pack_builder::DEFAULT_TARGET_PAGE_BYTES;
     use crate::dict::pack_reader::ForwardPackReader;
     use crate::format::wire_helpers::PackBranchEntry;
     use fluree_db_core::content_kind::DictKind;
@@ -447,7 +470,9 @@ mod tests {
             let names: Vec<(u64, String)> = (first_id..=last_id).map(|i| (i, name(i))).collect();
             let entries: Vec<(u64, &[u8])> =
                 names.iter().map(|(i, n)| (*i, n.as_bytes())).collect();
-            let bytes = encode_forward_pack(&entries, KIND_STRING_FWD, 0, 512 * 1024).unwrap();
+            let bytes =
+                encode_forward_pack(&entries, KIND_STRING_FWD, 0, DEFAULT_TARGET_PAGE_BYTES)
+                    .unwrap();
             len = bytes.len() as u64;
             let kind = ContentKind::DictBlob {
                 dict: DictKind::StringForward,
@@ -486,12 +511,12 @@ mod tests {
         let asked: Vec<u64> = (0..PACKS).map(|p| p * NAMES + 31 * (p + 1)).collect();
         let began = Instant::now();
         ForwardPackReader::fetch_ahead(asked.iter().map(|&id| (&reader, id)));
-        // The header, the directory, where the value is, and the value.
+        // The header, the directory, and the page.
         assert!(began.elapsed() < WAITED * 12, "{:?}", began.elapsed());
         let read = store.bytes.load(Ordering::Relaxed);
         assert!(read < PACKS * len / 4, "{read} of {}", PACKS * len);
         let reads = store.reads.load(Ordering::Relaxed);
-        assert!(reads <= 4 * PACKS as usize, "{reads} reads");
+        assert!(reads <= 3 * PACKS as usize, "{reads} reads");
         for &id in &asked {
             let read = reader.forward_lookup_str(id).unwrap();
             assert_eq!(read.as_deref(), Some(&*name(id)));
@@ -520,6 +545,22 @@ mod tests {
         (0..NAMES).step_by(17).for_each(read);
         assert_eq!(store.reads.load(Ordering::Relaxed), reads);
         assert_eq!(store.whole.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pack_brought_here_is_read_from_here() {
+        let (store, reader, _) = stored(1).await;
+        reader.forward_lookup_str(100).unwrap();
+        for cid in reader.cids() {
+            store.prefetch(cid).await.unwrap();
+        }
+        reader.settle();
+        let reads = store.reads.load(Ordering::Relaxed);
+        for id in (0..NAMES).step_by(997) {
+            let read = reader.forward_lookup_str(id).unwrap();
+            assert_eq!(read.as_deref(), Some(&*name(id)));
+        }
+        assert_eq!(store.reads.load(Ordering::Relaxed), reads);
     }
 
     #[tokio::test(flavor = "multi_thread")]

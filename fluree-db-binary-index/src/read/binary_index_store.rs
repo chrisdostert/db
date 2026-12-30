@@ -4250,6 +4250,62 @@ impl BinaryIndexStore {
         warmed
     }
 
+    /// Bring what queries read of this index to this machine, `at_once` files
+    /// at a time: the names, the full-text postings, then the facts, so that
+    /// no query waits for storage. What is here already is not fetched again,
+    /// so after a new index only what it replaced is. It stops at three
+    /// quarters of what the store's local tier keeps; the rest is read from
+    /// storage as it is asked for. How many bytes of them are here.
+    pub async fn bring_here(&self, at_once: usize) -> u64 {
+        use futures::stream::StreamExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let Some(cs) = self.cas.as_ref() else {
+            return 0;
+        };
+        let most = cs.local_budget() / 4 * 3;
+        let subjects = self.dicts.subject_forward_packs.values();
+        let names = || std::iter::once(&self.dicts.string_forward_packs).chain(subjects.clone());
+        let arenas = self
+            .graph_indexes
+            .values()
+            .flat_map(|g| g.fulltext.values());
+        let postings = arenas.flat_map(|arena| arena.segments().iter().map(|(cid, _)| cid));
+        let pooled = self.pool.iter().flat_map(|pool| pool.orders.values());
+        let orders = self.graph_indexes.values().flat_map(|g| g.orders.values());
+        let facts = orders
+            .chain(pooled)
+            .flat_map(|branch| branch.leaves.iter().map(|leaf| &leaf.leaf_cid));
+        let mut seen = std::collections::HashSet::new();
+        let wanted: Vec<ContentId> = names()
+            .flat_map(crate::dict::pack_reader::ForwardPackReader::cids)
+            .chain(postings)
+            .chain(facts)
+            .filter(|cid| seen.insert(*cid))
+            .cloned()
+            .collect();
+        let here = AtomicU64::new(0);
+        futures::stream::iter(wanted)
+            .for_each_concurrent(at_once, |cid| {
+                let here = &here;
+                async move {
+                    if here.load(Ordering::Relaxed) >= most {
+                        return;
+                    }
+                    if let Err(error) = cs.prefetch(&cid).await {
+                        tracing::debug!(%cid, %error, "not brought here");
+                    }
+                    if let Ok(Some(bytes)) = cs.get_local(&cid) {
+                        here.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            })
+            .await;
+        for packs in names() {
+            packs.settle();
+        }
+        here.into_inner()
+    }
+
     /// Create a `BinaryGraphView` for a specific graph (no novelty).
     pub fn graph(self: &Arc<Self>, g_id: GraphId) -> BinaryGraphView {
         BinaryGraphView::new(Arc::clone(self), g_id)

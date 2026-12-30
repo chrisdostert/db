@@ -268,7 +268,7 @@ thread_local! {
 
 /// `zstd::bulk::compress(raw, level)` on this thread's reused context; the
 /// output is byte-identical.
-fn compress(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
+pub(super) fn compress(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
     COMPRESS.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.as_ref().is_none_or(|(l, _)| *l != level) {
@@ -281,7 +281,11 @@ fn compress(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
 
 /// Decompress `src`, which must decode to exactly `len` bytes, and hand the
 /// bytes to `f`.
-fn with_decompressed<R>(src: &[u8], len: usize, f: impl FnOnce(&[u8]) -> R) -> io::Result<R> {
+pub(super) fn with_decompressed<R>(
+    src: &[u8],
+    len: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> io::Result<R> {
     let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     DECOMPRESS.with(|cell| {
         let mut slot = cell.borrow_mut();

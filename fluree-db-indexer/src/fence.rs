@@ -388,6 +388,10 @@ impl fluree_db_core::ContentStore for GatedStore<'_> {
         self.inner.prefetch(id).await
     }
 
+    fn local_budget(&self) -> u64 {
+        self.inner.local_budget()
+    }
+
     fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
         self.inner.keep_local(id, bytes);
     }
