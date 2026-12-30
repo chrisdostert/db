@@ -464,31 +464,24 @@ impl Transaction {
                         head_t: guard.state().t(),
                     }));
                 }
-                let stage = match prestaged.take() {
-                    Some(stage) if unchanged => {
-                        handle.note_write_path(WritePath::Direct);
-                        stage
+                let settled = match prestaged.take() {
+                    Some(stage) => Fluree::settle_stage(&guard, stage, base_t, base_head.as_ref())?,
+                    None => None,
+                };
+                let stage = match settled {
+                    Some(stage) => stage,
+                    None => {
+                        handle.note_write_path(WritePath::Restaged);
+                        let state = guard.clone_state();
+                        // The policy the ledger has now: a commit since the
+                        // transaction began may have changed it.
+                        context.policy =
+                            transact_policy(&fluree, &state, &context.governance).await?;
+                        stage_all(&fluree, state, &operations, &context, None)
+                            .await?
+                            .finish()
+                            .await?
                     }
-                    prestaged => match prestaged.and_then(|stage| {
-                        Fluree::rebase_stage(&guard, stage, base_t, base_head.as_ref())
-                    }) {
-                        Some(stage) => {
-                            handle.note_write_path(WritePath::Rebased);
-                            stage
-                        }
-                        None => {
-                            handle.note_write_path(WritePath::Restaged);
-                            let state = guard.clone_state();
-                            // The policy the ledger has now: a commit since the
-                            // transaction began may have changed it.
-                            context.policy =
-                                transact_policy(&fluree, &state, &context.governance).await?;
-                            stage_all(&fluree, state, &operations, &context, None)
-                                .await?
-                                .finish()
-                                .await?
-                        }
-                    },
                 };
                 match fluree
                     .commit_and_finalize(

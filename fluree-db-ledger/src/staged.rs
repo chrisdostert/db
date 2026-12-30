@@ -269,6 +269,26 @@ impl StagedLedger {
         })
     }
 
+    /// The staged changes over `base`, a later state of the ledger they were
+    /// staged on that holds the same commits: an index was installed since.
+    /// `None` when they drop graphs, which staging applied to the base itself.
+    pub fn over(self, base: LedgerState) -> Result<Option<Self>, LedgerError> {
+        if !self.graph_drops.is_empty() {
+            return Ok(None);
+        }
+        let graphs: HashMap<Sid, GraphId> = self
+            .staged_flakes_by_graph()
+            .filter_map(|(g_id, flake)| Some((flake.g.clone()?, g_id)))
+            .collect();
+        let system_txn_meta = self.system_txn_meta.clone();
+        let (_, flakes) = self.into_parts();
+        let over = Self::new(base, flakes, &graphs)?;
+        Ok(Some(Self {
+            system_txn_meta,
+            ..over
+        }))
+    }
+
     /// Record `entry` on the commit built from this view, once.
     pub fn push_system_txn_meta(&mut self, entry: fluree_db_core::TxnMetaEntry) {
         if !self.system_txn_meta.contains(&entry) {

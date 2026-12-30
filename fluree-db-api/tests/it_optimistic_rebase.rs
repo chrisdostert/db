@@ -5,10 +5,17 @@
 //! Under steady contention the ledger has always moved by the time a stage
 //! reaches the lock, so without the re-base every write staged twice and
 //! the lock hold was the whole request. With it, the hold is the commit.
+//!
+//! An index installed in between is kept: the commit is over the state the
+//! ledger has, not the one the write was staged on.
 
 #![cfg(all(feature = "native", unix))]
 
-use fluree_db_api::{Fluree, FlureeBuilder, GraphDb, LedgerHandle};
+mod support;
+
+use fluree_db_api::{
+    CommitOpts, Fluree, FlureeBuilder, GraphDb, LedgerHandle, TransactionOptions, TxnOperation,
+};
 use fluree_db_core::{range_with_overlay, FlakeValue, IndexType, RangeMatch, RangeTest};
 
 const LEDGER: &str = "it/optimistic-rebase:main";
@@ -794,5 +801,100 @@ async fn a_delete_behind_a_new_annotation_is_restaged_to_cascade_it() {
             "deleting the base edge must retract its attachment bundle: {flakes:?}"
         );
     }
+    fluree.disconnect().await;
+}
+
+/// Index `ledger` up to its head and wait until `handle` reads from it.
+async fn index(fluree: &Fluree, handle: &LedgerHandle) {
+    let t = handle.snapshot().await.t;
+    support::rebuild_and_publish_index(fluree, LEDGER).await;
+    support::wait_for_index_application(fluree, LEDGER, t).await;
+    assert_eq!(handle.snapshot().await.snapshot.t, t);
+}
+
+/// The index `handle` reads from, by `t`, and how many commits are held
+/// beside it.
+async fn installed(handle: &LedgerHandle) -> (i64, i64) {
+    let view = handle.snapshot().await;
+    (view.snapshot.t, view.t - view.snapshot.t)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_keeps_the_index_installed_while_it_staged() {
+    let (_dir, fluree, handle) = open().await;
+    update(&fluree, &handle, "INSERT DATA { ex:seed ex:p 1 }").await;
+
+    let (parked, release) = handle.gate_next_optimistic_stage_for_test();
+    let behind = spawn_update(
+        &fluree,
+        &handle,
+        "DELETE { ?s ex:p ?o } INSERT { ?s ex:p 2 . GRAPH ex:g { ?s ex:q 3 } } WHERE { ?s ex:p ?o }",
+    );
+    parked.await.expect("the write parks after staging");
+    index(&fluree, &handle).await;
+    release.send(true).unwrap();
+    behind.await.expect("task");
+
+    assert_eq!(installed(&handle).await, (1, 1), "the index is kept");
+    let stats = handle.write_path_stats();
+    assert_eq!(
+        (stats.direct, stats.rebased, stats.restaged),
+        (2, 0, 0),
+        "nothing was committed in between: {stats:?}"
+    );
+    for (left, sparql) in [
+        (0, "SELECT ?s WHERE { ?s ex:p 1 }"),
+        (1, "SELECT ?s WHERE { ?s ex:p 2 }"),
+    ] {
+        assert_eq!(count(&fluree, &handle, sparql).await, left, "{sparql}");
+    }
+    let view = handle.snapshot().await;
+    assert_eq!(
+        view.novelty
+            .iter_flakes(IndexType::Spot)
+            .filter(|f| f.o == FlakeValue::Long(3) && f.g.is_some())
+            .count(),
+        1,
+        "what it wrote to a named graph is there still"
+    );
+    fluree.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_keeps_the_index_installed_while_it_was_open() {
+    let (_dir, fluree, handle) = open().await;
+    update(&fluree, &handle, "INSERT DATA { ex:seed ex:p 1 }").await;
+
+    // One that is only written, and one that is read too, which a commit in
+    // between would refuse: an index is none.
+    for (n, read) in [(2, false), (3, true)] {
+        let mut txn = fluree
+            .begin_transaction(LEDGER, TransactionOptions::default())
+            .await
+            .expect("begin");
+        let write = format!(
+            "{PREFIX}DELETE {{ ?s ex:p ?o }} INSERT {{ ?s ex:p {n} . ex:new{n} ex:p2 {n} }} WHERE {{ ?s ex:p ?o }}"
+        );
+        txn.stage(TxnOperation::SparqlUpdate(write, None))
+            .await
+            .expect("stage");
+        if read {
+            txn.db().await.expect("read");
+        }
+        index(&fluree, &handle).await;
+        txn.commit(CommitOpts::default()).await.expect("commit");
+
+        assert_eq!(installed(&handle).await, (n - 1, 1), "the index is kept");
+        assert_eq!(
+            count(&fluree, &handle, "SELECT ?o WHERE { ?s ex:p ?o }").await,
+            1
+        );
+        assert_eq!(
+            count(&fluree, &handle, "SELECT ?s WHERE { ?s ex:p2 ?o }").await,
+            n as usize - 1
+        );
+    }
+    let stats = handle.write_path_stats();
+    assert_eq!((stats.rebased, stats.restaged), (0, 0), "{stats:?}");
     fluree.disconnect().await;
 }

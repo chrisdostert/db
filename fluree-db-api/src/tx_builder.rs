@@ -1741,6 +1741,39 @@ impl Fluree {
         Ok((receipt, indexing))
     }
 
+    /// A stage computed against `(base_t, base_head)`, over the state the
+    /// guard now holds, noting how; `None` says to stage again under the lock.
+    ///
+    /// The commit installs the state its stage is over, so that is always the
+    /// guard's: as it was, with an index installed since, or with the commits
+    /// that landed in between ([`Self::rebase_stage`]).
+    pub(crate) fn settle_stage(
+        guard: &LedgerWriteGuard,
+        stage: StageResult,
+        base_t: i64,
+        base_head: Option<&ContentId>,
+    ) -> Result<Option<StageResult>> {
+        let current = guard.state();
+        if current.t() != base_t || current.head_commit_id.as_ref() != base_head {
+            let rebased = Self::rebase_stage(guard, stage, base_t, base_head);
+            if rebased.is_some() {
+                guard.ledger().note_write_path(WritePath::Rebased);
+            }
+            return Ok(rebased);
+        }
+        let stage = if stage.view.base().installed_index() == current.installed_index() {
+            stage
+        } else {
+            let StageResult { view, .. } = stage;
+            let Some(view) = view.over(guard.clone_state())? else {
+                return Ok(None);
+            };
+            StageResult { view, ..stage }
+        };
+        guard.ledger().note_write_path(WritePath::Direct);
+        Ok(Some(stage))
+    }
+
     /// Re-base a stage computed against `(base_t, base_head)` onto the state
     /// the guard now holds, if the commits in between touched nothing the
     /// stage read or wrote.
@@ -1758,7 +1791,7 @@ impl Fluree {
     /// On a pass the flakes are restamped to the new `t` and layered over a
     /// clone of the locked state; on a fail the stage is dropped and `None`
     /// says to stage again under the lock.
-    pub(crate) fn rebase_stage(
+    fn rebase_stage(
         guard: &LedgerWriteGuard,
         stage: StageResult,
         base_t: i64,
@@ -2218,20 +2251,13 @@ impl Fluree {
                         lock_wait_us = lock_started.elapsed().as_micros() as u64,
                         "staged"
                     );
-                    let unchanged = write_guard.state().t() == base_t
-                        && write_guard.state().head_commit_id.as_ref() == base_head_id.as_ref();
-                    if unchanged {
-                        ledger.note_write_path(WritePath::Direct);
-                        tracing::debug!(target: "fluree::write_path", ledger = %ledger.id(), base_t, "direct");
-                        (write_guard, stage_result, txn_type, commit_opts)
-                    } else if let Some(rebased) = Self::rebase_stage(
+                    if let Some(settled) = Self::settle_stage(
                         &write_guard,
                         stage_result,
                         base_t,
                         base_head_id.as_ref(),
-                    ) {
-                        ledger.note_write_path(WritePath::Rebased);
-                        (write_guard, rebased, txn_type, commit_opts)
+                    )? {
+                        (write_guard, settled, txn_type, commit_opts)
                     } else {
                         ledger.note_write_path(WritePath::Restaged);
                         let (stage_result, txn_type, commit_opts) = self
