@@ -1754,7 +1754,7 @@ impl BinaryIndexStore {
         let Some(bytes) = cs.get_local(leaf_cid).map_err(storage_io_error)? else {
             return Ok(None);
         };
-        if bytes.held_by_store() {
+        if matches!(bytes, ContentBytes::Shared(_)) || bytes.is_kept() {
             return Ok(Some(bytes));
         }
         Ok(Some(match &self.leaflet_cache {
@@ -1807,11 +1807,11 @@ impl BinaryIndexStore {
     /// Fetch a remote leaf whole and keep it in the cache, so later opens
     /// neither fetch nor range-read it. Whatever backs the fetched bytes,
     /// the store does not serve them locally, so the cache is what holds
-    /// them.
+    /// them; all but a mapping the store's disk cache has just kept.
     fn fetch_whole_leaf(&self, leaf_cid: &ContentId, leaf_id: u128) -> io::Result<ContentBytes> {
         let bytes = self.get_leaf_bytes_sync(leaf_cid)?;
         Ok(match &self.leaflet_cache {
-            _ if bytes.held_by_store() => bytes,
+            _ if bytes.is_kept() => bytes,
             Some(cache) => cache.get_or_insert_leaf_bytes(leaf_id, bytes),
             None => bytes,
         })

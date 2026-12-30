@@ -64,17 +64,13 @@ impl ContentBytes {
         }
     }
 
-    /// Whether the store these came from holds them for every reader, so that
-    /// a cache of them would only hold them twice.
-    pub fn held_by_store(&self) -> bool {
-        match self {
-            ContentBytes::Owned(_) => false,
-            ContentBytes::Shared(_) => true,
-            #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Mapped(_) => false,
-            #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Kept(_) => true,
-        }
+    /// Whether these are a mapping their store keeps ([`Self::Kept`]), which a
+    /// cache must not hold too.
+    pub fn is_kept(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return false;
+        #[cfg(not(target_arch = "wasm32"))]
+        return matches!(self, ContentBytes::Kept(_));
     }
 
     /// Whether two handles share one backing allocation or mapping.
