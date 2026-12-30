@@ -164,10 +164,6 @@ pub async fn build_index_for_record(
     .await
 }
 
-/// How often an incremental build that failed on its way runs before the
-/// ledger is rebuilt in full instead.
-const INCREMENTAL_ATTEMPTS: u32 = 3;
-
 /// Same as [`build_index_for_record`], but wraps `content_store` in a
 /// [`crate::fuel::MeteredContentStore`] for the duration of the build and
 /// charges fuel against `tracker`. Pass a fuel-enabled, no-limit tracker
@@ -213,6 +209,7 @@ pub async fn build_index_for_record_with_tracker(
             .as_ref()
             .and_then(|ctx| ctx.operation.as_deref()),
     );
+    let storage = &metered;
     async move {
         let commit_gap = record.commit_t - record.index_t;
 
@@ -279,41 +276,30 @@ pub async fn build_index_for_record_with_tracker(
                 "attempting incremental index"
             );
 
-            let mut attempt = 1;
-            loop {
-                match incremental_index(
-                    content_store.clone(),
-                    tracker.clone(),
-                    ledger_id,
-                    record,
-                    config.clone(),
-                )
-                .await
-                {
-                    Ok(mut result) => {
-                        result.fuel = tally_fuel(&tracker);
-                        return Ok(result);
-                    }
-                    // A full rebuild resolves the same commit and fails the same way.
-                    Err(e) if !e.is_retryable() => return Err(e),
-                    // A rebuild costs what the ledger holds, the window only
-                    // what it adds: one that failed on its way (a read that
-                    // broke off) runs again before the ledger is rebuilt.
-                    Err(e)
-                        if attempt < INCREMENTAL_ATTEMPTS
-                            && !matches!(e, IndexerError::IncrementalAbort(_)) =>
-                    {
-                        tracing::warn!(attempt, error = %e, "incremental indexing failed; running it again");
-                        tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
-                        attempt += 1;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "incremental indexing failed, falling back to full rebuild"
-                        );
-                        break;
-                    }
+            match incremental_index(
+                content_store.clone(),
+                tracker.clone(),
+                ledger_id,
+                record,
+                config.clone(),
+            )
+            .await
+            {
+                Ok(mut result) => {
+                    result.fuel = tally_fuel(&tracker);
+                    return Ok(result);
+                }
+                // A full rebuild resolves the same commit and fails the same way.
+                Err(e) if !e.is_retryable() => return Err(e),
+                // Nothing is wrong with the index: whoever asked for the
+                // build runs it again. A rebuild reads far more of the same
+                // storage, as much as the ledger holds.
+                Err(e) if storage.storage_failed() => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "incremental indexing failed, falling back to full rebuild"
+                    );
                 }
             }
         } else if config.incremental_enabled && current_format && record.index_t > 0 {

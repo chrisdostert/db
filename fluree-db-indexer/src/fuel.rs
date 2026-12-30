@@ -31,11 +31,12 @@
 //! [`crate::IndexerError::FuelExceeded`] for type safety.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use fluree_db_binary_index::read::written::WrittenObjects;
-use fluree_db_core::error::Result as StorageResult;
+use fluree_db_core::error::{Error, Result as StorageResult};
 use fluree_db_core::tracking::{schedule::INDEX_CAS_WRITE_MICRO_FUEL, Tracker};
 use fluree_db_core::{ContentId, ContentKind, ContentStore};
 
@@ -91,6 +92,8 @@ pub struct MeteredContentStore {
     /// What the build wrote that an install reads, when a query server in
     /// this process will install it ([`crate::IndexHandoff`]).
     written: Option<std::sync::Mutex<WrittenObjects>>,
+    /// Whether storage failed to answer since the store was made.
+    failed: AtomicBool,
 }
 
 impl MeteredContentStore {
@@ -99,7 +102,21 @@ impl MeteredContentStore {
             inner,
             tracker,
             written: None,
+            failed: AtomicBool::new(false),
         }
+    }
+
+    /// Whether storage failed to answer something the build asked of it. An
+    /// object it says it does not hold is an answer.
+    pub fn storage_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn answered<T>(&self, answer: StorageResult<T>) -> StorageResult<T> {
+        if matches!(&answer, Err(e) if !matches!(e, Error::NotFound(_))) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        answer
     }
 
     /// [`Self::new`], also keeping what an install of the build reads.
@@ -157,19 +174,19 @@ impl fmt::Debug for MeteredContentStore {
 #[async_trait]
 impl ContentStore for MeteredContentStore {
     async fn has(&self, id: &ContentId) -> StorageResult<bool> {
-        self.inner.has(id).await
+        self.answered(self.inner.has(id).await)
     }
 
     async fn sync(&self) -> StorageResult<()> {
-        self.inner.sync().await
+        self.answered(self.inner.sync().await)
     }
 
     async fn get(&self, id: &ContentId) -> StorageResult<fluree_db_core::ContentBytes> {
-        self.inner.get(id).await
+        self.answered(self.inner.get(id).await)
     }
 
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> StorageResult<ContentId> {
-        let cid = self.inner.put(kind, bytes).await?;
+        let cid = self.answered(self.inner.put(kind, bytes).await)?;
         self.record(Some(kind), &cid, bytes);
         // Tracker is no-limit by design; FuelExceededError → core::Error via
         // the trait's existing From impl preserves the trait contract.
@@ -178,7 +195,7 @@ impl ContentStore for MeteredContentStore {
     }
 
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> StorageResult<()> {
-        self.inner.put_with_id(id, bytes).await?;
+        self.answered(self.inner.put_with_id(id, bytes).await)?;
         self.record(id.content_kind(), id, bytes);
         self.tracker.consume_fuel(INDEX_CAS_WRITE_MICRO_FUEL)?;
         Ok(())
@@ -224,7 +241,7 @@ impl ContentStore for MeteredContentStore {
         id: &ContentId,
         range: std::ops::Range<u64>,
     ) -> StorageResult<Vec<u8>> {
-        self.inner.get_range(id, range).await
+        self.answered(self.inner.get_range(id, range).await)
     }
 }
 

@@ -307,9 +307,9 @@ async fn incremental_build_resolves_a_namespace_published_later_in_its_window() 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
 }
 
-/// An incremental build whose read breaks off runs again, whichever read it
-/// is; the ledger is not rebuilt for it. The first commit is gone here, so no
-/// rebuild can succeed. The window types one thing anew and links it to
+/// An incremental build whose read breaks off, whichever read it is, says so
+/// and succeeds when run again; the ledger is not rebuilt for it. The first
+/// commit is gone here, so a rebuild would fail for that. The window types one thing anew and links it to
 /// another, so the build reads what the base says of both.
 #[tokio::test]
 async fn a_read_that_breaks_off_does_not_rebuild_the_ledger() {
@@ -379,13 +379,19 @@ async fn a_read_that_breaks_off_does_not_rebuild_the_ledger() {
     // puts the build off.
     for nth in 1.. {
         let breaks_once = Arc::new(FailsReading::new(cs.clone(), None, nth..nth + 1));
-        let built = fluree_db_indexer::build_index_for_record(
-            breaks_once.clone(),
-            &record,
-            config(&staging),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("read {nth} is not made again: {e}"));
+        let build = || {
+            let store = breaks_once.clone();
+            fluree_db_indexer::build_index_for_record(store, &record, config(&staging))
+        };
+        let built = match build().await {
+            // A read the build can do without.
+            Ok(built) => built,
+            Err(e) => {
+                assert!(e.is_retryable(), "read {nth}: {e:?}");
+                assert!(e.to_string().contains("injected"), "read {nth}: {e}");
+                build().await.expect("the same build, run again")
+            }
+        };
         assert_eq!(built.index_t, 2);
         if breaks_once.reads.load(Relaxed) <= nth {
             assert!(nth > 5, "the build reads its base: {nth} reads");
