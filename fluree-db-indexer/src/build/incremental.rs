@@ -2911,12 +2911,9 @@ pub(crate) async fn index_novelty(
                             // re-attribute re-typed subjects. Without it, base entries
                             // resolve to sid64==0 and get dropped, publishing novelty-only
                             // (wrong) class-property stats — which the rdf:type-star COUNT
-                            // fold then serves verbatim at HEAD. Abort to a full rebuild
-                            // (which loads its own data and recomputes class stats exactly),
-                            // mirroring the spatial-snapshot and re-type-workload gates above.
-                            return Err(IndexerError::IncrementalAbort(format!(
-                                "V6 store load for class attribution failed: {e}; \
-                                 falling back to full rebuild for correct class stats"
+                            // fold then serves verbatim at HEAD. The build fails instead.
+                            return Err(IndexerError::StorageRead(format!(
+                                "V6 store load for class attribution failed: {e}"
                             )));
                         }
                     }
@@ -3069,11 +3066,10 @@ pub(crate) async fn index_novelty(
                                 // Loads the base class membership that all re-attribution
                                 // (datatype/lang AND ref-class) is computed against. A
                                 // failure here makes every downstream class delta unsound,
-                                // so abort to a full rebuild rather than warn-and-continue.
-                                return Err(IndexerError::IncrementalAbort(format!(
+                                // so the build fails rather than warn-and-continue.
+                                return Err(IndexerError::StorageRead(format!(
                                     "Phase 3b base PSOT class lookup failed for graph \
-                                     {scan_g_id}: {e} (deferring class-stat recompute to \
-                                     full rebuild)"
+                                     {scan_g_id}: {e}"
                                 )));
                             }
                         }
@@ -3384,13 +3380,10 @@ pub(crate) async fn index_novelty(
                                     // class-stat folds current-state-exact. A
                                     // warn-and-continue here would silently leave
                                     // re-typed subjects with stale per-(class,
-                                    // property) stats, so abort to a full rebuild
-                                    // (which recomputes class stats from the SPOT
-                                    // pass). Caught in lib.rs and routed to rebuild.
-                                    return Err(IndexerError::IncrementalAbort(format!(
+                                    // property) stats, so the build fails.
+                                    return Err(IndexerError::StorageRead(format!(
                                         "Phase 3b base subject-property scan failed \
-                                             for graph {g_id}: {e} (deferring class-stat \
-                                             recompute to full rebuild)"
+                                             for graph {g_id}: {e}"
                                     )));
                                 }
                             };
@@ -3579,13 +3572,11 @@ pub(crate) async fn index_novelty(
                                 }
                                 Err(e) => {
                                     // Case B inbound edges of re-typed objects. A miss here
-                                    // would silently leave stale ref-class edge stats; abort
-                                    // to a full rebuild for consistency with the other base
-                                    // re-attribution scans (the rebuild recomputes ref_classes
-                                    // exactly). Cheap insurance for the #1270 fold to come.
-                                    return Err(IndexerError::IncrementalAbort(format!(
+                                    // would silently leave stale ref-class edge stats, so the
+                                    // build fails.
+                                    return Err(IndexerError::StorageRead(format!(
                                         "Phase 3b inbound ref scan failed for graph {g_id}: \
-                                         {e} (deferring class-stat recompute to full rebuild)"
+                                         {e}"
                                     )));
                                 }
                             }
@@ -3625,8 +3616,8 @@ pub(crate) async fn index_novelty(
                                 std::collections::HashMap::new()
                             } else {
                                 // Resolves classes for stable ref-edge endpoints. A failure
-                                // would mis-attribute (or drop) ref-class edges; abort to a
-                                // full rebuild rather than `unwrap_or_default()` (which would
+                                // would mis-attribute (or drop) ref-class edges; the build
+                                // fails rather than `unwrap_or_default()` (which would
                                 // silently treat every endpoint as class-less).
                                 match par_batched_lookup(&external_sids, |part| {
                                     fluree_db_binary_index::batched_lookup_predicate_refs(
@@ -3640,10 +3631,9 @@ pub(crate) async fn index_novelty(
                                 }) {
                                     Ok(m) => m,
                                     Err(e) => {
-                                        return Err(IndexerError::IncrementalAbort(format!(
+                                        return Err(IndexerError::StorageRead(format!(
                                             "Phase 3b external ref-endpoint class lookup failed \
-                                             for graph {g_id}: {e} (deferring class-stat \
-                                             recompute to full rebuild)"
+                                             for graph {g_id}: {e}"
                                         )));
                                     }
                                 }
@@ -3784,11 +3774,10 @@ pub(crate) async fn index_novelty(
                         .collect();
                     base_class_sid_lookups.fetch_add(parts.len(), Ordering::Relaxed);
                     // A failed read would drop the class from the published
-                    // stats; recompute them in a full rebuild instead.
+                    // stats, so the build fails.
                     let sid64s = store.find_subject_ids_by_parts(&parts).map_err(|e| {
-                        IndexerError::IncrementalAbort(format!(
-                            "Phase 3b base class Sid lookup failed: {e} (deferring \
-                             class-stat recompute to full rebuild)"
+                        IndexerError::StorageRead(format!(
+                            "Phase 3b base class Sid lookup failed: {e}"
                         ))
                     })?;
                     for ((g_id, entry), sid64) in entries.into_iter().zip(sid64s) {
@@ -6023,7 +6012,7 @@ async fn read_pooled_graph_logs(
         BinaryIndexStore::load_from_root_v6(content_store.clone(), base_root, None)
             .await
             .map_err(|e| {
-                IndexerError::IncrementalAbort(format!("pooled graph promotion: store load: {e}"))
+                IndexerError::StorageRead(format!("pooled graph promotion: store load: {e}"))
             })?,
     );
     // Sidecars hold every graph of their leaf; decode each once.

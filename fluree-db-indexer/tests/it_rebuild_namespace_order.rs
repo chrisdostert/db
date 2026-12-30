@@ -8,6 +8,7 @@
 //! and is otherwise an error rather than an empty prefix.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -162,34 +163,53 @@ async fn rebuild_takes_a_namespace_no_commit_publishes_from_the_previous_root() 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
 }
 
-/// So many reads of one blob fail with a storage error; everything else passes through.
+/// Some reads fail with a storage error; everything else passes through.
 #[derive(Debug)]
-struct FailsReading(Arc<dyn ContentStore>, ContentId, AtomicUsize);
+struct FailsReading {
+    store: Arc<dyn ContentStore>,
+    /// The one blob whose reads count, or any.
+    of: Option<ContentId>,
+    /// Which of those reads fail, counted from the first.
+    failing: Range<usize>,
+    reads: AtomicUsize,
+}
+
+impl FailsReading {
+    fn new(store: Arc<dyn ContentStore>, of: Option<ContentId>, failing: Range<usize>) -> Self {
+        let reads = AtomicUsize::new(0);
+        Self {
+            store,
+            of,
+            failing,
+            reads,
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl ContentStore for FailsReading {
     async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
-        self.0.has(id).await
+        self.store.has(id).await
     }
 
     async fn get(&self, id: &ContentId) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
-        let left = |n: usize| n.checked_sub(1);
-        if *id == self.1 && self.2.fetch_update(Relaxed, Relaxed, left).is_ok() {
+        let counts = self.of.as_ref().is_none_or(|of| of == id);
+        if counts && self.failing.contains(&self.reads.fetch_add(1, Relaxed)) {
             return Err(fluree_db_core::Error::storage("injected read failure"));
         }
-        self.0.get(id).await
+        self.store.get(id).await
     }
 
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
-        self.0.put(kind, bytes).await
+        self.store.put(kind, bytes).await
     }
 
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
-        self.0.put_with_id(id, bytes).await
+        self.store.put_with_id(id, bytes).await
     }
 
     async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
-        self.0.release(id).await
+        self.store.release(id).await
     }
 }
 
@@ -222,10 +242,10 @@ async fn rebuild_retries_when_the_previous_root_cannot_be_read() {
     let mut record = record_at(&unpublished, 1);
     record.index_head_id = Some(prev.root_id.clone());
     record.index_t = 1;
-    let failing = Arc::new(FailsReading(
+    let failing = Arc::new(FailsReading::new(
         Arc::new(store) as Arc<dyn ContentStore>,
-        prev.root_id.clone(),
-        AtomicUsize::new(usize::MAX),
+        Some(prev.root_id.clone()),
+        0..usize::MAX,
     )) as Arc<dyn ContentStore>;
     let err =
         fluree_db_indexer::rebuild_index_from_commits(failing, LEDGER, &record, config(&staging))
@@ -287,35 +307,91 @@ async fn incremental_build_resolves_a_namespace_published_later_in_its_window() 
     assert_name_kept(&predicate_iris(&store, &built.root_id).await);
 }
 
-/// An incremental build whose read breaks off runs again; the ledger is not
-/// rebuilt for it. The first commit is gone here, so no rebuild can succeed.
+/// An incremental build whose read breaks off runs again, whichever read it
+/// is; the ledger is not rebuilt for it. The first commit is gone here, so no
+/// rebuild can succeed. The window types one thing anew and links it to
+/// another, so the build reads what the base says of both.
 #[tokio::test]
 async fn a_read_that_breaks_off_does_not_rebuild_the_ledger() {
+    let link = |s: &str, p: Sid, o: Sid, t| {
+        let id = Sid::new(fluree_vocab::namespaces::JSON_LD, "id");
+        Flake::new(
+            Sid::new(SUBJECTS, s),
+            p,
+            FlakeValue::Ref(o),
+            id,
+            t,
+            true,
+            None,
+        )
+    };
+    let is_a = || Sid::new(fluree_vocab::namespaces::RDF, "type");
+    let knows = || Sid::new(VOCAB, "knows");
+    let (thing, person) = (Sid::new(VOCAB, "Thing"), Sid::new(VOCAB, "Person"));
+    let [one, two] = ["s1", "s2"].map(|s| Sid::new(SUBJECTS, s));
+
     let store = MemoryContentStore::new();
-    let published = [(SUBJECTS, SUBJECTS_NS), (VOCAB, VOCAB_NS)];
-    let c1 = put_commit(&store, 1, None, &published).await;
-    let c2 = put_commit(&store, 2, Some(&c1), &[]).await;
+    let mut first = Commit::new(
+        1,
+        vec![
+            name_flake("s1", "one", 1),
+            name_flake("s2", "two", 1),
+            link("s1", is_a(), thing.clone(), 1),
+            link("s2", is_a(), thing, 1),
+            link("s2", knows(), one, 1),
+        ],
+    );
+    first.namespace_delta = HashMap::from([
+        (SUBJECTS, SUBJECTS_NS.to_string()),
+        (VOCAB, VOCAB_NS.to_string()),
+    ]);
+    let second = vec![link("s1", is_a(), person, 2), link("s1", knows(), two, 2)];
+    let mut ids = Vec::new();
+    for commit in [first, Commit::new(2, second)] {
+        let commit = match ids.last() {
+            Some(parent) => commit.with_parent(ContentId::clone(parent)),
+            None => commit,
+        };
+        let bytes = write_commit(&commit, false, None).expect("write").bytes;
+        let stored = store.put(ContentKind::Commit, &bytes).await;
+        ids.push(stored.expect("store commit"));
+    }
 
     let staging = tempfile::TempDir::new().expect("tempdir");
     let cs = Arc::new(store.clone()) as Arc<dyn ContentStore>;
     let base = fluree_db_indexer::rebuild_index_from_commits(
         cs.clone(),
         LEDGER,
-        &record_at(&c1, 1),
+        &record_at(&ids[0], 1),
         config(&staging),
     )
     .await
     .expect("base index at t=1");
-    store.release(&c1).await.expect("the first commit is gone");
+    store
+        .release(&ids[0])
+        .await
+        .expect("the first commit is gone");
 
-    let mut record = record_at(&c2, 2);
+    let mut record = record_at(&ids[1], 2);
     record.index_head_id = Some(base.root_id);
     record.index_t = 1;
-    let breaks_once = Arc::new(FailsReading(cs, c2, AtomicUsize::new(1)));
-    let built = fluree_db_indexer::build_index_for_record(breaks_once, &record, config(&staging))
+    // The first read, the root's, comes before the build: failing it only
+    // puts the build off.
+    for nth in 1.. {
+        let breaks_once = Arc::new(FailsReading::new(cs.clone(), None, nth..nth + 1));
+        let built = fluree_db_indexer::build_index_for_record(
+            breaks_once.clone(),
+            &record,
+            config(&staging),
+        )
         .await
-        .expect("the window is read again");
-    assert_eq!(built.index_t, 2);
+        .unwrap_or_else(|e| panic!("read {nth} is not made again: {e}"));
+        assert_eq!(built.index_t, 2);
+        if breaks_once.reads.load(Relaxed) <= nth {
+            assert!(nth > 5, "the build reads its base: {nth} reads");
+            break;
+        }
+    }
 }
 
 /// A code that no commit publishes cannot be resolved to an IRI: the build

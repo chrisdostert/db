@@ -72,7 +72,7 @@ impl ClassBase {
         let loaded = tables
             .load(cs, None, &read, &HashMap::new())
             .await
-            .map_err(|e| IndexerError::IncrementalAbort(format!("class store read: {e}")))?;
+            .map_err(|e| IndexerError::StorageRead(format!("class store read: {e}")))?;
         Ok(Self {
             refs: refs.clone(),
             placement,
@@ -104,7 +104,7 @@ impl ClassBase {
             .tables
             .load(cs, None, &[UNION_GRAPH], &HashMap::new())
             .await
-            .map_err(|e| IndexerError::IncrementalAbort(format!("class union read: {e}")))?;
+            .map_err(|e| IndexerError::StorageRead(format!("class union read: {e}")))?;
         self.objects_read += loaded.objects_read;
         Ok(self
             .tables
