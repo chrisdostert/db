@@ -49,6 +49,47 @@ fn sane_limit(v: u64) -> Option<u64> {
     }
 }
 
+/// The memory this process may hold: its container's limit, or the machine's
+/// (Linux). `None` where neither can be read.
+pub fn memory_limit_bytes() -> Option<u64> {
+    cgroup_memory_limit_bytes().or_else(|| {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        Some(kib_of(&meminfo, "MemTotal:")? << 10)
+    })
+}
+
+/// The memory this process holds that the system cannot take back (anonymous
+/// memory: file pages go when there is need), counted as its limit is: its
+/// container's, or its own. `None` off Linux.
+pub fn held_bytes() -> Option<usize> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    if cgroup_memory_limit_bytes().is_some() {
+        let stat = |text: &str, name: &str| {
+            let of = |l: &str| l.strip_prefix(name)?.trim().parse().ok();
+            text.lines().find_map(of)
+        };
+        return match read("/sys/fs/cgroup/memory.stat") {
+            Some(v2) => stat(&v2, "anon "),
+            None => stat(&read("/sys/fs/cgroup/memory/memory.stat")?, "total_rss "),
+        };
+    }
+    let status = read("/proc/self/status")?;
+    usize::try_from(kib_of(&status, "RssAnon:")? << 10).ok()
+}
+
+/// `name`'s value in a `/proc` file that counts in KiB.
+fn kib_of(text: &str, name: &str) -> Option<u64> {
+    let of = |l: &str| {
+        l.strip_prefix(name)?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()
+    };
+    text.lines().find_map(of)
+}
+
 /// Clamp a host total-memory reading (e.g. from `sysinfo`) to the cgroup limit
 /// when one is present. Returns the host value unchanged when unconstrained.
 pub fn effective_memory_limit_bytes(host_total_bytes: u64) -> u64 {
@@ -67,6 +108,15 @@ mod tests {
         for host in [0u64, 1 << 20, 16u64 << 30, 256u64 << 30] {
             assert!(effective_memory_limit_bytes(host) <= host);
         }
+    }
+
+    #[test]
+    fn what_proc_counts_in_kib_is_read() {
+        let status = "Name:\tx\nRssAnon:\t  123 kB\nRssFile:\t 9 kB\n";
+        assert_eq!(kib_of(status, "RssAnon:"), Some(123));
+        assert_eq!(kib_of(status, "RssShmem:"), None);
+        #[cfg(target_os = "linux")]
+        assert!(held_bytes().unwrap() < memory_limit_bytes().unwrap() as usize);
     }
 
     #[test]

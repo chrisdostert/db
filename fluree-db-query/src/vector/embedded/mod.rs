@@ -16,7 +16,7 @@
 pub mod builder;
 pub mod error;
 mod exact;
-mod full;
+mod filed;
 pub mod held;
 pub mod index;
 pub mod stored;

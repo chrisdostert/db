@@ -11,7 +11,7 @@ use hashbrown::HashMap;
 use rayon::prelude::*;
 
 use super::super::DistanceMetric;
-use super::full::Full;
+use super::filed::{Filed, Read};
 
 /// Vectors in a block: what a thread scans at a time, and the most that moves
 /// as the vectors grow.
@@ -34,8 +34,9 @@ pub(crate) struct ExactVectors {
 #[derive(Default)]
 struct Block {
     /// The vectors, end to end; unit vectors when the metric is cosine.
-    full: Full,
-    codes: Vec<i8>,
+    full: Filed<f32>,
+    /// A byte a dimension of each, end to end.
+    codes: Filed<i8>,
     rounded: Vec<Rounded>,
 }
 
@@ -159,11 +160,10 @@ impl ExactVectors {
         self.keys.len()
     }
 
-    /// The memory it needs, about: a byte a dimension, its keys, and the
-    /// last block's vectors in full.
+    /// The memory it holds and the system cannot take back, about: its keys,
+    /// what their codes leave out, and the last block's vectors.
     pub(crate) fn bytes(&self) -> usize {
-        let last = self.len() % BLOCK * 4 * self.dimensions;
-        self.len() * (self.dimensions + 64) + last
+        self.len() * 64 + self.len() % BLOCK * 5 * self.dimensions
     }
 
     /// The vector at `place`.
@@ -196,12 +196,13 @@ impl ExactVectors {
             self.blocks.push(Block::default());
         }
         let block = self.blocks.last_mut().expect("one was pushed");
-        let from = block.codes.len();
-        block.codes.resize(from + self.dimensions, 0);
-        block.rounded.push(round(vector, &mut block.codes[from..]));
+        let mut codes = vec![0; self.dimensions];
+        block.rounded.push(round(vector, &mut codes));
+        block.codes.extend(&codes);
         block.full.extend(vector);
         if block.rounded.len() == BLOCK {
-            block.full.settle();
+            block.full.settle(Read::Apart);
+            block.codes.settle(Read::Whole);
         }
         self.places.insert(key, self.keys.len());
         self.keys.push(key);
@@ -227,7 +228,7 @@ impl ExactVectors {
             let block = &mut self.blocks[place / BLOCK];
             let to = place % BLOCK * d;
             block.full.write(to, &full);
-            block.codes[to..to + d].copy_from_slice(&codes);
+            block.codes.write(to, &codes);
             block.rounded[place % BLOCK] = rounded;
             self.places.insert(self.keys[place], place);
         }

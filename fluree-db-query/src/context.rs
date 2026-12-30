@@ -26,34 +26,6 @@ use fluree_vocab::{geo_names, xsd_names};
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
-/// R3-B: the query memory budget in bytes for the in-memory join-build / aggregate
-/// fold guards, computed ONCE per process. `FLUREE_QUERY_MEMORY_BUDGET_BYTES`
-/// overrides (0 disables the guard); otherwise ~78% of the detected container /
-/// system memory limit, or an 8 GiB absolute fallback if detection fails. On the
-/// 10240 MB query Lambda (its cgroup limit) this is ~8 GiB — aborting typed ~2 GiB
-/// before the hard `Runtime.OutOfMemory`.
-pub fn query_memory_budget_bytes() -> usize {
-    use std::sync::OnceLock;
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        if let Ok(v) = std::env::var("FLUREE_QUERY_MEMORY_BUDGET_BYTES") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                return n; // explicit override; 0 disables the guard
-            }
-        }
-        // 8 GiB on 64-bit; wasm32 usize is 32-bit, and browser wasm memory
-        // tops out at 4 GiB — use 1 GiB there. SEAM(wasm): budgets are usize.
-        #[cfg(not(target_arch = "wasm32"))]
-        const FALLBACK: usize = 8 * 1024 * 1024 * 1024; // 8 GiB
-        #[cfg(target_arch = "wasm32")]
-        const FALLBACK: usize = 1024 * 1024 * 1024; // 1 GiB
-        match detect_container_memory_bytes() {
-            Some(total) => total / 100 * 78,
-            None => FALLBACK,
-        }
-    })
-}
-
 /// [`ExecutionContext::checkpoint`] for code that holds only the query's
 /// cancellation handle, such as a table provider decoding files before its
 /// scan hands on a first batch: a cancellation first, then the memory budget.
@@ -64,22 +36,16 @@ pub fn checkpoint_handle(cancellation: &QueryCancellation) -> Result<(), QueryEr
     check_memory_budget(cancellation)
 }
 
-/// The memory-budget half of a checkpoint: the handle's pinned ceiling when
-/// set, else the process default ([`query_memory_budget_bytes`]); 0 disables it.
+/// The memory half of a checkpoint: more than the query may hold, its own
+/// ceiling's when it has one, else what the process's memory allows it now.
 fn check_memory_budget(cancellation: &QueryCancellation) -> Result<(), QueryError> {
-    let budget = cancellation
-        .memory_limit()
-        .unwrap_or_else(query_memory_budget_bytes);
-    if budget != 0 {
-        let used = cancellation.allocated_bytes();
-        if used > budget {
-            return Err(QueryError::MemoryBudgetExceeded {
-                used_bytes: used,
-                budget_bytes: budget,
-            });
-        }
+    match cancellation.over_memory(0) {
+        Some(budget_bytes) => Err(QueryError::MemoryBudgetExceeded {
+            used_bytes: cancellation.allocated_bytes(),
+            budget_bytes,
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// R3-B: per-binding byte estimate for the approximate memory-budget accounting.
@@ -106,66 +72,6 @@ const _: () = assert!(BINDING_EST_BYTES >= std::mem::size_of::<crate::binding::B
 /// `GROUP_CONCAT`/`Collect` accumulator), the same documented conservatism.
 pub const GROUP_EST_BYTES: usize = 128;
 
-/// F-AUD-3 site C: divisor applied to the process memory budget to derive a
-/// per-query ceiling, read from `FLUREE_QUERY_BUDGET_SHARE_DIV`. Default `1` (and
-/// any unparseable/zero value floors to `1`), which makes the per-query ceiling
-/// equal to the full budget — byte-for-byte today's behavior. Set it to the
-/// deployment's expected max query concurrency (e.g. a Lambda's reserved
-/// concurrency) so N concurrent queries share the budget instead of each
-/// comparing its own counter against the FULL budget (the over-admission V2 §3
-/// describes: two queries each accounting 5 GB both read "under 8 GB" while the
-/// node sits at 10 GB). See [`per_query_memory_ceiling`].
-///
-/// This is the sound, minimal static form. A dynamic divisor equal to the ACTUAL
-/// live concurrency (so a lone query keeps the full budget) needs a process-wide
-/// active-*top-level*-query count — which only the server request boundary
-/// (`fluree-db-server/src/query_control.rs`) can measure without miscounting
-/// nested policy/reasoning/sub-queries that re-enter the engine. Deferred there.
-pub fn query_budget_share_div() -> usize {
-    std::env::var("FLUREE_QUERY_BUDGET_SHARE_DIV")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1)
-}
-
-/// F-AUD-3 site C: the per-query memory ceiling = `full_budget / share_div`, with
-/// `share_div` floored at 1. `share_div == 1` returns the full budget unchanged.
-/// Pure so the division is unit-testable without touching the environment.
-pub fn per_query_memory_ceiling(full_budget: usize, share_div: usize) -> usize {
-    full_budget / share_div.max(1)
-}
-
-/// Best-effort container/system memory limit (cgroup v2 → cgroup v1 →
-/// `/proc/meminfo`). `None` where none is readable (e.g. macOS dev), where the
-/// caller uses the absolute fallback. A cgroup "unlimited" sentinel (non-numeric
-/// `max`, or an absurd v1 value) reads as undetectable so the guard uses the
-/// fallback, not a bogus huge budget.
-fn detect_container_memory_bytes() -> Option<usize> {
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        if let Ok(n) = s.trim().parse::<usize>() {
-            return Some(n); // numeric v2 limit; "max" (unlimited) falls through
-        }
-    }
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-        if let Ok(n) = s.trim().parse::<u64>() {
-            if n < (1u64 << 62) {
-                return Some(usize::try_from(n).unwrap_or(usize::MAX));
-            }
-        }
-    }
-    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
-        for line in s.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let rest = rest.trim().strip_suffix("kB").unwrap_or(rest).trim();
-                if let Ok(kb) = rest.parse::<usize>() {
-                    return Some(kb * 1024);
-                }
-            }
-        }
-    }
-    None
-}
 use std::sync::{Arc, Mutex};
 
 /// Key for the per-query constant→`s_id` memo ([`ConstSidMemo`]).
@@ -1357,8 +1263,7 @@ impl<'a> ExecutionContext<'a> {
     /// maps to [`QueryError::Cancelled`] (408 at the API boundary) while an
     /// engine-detected memory overrun maps to the distinct
     /// [`QueryError::MemoryBudgetExceeded`] (507) — a caller can tell "over memory"
-    /// from "over time". The budget is the handle's pinned ceiling when set, else the
-    /// process default ([`query_memory_budget_bytes`]); 0 disables it.
+    /// from "over time".
     #[inline]
     pub fn checkpoint(&self) -> Result<(), QueryError> {
         self.check_cancelled()?;
@@ -2913,9 +2818,7 @@ impl WellKnownDatatypes {
 mod budget_tests {
     use super::*;
     use crate::binding::Binding;
-    use crate::error::QueryError;
     use crate::var_registry::VarRegistry;
-    use fluree_db_core::{LedgerSnapshot, QueryCancellation};
 
     /// F-AUD-3 site D: the per-binding estimate must never be below the true stack
     /// size of a `Binding` (the 64→88 fix). Deriving it from `size_of` makes the
@@ -2935,62 +2838,6 @@ mod budget_tests {
             88,
             "binding.rs:14-17 documents size_of::<Binding>() == 88"
         );
-    }
-
-    /// F-AUD-3 site C: the ceiling divides the full budget and floors the divisor
-    /// at 1, so `div == 1` (the default) is byte-for-byte the full budget.
-    #[test]
-    fn per_query_ceiling_divides_and_floors() {
-        let full = 8usize << 30; // 8 GiB
-        assert_eq!(
-            per_query_memory_ceiling(full, 1),
-            full,
-            "div=1 → full budget"
-        );
-        assert_eq!(
-            per_query_memory_ceiling(full, 4),
-            2usize << 30,
-            "div=4 → quarter"
-        );
-        assert_eq!(per_query_memory_ceiling(full, 0), full, "div=0 floors to 1");
-    }
-
-    /// F-AUD-3 site C: two concurrent queries pinned to a shared (divided) ceiling
-    /// each trip at their divided budget — neither can consume the full budget the
-    /// way today's undivided per-query counter allows (V2 §3 over-admission).
-    #[test]
-    fn shared_ceiling_trips_each_query_at_its_divided_budget() {
-        let full = 8usize << 30;
-        let ceiling = per_query_memory_ceiling(full, 2); // 4 GiB each
-        assert_eq!(ceiling, 4usize << 30);
-
-        let snapshot = LedgerSnapshot::genesis("test:main");
-        let vars = VarRegistry::new();
-        // Two independent queries, each pinned to the divided ceiling as the runner
-        // attach point does under FLUREE_QUERY_BUDGET_SHARE_DIV=2.
-        for _ in 0..2 {
-            let cancel = QueryCancellation::new();
-            cancel.set_memory_limit(ceiling);
-            let ctx = ExecutionContext::new(&snapshot, &vars).with_cancellation(cancel);
-            // Recording just over the DIVIDED ceiling trips, though it is well under
-            // the full 8 GiB budget an undivided query would compare against.
-            ctx.record_alloc(ceiling + 1);
-            match ctx.checkpoint() {
-                Err(QueryError::MemoryBudgetExceeded {
-                    used_bytes,
-                    budget_bytes,
-                }) => {
-                    assert_eq!(
-                        budget_bytes, ceiling,
-                        "enforced ceiling is the divided budget"
-                    );
-                    assert_eq!(used_bytes, ceiling + 1);
-                }
-                other => {
-                    panic!("expected MemoryBudgetExceeded at the divided ceiling, got {other:?}")
-                }
-            }
-        }
     }
 }
 
@@ -3108,7 +2955,6 @@ mod dataset_scope_tests {
 #[cfg(test)]
 mod term_view_once_tests {
     use super::*;
-    use crate::var_registry::VarRegistry;
     use fluree_db_core::dict_novelty::DictNovelty;
     use fluree_db_core::LedgerSnapshot;
 

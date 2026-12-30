@@ -38,13 +38,9 @@ impl ScanReplay {
             // Allow for the outer Vec's spare capacity as it grows.
             .saturating_add(2 * std::mem::size_of::<Batch>())
             .saturating_add(batch.schema().len() * std::mem::size_of::<Vec<Binding>>());
-        let budget = self
-            .cancellation
-            .memory_limit()
-            .unwrap_or_else(crate::context::query_memory_budget_bytes);
         if self.rows.saturating_add(batch.len()) > MAX_ROWS
             || self.bytes.saturating_add(bytes) > MAX_BYTES
-            || (budget != 0 && self.cancellation.allocated_bytes().saturating_add(bytes) > budget)
+            || self.cancellation.over_memory(bytes).is_some()
         {
             return false;
         }

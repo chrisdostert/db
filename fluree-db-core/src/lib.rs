@@ -64,6 +64,7 @@ pub mod ledger_config;
 pub mod ledger_id;
 pub mod link;
 pub mod list_index;
+pub mod memory;
 pub mod namespace_table;
 pub mod namespaces;
 pub mod nonempty;

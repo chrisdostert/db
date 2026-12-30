@@ -4,6 +4,7 @@
 //! cancellation from any HTTP framework, task runtime, or resource monitor.
 
 use crate::clock::Instant;
+use crate::memory::memory;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -77,26 +78,37 @@ struct QueryCancellationInner {
     /// may be paired with [`QueryCancellation::release`], so this is a high-water of
     /// *live* accounted memory, not a monotonic all-time sum.
     allocated: AtomicUsize,
-    /// Optional per-query memory ceiling in bytes (`NO_MEMORY_LIMIT` = unset). Stored
-    /// as an opaque number — this crate never compares or enforces it; the query
-    /// engine reads it at a checkpoint and decides. Lets an embedder pin a budget onto
-    /// the same handle that carries cancellation.
+    /// Optional per-query memory ceiling in bytes (`NO_MEMORY_LIMIT` = unset), in
+    /// place of what the process's memory allows it ([`crate::memory`]).
     memory_limit: AtomicUsize,
     /// When set, the handle reports [`QueryCancellationReason::Timeout`] once
     /// this instant passes, without anyone having to signal it.
     deadline: Option<Instant>,
     /// A handle whose cancellation this one also reports.
     parent: Option<QueryCancellation>,
+    /// Whether no one waits for the answer: its query is stopped for memory
+    /// before those someone waits for.
+    unawaited: bool,
 }
 
-impl Default for QueryCancellationInner {
-    fn default() -> Self {
+impl Drop for QueryCancellationInner {
+    fn drop(&mut self) {
+        let held = *self.allocated.get_mut();
+        if held > 0 {
+            memory().uncharge(held, held);
+        }
+    }
+}
+
+impl QueryCancellationInner {
+    fn with(deadline: Option<Instant>, parent: Option<QueryCancellation>, unawaited: bool) -> Self {
         Self {
             reason: AtomicU8::new(NOT_CANCELLED),
             allocated: AtomicUsize::new(0),
             memory_limit: AtomicUsize::new(NO_MEMORY_LIMIT),
-            deadline: None,
-            parent: None,
+            deadline,
+            parent,
+            unawaited,
         }
     }
 }
@@ -107,9 +119,9 @@ impl Default for QueryCancellationInner {
 /// A disabled value is a single `None` pointer, so callers that do not opt in pay
 /// only a cheap branch at checkpoints. Timeout and disconnect detection are external
 /// concerns: callers decide when to signal this handle, or give it a deadline at
-/// construction ([`with_deadline`](Self::with_deadline)) that checkpoints compare. The memory counter is pure
-/// mechanism — this crate accumulates and reports bytes but never enforces a budget;
-/// the query engine's checkpoint compares the count against the ceiling.
+/// construction ([`with_deadline`](Self::with_deadline)) that checkpoints compare.
+/// What it counts, the process's memory counts too ([`crate::memory`]); the query
+/// engine's checkpoint asks whether that is more than it may hold.
 #[derive(Debug, Clone, Default)]
 pub struct QueryCancellation {
     inner: Option<Arc<QueryCancellationInner>>,
@@ -125,7 +137,15 @@ impl QueryCancellation {
     /// [`cancel`](Self::cancel) or [`cancel_with`](Self::cancel_with).
     pub fn new() -> Self {
         Self {
-            inner: Some(Arc::new(QueryCancellationInner::default())),
+            inner: Some(Arc::new(QueryCancellationInner::with(None, None, false))),
+        }
+    }
+
+    /// A handle for a query no one waits for: when memory is short it stops
+    /// before those someone does.
+    pub fn unawaited() -> Self {
+        Self {
+            inner: Some(Arc::new(QueryCancellationInner::with(None, None, true))),
         }
     }
 
@@ -133,10 +153,11 @@ impl QueryCancellation {
     /// be cancelled like one from [`new`](Self::new).
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
-            inner: Some(Arc::new(QueryCancellationInner {
-                deadline: Some(deadline),
-                ..QueryCancellationInner::default()
-            })),
+            inner: Some(Arc::new(QueryCancellationInner::with(
+                Some(deadline),
+                None,
+                false,
+            ))),
         }
     }
 
@@ -150,11 +171,11 @@ impl QueryCancellation {
             return Self::disabled();
         }
         Self {
-            inner: Some(Arc::new(QueryCancellationInner {
+            inner: Some(Arc::new(QueryCancellationInner::with(
                 deadline,
-                parent: self.is_enabled().then(|| self.clone()),
-                ..QueryCancellationInner::default()
-            })),
+                self.is_enabled().then(|| self.clone()),
+                self.inner.as_ref().is_some_and(|i| i.unawaited),
+            ))),
         }
     }
 
@@ -215,7 +236,8 @@ impl QueryCancellation {
     #[inline]
     pub fn record_alloc(&self, bytes: usize) {
         if let Some(inner) = &self.inner {
-            inner.allocated.fetch_add(bytes, Ordering::Relaxed);
+            let before = inner.allocated.fetch_add(bytes, Ordering::Relaxed);
+            memory().charge(before, bytes);
         }
     }
 
@@ -231,11 +253,13 @@ impl QueryCancellation {
     #[inline]
     pub fn release(&self, bytes: usize) {
         if let Some(inner) = &self.inner {
-            let _ = inner
+            let less = |cur: usize| Some(cur.saturating_sub(bytes));
+            let before = inner
                 .allocated
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(bytes))
-                });
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
+            if let Ok(before) = before {
+                memory().uncharge(before, bytes);
+            }
         }
     }
 
@@ -248,27 +272,26 @@ impl QueryCancellation {
             .map_or(0, |i| i.allocated.load(Ordering::Relaxed))
     }
 
-    /// Pin an optional per-query memory ceiling (bytes) onto this handle. The query
-    /// engine reads it at a checkpoint; this crate never enforces it. No-op on a
-    /// disabled handle. Mainly for tests / embedders that want an explicit budget
-    /// rather than the engine's container-derived default.
+    /// Pin a memory ceiling (bytes; 0 for none) onto this handle, in place of what
+    /// the process's memory allows it. No-op on a disabled handle. For tests and
+    /// embedders that want an explicit budget.
     pub fn set_memory_limit(&self, bytes: usize) {
         if let Some(inner) = &self.inner {
             inner.memory_limit.store(bytes, Ordering::Relaxed);
         }
     }
 
-    /// The pinned memory ceiling, or `None` when unset (or on a disabled handle), in
-    /// which case the engine applies its own default budget.
+    /// The most the query may hold, if `more` bytes would take it over that:
+    /// its own ceiling when it has one, else what the process's memory allows
+    /// it now ([`crate::memory::Memory::over`]).
     #[inline]
-    pub fn memory_limit(&self) -> Option<usize> {
-        match self
-            .inner
-            .as_ref()
-            .map(|i| i.memory_limit.load(Ordering::Relaxed))
-        {
-            Some(v) if v != NO_MEMORY_LIMIT => Some(v),
-            _ => None,
+    pub fn over_memory(&self, more: usize) -> Option<usize> {
+        let inner = self.inner.as_ref()?;
+        let held = inner.allocated.load(Ordering::Relaxed).saturating_add(more);
+        match inner.memory_limit.load(Ordering::Relaxed) {
+            NO_MEMORY_LIMIT => memory().over(held, !inner.unawaited),
+            0 => None,
+            pinned => (held > pinned).then_some(pinned),
         }
     }
 }
@@ -457,12 +480,15 @@ mod tests {
     }
 
     #[test]
-    fn memory_limit_defaults_unset_and_round_trips() {
+    fn a_pinned_ceiling_is_the_most_a_query_holds() {
         let cancellation = QueryCancellation::new();
-        assert_eq!(cancellation.memory_limit(), None);
-
+        cancellation.record_alloc(4096);
+        assert_eq!(cancellation.over_memory(0), None);
         cancellation.set_memory_limit(4096);
-        assert_eq!(cancellation.memory_limit(), Some(4096));
+        assert_eq!(cancellation.over_memory(0), None);
+        assert_eq!(cancellation.over_memory(1), Some(4096));
+        cancellation.set_memory_limit(0);
+        assert_eq!(cancellation.over_memory(1), None);
     }
 
     #[test]
@@ -474,7 +500,7 @@ mod tests {
 
         // Both are no-ops on a disabled handle: no counter, no ceiling.
         assert_eq!(cancellation.allocated_bytes(), 0);
-        assert_eq!(cancellation.memory_limit(), None);
+        assert_eq!(cancellation.over_memory(0), None);
     }
 
     #[test]
