@@ -2120,7 +2120,7 @@ pub(crate) async fn index_novelty(
     // and patching any (g_id, p_id) that have new/extended data.
     // The resolver already populated shared.numbigs/vectors/fulltext_hook.
     {
-        use fluree_db_binary_index::{FulltextArenaRef, GraphArenaRefs, VectorDictRef};
+        use fluree_db_binary_index::{GraphArenaRefs, VectorDictRef};
         use std::collections::BTreeMap;
 
         let mut arenas_by_gid: BTreeMap<fluree_db_core::GraphId, GraphArenaRefs> = BTreeMap::new();
@@ -2136,7 +2136,10 @@ pub(crate) async fn index_novelty(
             .as_ref()
             .is_some_and(|h| !h.is_empty());
 
-        if has_new_numbigs || has_new_vectors || has_new_fulltext {
+        let covered = novelty.shared.fulltext_hook_config.properties();
+        let fulltext_changed = has_new_fulltext || covered != base_root.fulltext_properties;
+
+        if has_new_numbigs || has_new_vectors || fulltext_changed {
             // ---- NumBig arena upload ----
             for (&g_id, per_pred) in &novelty.shared.numbigs {
                 let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
@@ -2469,102 +2472,30 @@ pub(crate) async fn index_novelty(
             }
 
             // ---- Fulltext arena incremental update ----
-            if has_new_fulltext {
-                use fluree_db_binary_index::analyzer::{Analyzer, Language};
-
-                let fulltext_entries = novelty
-                    .shared
-                    .fulltext_hook
-                    .as_ref()
-                    .map(super::super::fulltext_hook::FulltextHook::entries)
-                    .unwrap_or(&[]);
-
-                // Resolve the dict-assigned lang_id for `"en"` once — used as
-                // the bucket for every `DatatypeFulltext` entry and as the
-                // fallback for `Configured` entries whose row is untagged.
-                //
-                // TODO(fulltext-config): once `FullTextDefaults.default_language`
-                // is plumbed into the indexing pipeline, prefer that tag over
-                // the plain `"en"` fallback for `Configured && lang_id == 0`.
-                let en_lang_id = novelty.shared.languages.get_or_insert(Some("en"));
-
-                // Group entries by (g_id, p_id, bucket_lang_id).
-                let mut ft_grouped: BTreeMap<
-                    (fluree_db_core::GraphId, u32, u16),
-                    Vec<&crate::fulltext_hook::FulltextEntry>,
-                > = BTreeMap::new();
-                for entry in fulltext_entries {
-                    let bucket_lang_id = match entry.source {
-                        crate::fulltext_hook::FulltextSource::DatatypeFulltext => en_lang_id,
-                        crate::fulltext_hook::FulltextSource::Configured => {
-                            if entry.lang_id != 0 {
-                                entry.lang_id
-                            } else {
-                                en_lang_id
-                            }
-                        }
-                    };
-                    ft_grouped
-                        .entry((entry.g_id, entry.p_id, bucket_lang_id))
-                        .or_default()
-                        .push(entry);
-                }
-
-                for ((g_id, p_id, lang_id), group_entries) in ft_grouped {
-                    // Resolve the BCP-47 tag for this bucket so we can pick an
-                    // analyzer. Missing dict entry falls back to English.
-                    let lang_tag = novelty
-                        .shared
-                        .languages
-                        .resolve(lang_id)
-                        .map(std::string::ToString::to_string)
-                        .unwrap_or_else(|| "en".to_string());
-                    let language = Language::from_bcp47(&lang_tag);
-                    let analyzer = Analyzer::for_language(language);
-
-                    let ga = arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
+            if fulltext_changed {
+                let entries = novelty.shared.fulltext_hook.as_ref();
+                let mut fulltext = super::fulltext::update_fulltext_arenas(
+                    &content_store,
+                    base_root,
+                    &novelty.shared.fulltext_hook_config,
+                    entries.map_or(&[], crate::fulltext_hook::FulltextHook::entries),
+                    &novelty.fulltext_string_bytes,
+                    &mut novelty.shared.languages,
+                )
+                .await?;
+                root_builder.add_replaced_cids(fulltext.gone);
+                for &g_id in fulltext.of_graph.keys() {
+                    arenas_by_gid.entry(g_id).or_insert_with(|| GraphArenaRefs {
                         g_id,
                         numbig: Vec::new(),
                         vectors: Vec::new(),
                         fulltext: vec![],
                     });
-                    let of = |f: &FulltextArenaRef| f.p_id == p_id && f.lang_id == lang_id;
-                    let held = ga.fulltext.iter().filter(|f| of(f));
-                    let held = held.map(|f| f.segment_cid.clone()).collect();
-                    // A segment that cannot be read fails the build, which
-                    // falls back to a full one: going on without it would
-                    // lose the texts it holds.
-                    let added = super::fulltext::add_texts(
-                        content_store.as_ref(),
-                        held,
-                        &group_entries,
-                        &novelty.fulltext_string_bytes,
-                        &analyzer,
-                    )
-                    .await?;
-                    tracing::debug!(
-                        g_id,
-                        p_id,
-                        lang_id,
-                        language = ?language,
-                        segments = added.segments.len(),
-                        merged = added.merged.len(),
-                        "incremental V6: fulltext arena added to"
-                    );
-                    root_builder.add_replaced_cids(added.merged);
-                    ga.fulltext.retain(|f| !of(f));
-                    let refs = added
-                        .segments
-                        .into_iter()
-                        .map(|segment_cid| FulltextArenaRef {
-                            p_id,
-                            lang_id,
-                            segment_cid,
-                        });
-                    ga.fulltext.extend(refs);
-                    // Stable: an arena's segments stay oldest first.
-                    ga.fulltext.sort_by_key(|f| (f.p_id, f.lang_id));
                 }
+                for (g_id, ga) in &mut arenas_by_gid {
+                    ga.fulltext = fulltext.of_graph.remove(g_id).unwrap_or_default();
+                }
+                root_builder.set_fulltext_properties(covered);
             }
 
             let updated_arenas: Vec<GraphArenaRefs> = arenas_by_gid.into_values().collect();

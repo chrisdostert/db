@@ -111,6 +111,38 @@ impl FulltextHookConfig {
         self.any_graph.contains(&p_id) || self.per_graph.contains(&(g_id, p_id))
     }
 
+    /// Every property here, in every graph (`None`) or in one, ascending: what
+    /// a root records its arenas to cover.
+    pub fn properties(&self) -> Vec<(Option<GraphId>, u32)> {
+        let any = self.any_graph.iter().map(|p| (None, *p));
+        let one = self.per_graph.iter().map(|(g, p)| (Some(*g), *p));
+        let mut all: Vec<_> = any.chain(one).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// The configuration of `properties`, as [`Self::properties`] lists them.
+    pub fn of(properties: &[(Option<GraphId>, u32)]) -> Self {
+        let mut config = Self::default();
+        for &(g_id, p_id) in properties {
+            match g_id {
+                Some(g_id) => config.add_per_graph(g_id, p_id),
+                None => config.add_any_graph(p_id),
+            }
+        }
+        config
+    }
+
+    /// The properties here that `covered` lacks in some graph.
+    pub fn beyond(&self, covered: &Self) -> std::collections::BTreeSet<u32> {
+        let lacks = |&(g_id, p_id): &(Option<GraphId>, u32)| match g_id {
+            Some(g_id) => !covered.contains(g_id, p_id),
+            None => !covered.any_graph.contains(&p_id),
+        };
+        let all = self.properties().into_iter();
+        all.filter(lacks).map(|(_, p_id)| p_id).collect()
+    }
+
     /// True if no properties are configured — i.e., the config path is a
     /// no-op. Callers can short-circuit in this case if they want.
     pub fn is_empty(&self) -> bool {

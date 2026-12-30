@@ -1744,6 +1744,162 @@ async fn fulltext_configured_persisted_incremental_extends_arena() {
     );
 }
 
+/// Commits of a ledger that configures `rdfs:label` for full text once its
+/// labels are indexed, in the default graph and a named one, tagged, untagged
+/// and of `@fulltext`, and takes one away and adds one in the same window.
+async fn labels_configured_late(path: &str, ledger_id: &str) -> support::MemoryFluree {
+    let fluree = FlureeBuilder::file(path).build().expect("file fluree");
+    let ledger = fluree.create_ledger(ledger_id).await.expect("create");
+    let prefixes = r"
+        @prefix f: <https://ns.flur.ee/db#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        @prefix ex: <http://ex.test/> .";
+    let labels = format!(
+        r#"{prefixes}
+        ex:one rdfs:label "Harbor ferry" ; ex:note "ferry" .
+        ex:two rdfs:label "Harbor ferry" , 7 .
+        ex:three rdfs:label "Les bateaux du port"@fr , "The harbor's boats"@en .
+        ex:four rdfs:label "Harbor lights"^^f:fullText .
+        ex:five rdfs:label "Lighthouse ferry" .
+        GRAPH ex:other {{ ex:six rdfs:label "Harbor ferry elsewhere" . }}"#
+    );
+    let upsert = |ledger, text: String| {
+        let fluree = &fluree;
+        async move {
+            let staged = fluree.stage_owned(ledger).upsert_turtle(&text);
+            staged.execute().await.expect("commit").ledger
+        }
+    };
+    upsert(ledger, labels).await;
+    let config = indexer_config(&fluree, ledger_id).await;
+    build_and_publish(&fluree, ledger_id, config).await;
+    let ledger = fluree.ledger(ledger_id).await.expect("indexed");
+    let config = format!(
+        r"{prefixes}
+        GRAPH <urn:fluree:{ledger_id}#config> {{
+            <urn:config:main> a f:LedgerConfig ; f:fullTextDefaults <urn:config:ft> .
+            <urn:config:ft> a f:FullTextDefaults ; f:property <urn:config:ft:label> .
+            <urn:config:ft:label> a f:FullTextProperty ; f:target rdfs:label .
+        }}"
+    );
+    let ledger = upsert(ledger, config).await;
+    let changed = format!(
+        r#"{prefixes}
+        ex:five rdfs:label "Lighthouse" .
+        ex:seven rdfs:label "Night ferry" ."#
+    );
+    upsert(ledger, changed).await;
+    fluree
+}
+
+/// What a build of `ledger_id` is configured with now.
+async fn indexer_config(
+    fluree: &support::MemoryFluree,
+    ledger_id: &str,
+) -> fluree_db_indexer::IndexerConfig {
+    let provider = fluree.ledger_config_provider();
+    let config = provider.indexing_config(ledger_id).await;
+    fluree_db_indexer::IndexerConfig {
+        fulltext_configured_properties: config.fulltext_properties,
+        ..Default::default()
+    }
+}
+
+/// The index of `ledger_id` as a build in the background makes it.
+async fn build_and_publish(
+    fluree: &support::MemoryFluree,
+    ledger_id: &str,
+    config: fluree_db_indexer::IndexerConfig,
+) {
+    let built = fluree_db_indexer::build_index_for_ledger(
+        fluree.content_store(&fluree.storage_namespace(ledger_id).await.unwrap()),
+        fluree.nameservice(),
+        ledger_id,
+        config,
+    )
+    .await
+    .expect("build");
+    let fence = crate::support::fence_of(fluree, ledger_id).await;
+    let publisher = fluree.nameservice_mode().publisher().expect("publisher");
+    publisher
+        .publish_index_allow_equal_fenced(
+            ledger_id,
+            fluree_db_nameservice::WriteBasis::fenced(fence),
+            built.index_t,
+            &built.root_id,
+        )
+        .await
+        .expect("publish");
+}
+
+/// The commits a ledger at `path` has stored.
+fn stored_commits(path: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(path).unwrap() {
+        let at = entry.unwrap().path();
+        if at.is_dir() {
+            found.extend(stored_commits(&at));
+        } else if at.components().any(|c| c.as_os_str() == "commit") {
+            found.insert(at);
+        }
+    }
+    found
+}
+
+/// A property configured once its texts are indexed is searched from the next
+/// build on, as after a rebuild from every commit; and that build reads them
+/// from the index: the commits that wrote them are gone here.
+#[tokio::test]
+async fn a_property_configured_late_is_read_from_the_index() {
+    let mut scores = Vec::new();
+    for rebuild in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().to_string_lossy().to_string();
+        let ledger_id = "it/fulltext-late:main";
+        let fluree = labels_configured_late(&path, ledger_id).await;
+        if rebuild {
+            let options = fluree_db_api::ReindexOptions::default();
+            fluree.reindex(ledger_id, options).await.expect("reindex");
+        } else {
+            let config = indexer_config(&fluree, ledger_id).await;
+            let mut commits: Vec<_> = stored_commits(tmp.path()).into_iter().collect();
+            commits.sort_by_key(|at| at.metadata().unwrap().modified().unwrap());
+            assert!(commits.len() > 2, "{commits:?}");
+            commits.truncate(commits.len() - 2);
+            for at in commits {
+                std::fs::remove_file(at).unwrap();
+            }
+            build_and_publish(&fluree, ledger_id, config).await;
+        }
+        drop(fluree);
+        let fluree = FlureeBuilder::file(&path).build().expect("re-open");
+        let loaded = fluree.ledger(ledger_id).await.expect("load");
+        let mut found = Vec::new();
+        for word in ["harbor", "ferry", "bateau", "boat", "lighthouse", "night"] {
+            for graph in ["", "FROM <http://ex.test/other>"] {
+                let query = format!(
+                    r#"SELECT ?id ?score {graph} WHERE {{
+                        ?id <http://www.w3.org/2000/01/rdf-schema#label> ?label
+                        BIND(fulltext(?label, "{word}") AS ?score) FILTER(?score > 0)
+                    }} ORDER BY DESC(?score) ?id"#
+                );
+                let hits = query_fulltext_sparql(&fluree, &loaded, &query).await;
+                found.push((word, graph, hits));
+            }
+        }
+        scores.push(found);
+    }
+    let hits = |word: &str, graph: usize| {
+        let of = scores[0].iter().filter(|(w, _, _)| *w == word);
+        of.map(|(_, _, hits)| hits.len()).nth(graph).unwrap()
+    };
+    // Five's label lost the word in the window; seven's brought it.
+    assert_eq!((hits("ferry", 0), hits("night", 0)), (3, 1), "{scores:#?}");
+    assert!(hits("harbor", 0) >= 3 && hits("ferry", 1) == 1);
+    assert_eq!(scores[0], scores[1]);
+}
+
 /// Persisted novelty/overlay: a commit made AFTER the last index build (and
 /// never indexed) must still score via the novelty-delta path when queried
 /// from a fresh process — both for the unindexed value itself and without

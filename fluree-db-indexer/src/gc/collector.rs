@@ -2599,6 +2599,7 @@ mod tests {
                 pool_members: Vec::new(),
             },
             graph_arenas: Vec::new(),
+            fulltext_properties: Vec::new(),
             datatype_iris: Vec::new(),
             language_tags: Vec::new(),
             total_commit_size: 0,

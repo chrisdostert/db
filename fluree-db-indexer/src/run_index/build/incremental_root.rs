@@ -263,6 +263,14 @@ impl IncrementalRootBuilder {
         self.root.graph_arenas = arenas;
     }
 
+    /// Set the properties the full-text arenas hold every text of.
+    pub fn set_fulltext_properties(
+        &mut self,
+        covered: Vec<(Option<fluree_db_core::GraphId>, u32)>,
+    ) {
+        self.root.fulltext_properties = covered;
+    }
+
     /// Update index stats.
     pub fn set_stats(&mut self, stats: Option<IndexStats>) {
         self.root.stats = stats;
@@ -440,6 +448,7 @@ mod tests {
             string_watermark: 0,
             lex_sorted_string_ids: false,
             import_ordered_string_ids: 0,
+            fulltext_properties: Vec::new(),
             total_commit_size: 0,
             total_asserts: 0,
             total_retracts: 0,

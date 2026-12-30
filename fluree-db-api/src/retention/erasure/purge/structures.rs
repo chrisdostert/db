@@ -119,6 +119,7 @@ impl IndexStructure {
             string_watermark: _,
             lex_sorted_string_ids: _,
             import_ordered_string_ids: _,
+            fulltext_properties: _,
             decimal_encoding: _,
             num_big_typing: _,
             total_commit_size: _,

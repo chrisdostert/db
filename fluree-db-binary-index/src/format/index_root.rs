@@ -295,6 +295,16 @@ pub struct IndexRoot {
     /// `FLAG_EXT2_ORDERED_STRING_IDS`, and only when it is not zero.
     pub import_ordered_string_ids: u32,
 
+    /// The configured properties the full-text arenas hold every text of, each
+    /// in every graph (`None`) or in one, ascending. A property configured
+    /// since is in none of them until a build has read its texts from the
+    /// rows; one no longer configured leaves this list, as builds no longer
+    /// add its texts.
+    ///
+    /// Carried in the root's last section, flagged by
+    /// `FLAG_EXT2_FULLTEXT_PROPERTIES`, and only when there are any.
+    pub fulltext_properties: Vec<(Option<GraphId>, u32)>,
+
     /// How this root encodes `xsd:decimal` values: arena-only for a `main` (v2)
     /// root, otherwise the `FLAG_EXT_DECIMAL_ARENA_ONLY` flag. Sticky:
     /// incremental writes preserve it; only a full reindex changes it.
@@ -804,6 +814,8 @@ impl IndexRoot {
     const FLAG_EXT2_CLASS_UNION_IN_STORE: u8 = 1 << 3;
     /// Root ends with `import_ordered_string_ids`.
     const FLAG_EXT2_ORDERED_STRING_IDS: u8 = 1 << 4;
+    /// Root ends with `fulltext_properties`.
+    const FLAG_EXT2_FULLTEXT_PROPERTIES: u8 = 1 << 5;
 
     /// The registry this root's rows were typed with.
     pub fn o_type_registry(&self) -> fluree_db_core::o_type_registry::OTypeRegistry {
@@ -1068,6 +1080,9 @@ impl IndexRoot {
         if wide && self.writes_ordered_string_ids() {
             flags_ext2 |= Self::FLAG_EXT2_ORDERED_STRING_IDS;
         }
+        if wide && !self.fulltext_properties.is_empty() {
+            flags_ext2 |= Self::FLAG_EXT2_FULLTEXT_PROPERTIES;
+        }
         buf.push(flags_ext2);
         buf.extend_from_slice(&self.index_t.to_le_bytes());
         buf.extend_from_slice(&self.base_t.to_le_bytes());
@@ -1272,6 +1287,14 @@ impl IndexRoot {
         }
         if wide && self.writes_ordered_string_ids() {
             buf.extend_from_slice(&self.import_ordered_string_ids.to_le_bytes());
+        }
+        if wide && !self.fulltext_properties.is_empty() {
+            buf.extend_from_slice(&(self.fulltext_properties.len() as u32).to_le_bytes());
+            for (g_id, p_id) in &self.fulltext_properties {
+                buf.push(u8::from(g_id.is_some()));
+                buf.extend_from_slice(&g_id.unwrap_or(0).to_le_bytes());
+                buf.extend_from_slice(&p_id.to_le_bytes());
+            }
         }
 
         buf
@@ -1672,6 +1695,15 @@ impl IndexRoot {
         } else {
             0
         };
+        let mut fulltext_properties = Vec::new();
+        if wide && data[7] & Self::FLAG_EXT2_FULLTEXT_PROPERTIES != 0 {
+            for _ in 0..read_u32_at(data, &mut pos)? {
+                let one_graph = read_u8_at(data, &mut pos)? != 0;
+                let g_id = read_u32_at(data, &mut pos)?;
+                let p_id = read_u32_at(data, &mut pos)?;
+                fulltext_properties.push((one_graph.then_some(g_id), p_id));
+            }
+        }
 
         // All optional sections consumed. `pos` should now equal the
         // input length — anything else means a future format added
@@ -1702,6 +1734,7 @@ impl IndexRoot {
             string_watermark,
             lex_sorted_string_ids,
             import_ordered_string_ids,
+            fulltext_properties,
             decimal_encoding,
             num_big_typing,
             total_commit_size,
@@ -2053,6 +2086,7 @@ mod tests {
             string_watermark: 100,
             lex_sorted_string_ids: false,
             import_ordered_string_ids: 0,
+            fulltext_properties: Vec::new(),
             total_commit_size: 1024,
             total_asserts: 10,
             total_retracts: 0,
@@ -2699,6 +2733,28 @@ mod tests {
         root.import_ordered_string_ids = 0;
         root.string_watermark = 99;
         assert_eq!(root.encode(), never_imported);
+    }
+
+    /// The properties the full-text arenas cover are carried in a last section
+    /// both decoders read; a root covering none is the bytes it always was.
+    #[test]
+    fn the_covered_fulltext_properties_round_trip() {
+        let mut root = minimal_root_v6();
+        let none = root.encode();
+        assert!(IndexRoot::decode(&none)
+            .unwrap()
+            .fulltext_properties
+            .is_empty());
+        root.fulltext_properties = vec![(None, 3), (None, 9), (Some(0), 4), (Some(2), 3)];
+        let some = root.encode();
+        assert_eq!(
+            IndexRoot::decode(&some).unwrap().fulltext_properties,
+            root.fulltext_properties
+        );
+        fluree_db_core::LedgerSnapshot::from_root_bytes(&some)
+            .expect("the metadata decoder reads past the section");
+        root.fulltext_properties.clear();
+        assert_eq!(root.encode(), none);
     }
 
     #[test]

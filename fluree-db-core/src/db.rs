@@ -1458,6 +1458,17 @@ fn decode_fir6_metadata(bytes: &[u8]) -> std::io::Result<LedgerSnapshotMetadata>
         pos += 4;
     }
 
+    // The properties the full-text arenas cover: a flag, a graph and a
+    // property each.
+    const FLAG_EXT2_FULLTEXT_PROPERTIES: u8 = 1 << 5;
+    if version == 5 && bytes[7] & FLAG_EXT2_FULLTEXT_PROPERTIES != 0 {
+        ensure(bytes, pos, 4, "covered full-text properties")?;
+        let count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        ensure(bytes, pos, count * 9, "covered full-text properties")?;
+        pos += count * 9;
+    }
+
     // Trailing-byte sentinel: any unread bytes after the last section
     // indicate a future format extension or a writer bug. Surface that
     // explicitly rather than silently drop the bytes.

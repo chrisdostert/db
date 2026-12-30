@@ -237,6 +237,9 @@ pub(crate) struct Fir6Inputs {
     /// Named graphs built into the pooled tree (`v3_uploaded.pool_orders`).
     pub pooled_graphs: Vec<fluree_db_core::GraphId>,
     pub graph_arenas: Vec<GraphArenaRefs>,
+    /// The configured properties `graph_arenas` holds every text of
+    /// (`IndexRoot.fulltext_properties`).
+    pub fulltext_properties: Vec<(Option<fluree_db_core::GraphId>, u32)>,
     pub datatype_iris: Vec<String>,
     pub language_tags: Vec<String>,
     pub total_commit_size: u64,
@@ -352,6 +355,7 @@ pub(crate) async fn encode_and_write_root_v6(
         string_watermark: inputs.uploaded_dicts.string_watermark,
         lex_sorted_string_ids: false,
         import_ordered_string_ids: 0,
+        fulltext_properties: inputs.fulltext_properties,
         total_commit_size: inputs.total_commit_size,
         total_asserts: inputs.total_asserts,
         total_retracts: inputs.total_retracts,
@@ -507,6 +511,7 @@ mod tests {
             string_watermark: 0,
             lex_sorted_string_ids: false,
             import_ordered_string_ids: 0,
+            fulltext_properties: Vec::new(),
             total_commit_size: 0,
             total_asserts: 0,
             total_retracts: 0,

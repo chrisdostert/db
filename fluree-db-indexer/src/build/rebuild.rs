@@ -1400,20 +1400,13 @@ where
             // entries resolve to the dict-assigned id for `"en"`; configured
             // entries use the row's tag or fall back to English. May mutate
             // `shared.languages` by inserting `"en"` on first use.
-            let fulltext_by_graph: std::collections::BTreeMap<
-                fluree_db_core::GraphId,
-                Vec<fluree_db_binary_index::FulltextArenaRef>,
-            > = {
-                let per_graph = super::fulltext::build_and_upload_fulltext_arenas(
-                    &fulltext_entries,
-                    &string_merge,
-                    &mut shared.languages,
-                    &ledger_id,
-                    &content_store,
-                )
-                .await?;
-                per_graph.into_iter().collect()
-            };
+            let fulltext_by_graph = super::fulltext::build_and_upload_fulltext_arenas(
+                &fulltext_entries,
+                &string_merge,
+                &mut shared.languages,
+                &content_store,
+            )
+            .await?;
 
             // Datatype and language tag lists for the root. Re-snapshot
             // `language_tags` AFTER the fulltext build so any lang_id
@@ -1492,6 +1485,7 @@ where
                 v3_uploaded,
                 pooled_graphs: pooled_g_ids,
                 graph_arenas,
+                fulltext_properties: shared.fulltext_hook_config.properties(),
                 datatype_iris,
                 language_tags,
                 total_commit_size,
