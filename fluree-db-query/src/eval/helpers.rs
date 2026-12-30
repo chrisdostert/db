@@ -16,6 +16,7 @@ use regex::{Regex, RegexBuilder};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::var_registry::VarId;
 
@@ -125,7 +126,7 @@ struct BoolCacheAnalysis {
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<lru::LruCache<(String, String), Regex>> =
+    static REGEX_CACHE: RefCell<lru::LruCache<(String, String), Arc<Regex>>> =
         RefCell::new(lru::LruCache::new(std::num::NonZeroUsize::new(32).unwrap()));
     static ENCODED_BOOL_PREDICATE_CACHE: RefCell<lru::LruCache<EncodedBoolPredicateKey, bool>> =
         RefCell::new(lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()));
@@ -140,8 +141,9 @@ thread_local! {
 /// Returns an error for unknown flags (not silent ignore).
 ///
 /// Uses a thread-local LRU cache to avoid recompiling the same pattern+flags
-/// on every row. Regex::clone is cheap (Arc internally).
-pub fn build_regex_with_flags(pattern: &str, flags: &str) -> Result<Regex> {
+/// on every row, and hands out the one compiled: a clone of a `Regex` has a
+/// matcher of its own to build again, which costs more than the match.
+pub fn build_regex_with_flags(pattern: &str, flags: &str) -> Result<Arc<Regex>> {
     // Check cache first
     let cache_key = (pattern.to_string(), flags.to_string());
     let cached = REGEX_CACHE.with(|cache| cache.borrow_mut().get(&cache_key).cloned());
@@ -192,13 +194,15 @@ pub fn build_regex_with_flags(pattern: &str, flags: &str) -> Result<Regex> {
             _ => {}
         }
     }
-    let re = builder
-        .build()
-        .map_err(|e| QueryError::InvalidFilter(format!("Invalid regex: {e}")))?;
+    let re = Arc::new(
+        builder
+            .build()
+            .map_err(|e| QueryError::InvalidFilter(format!("Invalid regex: {e}")))?,
+    );
 
     // Cache for future use
     REGEX_CACHE.with(|cache| {
-        cache.borrow_mut().put(cache_key, re.clone());
+        cache.borrow_mut().put(cache_key, Arc::clone(&re));
     });
 
     Ok(re)

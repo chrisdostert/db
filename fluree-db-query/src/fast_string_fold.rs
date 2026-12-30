@@ -93,7 +93,7 @@ impl StringFoldAgg {
 /// evaluator in `eval/string.rs` exactly (byte-level search, codepoint
 /// STRLEN, empty string when STRBEFORE/STRAFTER needles are absent).
 enum CompiledFold {
-    Regex(regex::Regex),
+    Regex(Arc<regex::Regex>),
     Contains(Arc<str>),
     Strlen,
     StrlenBefore(Arc<str>),
