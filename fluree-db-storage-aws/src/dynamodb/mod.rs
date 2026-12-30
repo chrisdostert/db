@@ -85,6 +85,45 @@ impl std::fmt::Debug for DynamoDbNameService {
 // ─── Constructors ───────────────────────────────────────────────────────────
 
 impl DynamoDbNameService {
+    /// Set a graph source's index head, where `over` holds of the one it has:
+    /// one it does not hold of stays.
+    async fn set_graph_source_index(
+        &self,
+        name: &str,
+        branch: &str,
+        index_id: &ContentId,
+        index_t: i64,
+        over: &str,
+    ) -> std::result::Result<(), NameServiceError> {
+        let pk = format_ledger_id(name, branch);
+        let now = Self::now_epoch_ms().to_string();
+
+        let result = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key(ATTR_PK, AttributeValue::S(pk))
+            .key(ATTR_SK, AttributeValue::S(SK_INDEX.to_string()))
+            .update_expression("SET #ii = :iid, #it = :t, #ua = :now")
+            .condition_expression(over)
+            .expression_attribute_names("#ii", ATTR_INDEX_ID)
+            .expression_attribute_names("#it", ATTR_INDEX_T)
+            .expression_attribute_names("#ua", ATTR_UPDATED_AT_MS)
+            .expression_attribute_values(":iid", AttributeValue::S(index_id.to_string()))
+            .expression_attribute_values(":t", AttributeValue::N(index_t.to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now))
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if Self::is_conditional_check_failed(&e) => Ok(()),
+            Err(e) => Err(NameServiceError::storage(format!(
+                "DynamoDB UpdateItem failed: {e}"
+            ))),
+        }
+    }
+
     /// Create a new DynamoDB nameservice from SDK config.
     pub async fn new(
         sdk_config: &aws_config::SdkConfig,
@@ -1675,33 +1714,20 @@ impl GraphSourcePublisher for DynamoDbNameService {
         index_t: i64,
         _sources: &[(String, u64)],
     ) -> std::result::Result<(), NameServiceError> {
-        let pk = format_ledger_id(name, branch);
-        let now = Self::now_epoch_ms().to_string();
+        self.set_graph_source_index(name, branch, index_id, index_t, "#it < :t")
+            .await
+    }
 
-        let result = self
-            .client
-            .update_item()
-            .table_name(&self.table_name)
-            .key(ATTR_PK, AttributeValue::S(pk))
-            .key(ATTR_SK, AttributeValue::S(SK_INDEX.to_string()))
-            .update_expression("SET #ii = :iid, #it = :t, #ua = :now")
-            .condition_expression("#it < :t")
-            .expression_attribute_names("#ii", ATTR_INDEX_ID)
-            .expression_attribute_names("#it", ATTR_INDEX_T)
-            .expression_attribute_names("#ua", ATTR_UPDATED_AT_MS)
-            .expression_attribute_values(":iid", AttributeValue::S(index_id.to_string()))
-            .expression_attribute_values(":t", AttributeValue::N(index_t.to_string()))
-            .expression_attribute_values(":now", AttributeValue::N(now))
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) if Self::is_conditional_check_failed(&e) => Ok(()),
-            Err(e) => Err(NameServiceError::storage(format!(
-                "DynamoDB UpdateItem failed: {e}"
-            ))),
-        }
+    async fn publish_graph_source_index_allow_equal(
+        &self,
+        name: &str,
+        branch: &str,
+        index_id: &ContentId,
+        index_t: i64,
+        _sources: &[(String, u64)],
+    ) -> std::result::Result<(), NameServiceError> {
+        self.set_graph_source_index(name, branch, index_id, index_t, "#it <= :t")
+            .await
     }
 
     async fn retract_graph_source(

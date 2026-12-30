@@ -875,6 +875,26 @@ async fn nameservice_graph_source_publisher() {
         .unwrap();
     assert_eq!(gs.index_id.as_ref(), Some(&gs_index_id_1));
 
+    // One of the same t is replaced only where that is asked, one of a later
+    // t never.
+    let same = test_index_id("gs-index:1-again");
+    ns.publish_graph_source_index("search-bm25", "main", &same, 1, &[])
+        .await
+        .unwrap();
+    let head = || async {
+        ns.lookup_graph_source(graph_source_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(head().await.index_id.as_ref(), Some(&gs_index_id_1));
+    for (id, t) in [(&same, 1), (&gs_index_id_1, 0)] {
+        ns.publish_graph_source_index_allow_equal("search-bm25", "main", id, t, &[])
+            .await
+            .unwrap();
+        assert_eq!(head().await.index_id.as_ref(), Some(&same));
+    }
+
     // lookup_any → ledger or graph source
     let any = ns.lookup_any(graph_source_id).await.unwrap();
     match any {
@@ -928,5 +948,5 @@ async fn nameservice_graph_source_publisher() {
         .unwrap();
     assert_eq!(gs.config, r#"{"analyzer":"english_v2"}"#);
     // Index should be preserved from before retraction
-    assert_eq!(gs.index_id.as_ref(), Some(&gs_index_id_1));
+    assert_eq!(gs.index_id.as_ref(), Some(&same));
 }

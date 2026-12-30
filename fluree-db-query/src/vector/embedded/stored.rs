@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use super::error::{Result, VectorError};
 use super::exact::{round, File, Full, Rounded, Row, Vectors};
 use super::index::{
-    ChangesOf, Document, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
+    Built, ChangesOf, Document, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
 };
 use crate::bm25::index::GraphSourceWatermark;
 
@@ -123,6 +123,7 @@ impl Stored {
 pub struct Newer {
     saved: Saved,
     watermark: GraphSourceWatermark,
+    built: Built,
     changes: Vec<VectorChanges>,
 }
 
@@ -197,6 +198,9 @@ impl VectorIndex {
         };
         let mut metadata = self.metadata.clone();
         metadata.vector_count = self.len();
+        if let Some(built) = &changes.built {
+            metadata.built = built.clone();
+        }
         for ((ledger, iri), vector) in &changes.of {
             match (self.contains(ledger, iri), vector) {
                 (false, Some(_)) => metadata.vector_count += 1,
@@ -314,6 +318,7 @@ impl VectorIndex {
             self.apply(changes);
         }
         self.watermark = newer.watermark;
+        self.metadata.built = newer.built;
         self.saved = Some(newer.saved);
     }
 
@@ -353,6 +358,7 @@ impl VectorIndex {
             )));
         }
         index.watermark = head.watermark.clone();
+        index.metadata.built = head.metadata.built.clone();
         index.property_deps = head.property_deps.clone();
         index.saved = Some(saved_of(id, head));
         Ok(index)
@@ -376,6 +382,7 @@ impl VectorIndex {
             .await?;
         Ok(Some(Newer {
             watermark: head.watermark.clone(),
+            built: head.metadata.built.clone(),
             saved: saved_of(id, head),
             changes,
         }))
@@ -707,7 +714,7 @@ async fn read(
             .zip(vectors.chunks_exact(dimensions * 4))
             .map(|(d, v)| (named(d), Some(numbers(v).collect()))),
     );
-    Ok(VectorChanges { of })
+    Ok(VectorChanges { of, built: None })
 }
 
 #[cfg(test)]
@@ -836,7 +843,10 @@ mod tests {
                 let document = (Arc::from("l:main"), Arc::from(format!("d{t}-{i}")));
                 (document, Some(vec![t as f32, i as f32, 0.0]))
             });
-            let changes = VectorChanges { of: of.collect() };
+            let changes = VectorChanges {
+                of: of.collect(),
+                built: None,
+            };
             let stored = index.save(&changes, at(t), None, &store).await.unwrap();
             lines.insert(stored.saved.line.clone());
             let new = |s: &&Segment| stored.written.contains(&s.id);
@@ -956,7 +966,10 @@ mod tests {
                     (i % 2 == 0).then(|| vec![t as f32, i as f32, 0.0]),
                 )
             });
-            let changes = VectorChanges { of: of.collect() };
+            let changes = VectorChanges {
+                of: of.collect(),
+                built: None,
+            };
             let stored = index
                 .save(&changes, at(t as i64), None, &store)
                 .await
@@ -1100,7 +1113,10 @@ mod tests {
                 (i % 4 == 0).then(|| index.as_compared(&vector()).unwrap()),
             )
         });
-        let changes = VectorChanges { of: of.collect() };
+        let changes = VectorChanges {
+            of: of.collect(),
+            built: None,
+        };
         let stored = index.save(&changes, at(1), None, &*store).await.unwrap();
         index.saved(stored, changes);
         let head = index.head().unwrap().clone();

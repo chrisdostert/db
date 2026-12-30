@@ -33,8 +33,8 @@ use fluree_db_ledger::LedgerState;
 use fluree_db_nameservice::GraphSourceType;
 #[cfg(feature = "vector")]
 use fluree_db_query::vector::embedded::{
-    HeldVectors, IncrementalVectorUpdateResult, IncrementalVectorUpdater, Stored, VectorChanges,
-    VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
+    Built, HeldVectors, IncrementalVectorUpdateResult, IncrementalVectorUpdater, Stored,
+    VectorChanges, VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
 };
 #[cfg(feature = "vector")]
 use serde_json::Value as JsonValue;
@@ -48,6 +48,11 @@ use tracing::{info, warn};
 // =============================================================================
 // Vector Index Creation
 // =============================================================================
+
+/// Slices of documents ([`scoped_to_subjects`]) a build reads between one
+/// publish and the next: what it loses at most when it is stopped.
+#[cfg(feature = "vector")]
+const BUILD_STEP: usize = if cfg!(test) { 1 } else { 16 };
 
 #[cfg(feature = "vector")]
 impl crate::Fluree {
@@ -123,30 +128,31 @@ impl crate::Fluree {
             "Loaded source ledger"
         );
 
-        // 2. Build the index of what the indexing query answers
+        // 2. The index of what the indexing query answers: empty, for the sync
+        // below to build in steps, each kept, where its documents can be read
+        // apart; whole otherwise.
         let metric = config
             .metric
             .unwrap_or(fluree_db_query::vector::DistanceMetric::Cosine);
-        let built = self
-            .built_vector_index(
-                &ledger,
-                &config.ledger,
-                &config.query,
-                &config.embedding_property,
-                config.dimensions,
-                metric,
-            )
-            .await?;
-        let vector_count = built.indexed_count();
-        let skipped_count = built.skipped_count();
+        let new = VectorIndexOf {
+            ledger: &ledger,
+            ledger_alias: &config.ledger,
+            query: &config.query,
+            embedding_property: &config.embedding_property,
+            dimensions: config.dimensions,
+            metric,
+        };
+        let in_steps = subjects_query(&config.query).is_some();
+        let built = if in_steps {
+            new.empty()?
+        } else {
+            self.built_vector_index(&new).await?
+        };
+        let mut skipped_count = built.skipped_count();
         let mut index = built.build();
-
-        info!(
-            vector_count = vector_count,
-            skipped_count = skipped_count,
-            dimensions = config.dimensions,
-            "Built vector index"
-        );
+        if in_steps {
+            index.metadata.built = Built::To("".into());
+        }
 
         // 3. Persist the index
         let store = self.graph_source_store(&graph_source_id)?;
@@ -154,13 +160,7 @@ impl crate::Fluree {
         let stored = index
             .save(&none, index.watermark.clone(), None, &*store)
             .await?;
-        let index_id = stored.head().clone();
-
-        info!(
-            index_id = %index_id,
-            index_t = source_t,
-            "Persisted vector index"
-        );
+        let mut index_id = stored.head().clone();
 
         // 4. Publish graph source record to nameservice
         let config_json = serde_json::to_string(&serde_json::json!({
@@ -200,10 +200,20 @@ impl crate::Fluree {
         index.saved(stored, none);
         self.vector_indexes.hold(&graph_source_id, index).await;
 
+        // 5. Build it
+        let mut index_t = source_t;
+        if in_steps {
+            let synced = self.sync_vector_index(&graph_source_id).await?;
+            (index_t, skipped_count) = (synced.new_watermark, synced.skipped);
+            index_id = self.vector_head(&graph_source_id).await?;
+        }
+        let held = self.held_vectors(&graph_source_id, &index_id).await?;
+        let vector_count = held.read().await.len();
+
         info!(
             graph_source_id = %graph_source_id,
             vector_count = vector_count,
-            index_t = source_t,
+            index_t = index_t,
             "Created vector similarity search index"
         );
 
@@ -212,54 +222,84 @@ impl crate::Fluree {
             vector_count,
             skipped_count,
             dimensions: config.dimensions,
-            index_t: source_t,
+            index_t,
             index_id: Some(index_id),
         })
     }
 
-    /// An index of what `query` answers of `ledger`, a slice of its documents
-    /// read, taken up and let go at a time where the query narrows to them
+    /// The index `new` describes, whole: a slice of its documents read, taken
+    /// up and let go at a time where the query narrows to them
     /// ([`scoped_to_subjects`]): a corpus of any size, held at once as
     /// results, is many times its index.
-    async fn built_vector_index(
-        &self,
-        ledger: &LedgerState,
-        ledger_alias: &str,
-        query: &JsonValue,
-        embedding_property: &str,
-        dimensions: usize,
-        metric: fluree_db_query::vector::DistanceMetric,
-    ) -> Result<VectorIndexBuilder> {
-        // Full IRIs, as the index has them.
-        let context = query
-            .get("@context")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
-        let prefix_map = extract_prefix_map(&context);
-        let embedding_property = expand_prefixed_iri(embedding_property, &prefix_map)
-            .unwrap_or_else(|| embedding_property.to_string());
-        let mut builder = VectorIndexBuilder::new(ledger_alias, dimensions, metric)?
-            .with_property_deps(VectorPropertyDeps::from_query(&embedding_property, query))
-            .with_embedding_property(embedding_property)
-            .with_watermark(ledger.t());
-
-        let db = GraphDb::from_ledger_state(ledger);
-        let mut subjects: HashSet<Arc<str>> = HashSet::new();
-        if let Some(query) = subjects_query(query) {
-            self.each_indexing_answer(&db, &query, |found| {
-                subjects.extend(found.iter().filter_map(JsonValue::as_str).map(|iri| {
-                    expand_prefixed_iri(iri, &prefix_map).map_or_else(|| iri.into(), Arc::from)
-                }));
-            })
-            .await?;
-        }
-        for (query, _) in scoped_to_subjects(query, &subjects, ledger_alias) {
+    async fn built_vector_index(&self, new: &VectorIndexOf<'_>) -> Result<VectorIndexBuilder> {
+        let prefix_map = prefixes_of(new.query);
+        let mut builder = new.empty()?;
+        let db = GraphDb::from_ledger_state(new.ledger);
+        let subjects = self.subjects_to_index(&db, new.query).await?;
+        for (query, _) in scoped_to_subjects(new.query, &subjects, new.ledger_alias) {
             let results = self.indexing_answers(&db, &query).await?;
             let results = expand_ids_in_results(results, &prefix_map);
             let results = expand_properties_in_results(results, &prefix_map);
             builder.add_results(&results)?;
         }
         Ok(builder)
+    }
+
+    /// The documents an indexing `query` answers with, by their full IRIs;
+    /// none when it does not narrow to them.
+    async fn subjects_to_index(
+        &self,
+        db: &GraphDb,
+        query: &JsonValue,
+    ) -> Result<HashSet<Arc<str>>> {
+        let mut subjects = HashSet::new();
+        let Some(only) = subjects_query(query) else {
+            return Ok(subjects);
+        };
+        let prefix_map = prefixes_of(query);
+        self.each_indexing_answer(db, &only, |found| {
+            subjects.extend(found.iter().filter_map(JsonValue::as_str).map(|iri| {
+                expand_prefixed_iri(iri, &prefix_map).map_or_else(|| iri.into(), Arc::from)
+            }));
+        })
+        .await?;
+        Ok(subjects)
+    }
+}
+
+/// The prefixes an indexing query's `@context` declares: an index has full IRIs.
+#[cfg(feature = "vector")]
+fn prefixes_of(query: &JsonValue) -> std::collections::HashMap<String, String> {
+    let context = query
+        .get("@context")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    extract_prefix_map(&context)
+}
+
+/// What an index is of.
+#[cfg(feature = "vector")]
+struct VectorIndexOf<'a> {
+    ledger: &'a LedgerState,
+    ledger_alias: &'a str,
+    query: &'a JsonValue,
+    embedding_property: &'a str,
+    dimensions: usize,
+    metric: fluree_db_query::vector::DistanceMetric,
+}
+
+#[cfg(feature = "vector")]
+impl VectorIndexOf<'_> {
+    /// The index with nothing in it yet.
+    fn empty(&self) -> Result<VectorIndexBuilder> {
+        let property = expand_prefixed_iri(self.embedding_property, &prefixes_of(self.query))
+            .unwrap_or_else(|| self.embedding_property.to_string());
+        Ok(
+            VectorIndexBuilder::new(self.ledger_alias, self.dimensions, self.metric)?
+                .with_property_deps(VectorPropertyDeps::from_query(&property, self.query))
+                .with_embedding_property(property)
+                .with_watermark(self.ledger.t()),
+        )
     }
 }
 
@@ -446,9 +486,10 @@ impl crate::Fluree {
         over: Over<'_>,
         stored: &Stored,
         ledger: &LedgerState,
+        t: i64,
     ) -> Result<()> {
         let published = self
-            .publish_vector_head_once(graph_source_id, over, stored, ledger)
+            .publish_vector_head_once(graph_source_id, over, stored, ledger, t)
             .await;
         if let Err(crate::ApiError::NameService(
             fluree_db_nameservice::NameServiceError::Conflict(_),
@@ -468,6 +509,7 @@ impl crate::Fluree {
         over: Over<'_>,
         stored: &Stored,
         ledger: &LedgerState,
+        t: i64,
     ) -> Result<()> {
         let (name, branch) = split_ledger_id(graph_source_id).map_err(|e| {
             crate::ApiError::config(format!("Invalid graph source ID '{graph_source_id}': {e}"))
@@ -484,8 +526,9 @@ impl crate::Fluree {
         let written: Vec<&ContentId> = stored.written.iter().collect();
         self.still_stored(graph_source_id, &written).await?;
         let publisher = self.publisher()?;
-        let (head, t, sources) = (stored.head(), ledger.t(), [source_view(ledger)]);
-        if matches!(over, Over::Same) {
+        let (head, sources) = (stored.head(), [source_view(ledger)]);
+        // A build's steps are all as of when it began.
+        if matches!(over, Over::Same | Over::Loaded(_)) {
             publisher
                 .publish_graph_source_index_allow_equal(&name, &branch, head, t, &sources)
                 .await?;
@@ -556,7 +599,7 @@ impl crate::Fluree {
 
         // 3. The index as it is
         let held = self.held_vectors(graph_source_id, &index_cid).await?;
-        let (index_cid, old_watermark) = {
+        let (mut index_cid, old_watermark) = {
             let index = held.read().await;
             (
                 index.head().cloned().unwrap_or(index_cid),
@@ -564,14 +607,28 @@ impl crate::Fluree {
             )
         };
 
+        // Its build is gone on with first, from where it got to. What changed
+        // since it began, in the documents it had read, is what follows.
+        let built = self
+            .build_on(
+                graph_source_id,
+                &held,
+                &mut index_cid,
+                &query,
+                &ledger,
+                &source_ledger_alias,
+                old_watermark,
+            )
+            .await?;
+
         // Already up to date?
         if ledger_t <= old_watermark {
             info!(graph_source_id = %graph_source_id, ledger_t = ledger_t, "Index already up to date");
             return Ok(VectorSyncResult {
                 graph_source_id: graph_source_id.to_string(),
-                upserted: 0,
-                removed: 0,
-                skipped: 0,
+                upserted: built.upserted,
+                removed: built.removed,
+                skipped: built.skipped,
                 old_watermark,
                 new_watermark: old_watermark,
                 was_full_resync: false,
@@ -658,6 +715,7 @@ impl crate::Fluree {
                 VectorChanges::default(),
                 &ledger,
                 &source_ledger_alias,
+                ledger_t,
             )
             .await?;
             info!(
@@ -668,9 +726,9 @@ impl crate::Fluree {
             );
             return Ok(VectorSyncResult {
                 graph_source_id: graph_source_id.to_string(),
-                upserted: 0,
-                removed: 0,
-                skipped: 0,
+                upserted: built.upserted,
+                removed: built.removed,
+                skipped: built.skipped,
                 old_watermark,
                 new_watermark: ledger_t,
                 was_full_resync: false,
@@ -702,7 +760,7 @@ impl crate::Fluree {
             .unwrap_or(serde_json::json!({}));
         let prefix_map = extract_prefix_map(&context);
         let mut changes = VectorChanges::default();
-        let mut update_result = IncrementalVectorUpdateResult::default();
+        let mut update_result = built;
         let db = GraphDb::from_ledger_state(&ledger);
         for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
             let results = self.indexing_answers(&db, &query).await?;
@@ -736,6 +794,7 @@ impl crate::Fluree {
                 changes,
                 &ledger,
                 &source_ledger_alias,
+                ledger_t,
             )
             .await?;
 
@@ -757,9 +816,75 @@ impl crate::Fluree {
         })
     }
 
+    /// Go on with a build that has not read every document yet: those after
+    /// the last it read, a [`BUILD_STEP`] at a time, each published before
+    /// the next, with how far it got. Stopped at any point, by a restart or a
+    /// move to another server, it loses a step at most. The index stays as of
+    /// `t`, when it was begun, and what was read later than that is read
+    /// again by the sync from there.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_on(
+        &self,
+        graph_source_id: &str,
+        held: &HeldVectors,
+        head: &mut ContentId,
+        query: &JsonValue,
+        ledger: &LedgerState,
+        source_ledger_alias: &str,
+        t: i64,
+    ) -> Result<IncrementalVectorUpdateResult> {
+        let mut all = IncrementalVectorUpdateResult::default();
+        let Built::To(last) = held.read().await.metadata.built.clone() else {
+            return Ok(all);
+        };
+        let prefix_map = prefixes_of(query);
+        let db = GraphDb::from_ledger_state(ledger);
+        let mut left = self.subjects_to_index(&db, query).await?;
+        left.retain(|iri| *iri > last);
+        info!(graph_source_id = %graph_source_id, left = left.len(), "Building vector index");
+
+        let mut slices = scoped_to_subjects(query, &left, graph_source_id).peekable();
+        loop {
+            let mut changes = VectorChanges::default();
+            let mut last = None;
+            for (query, subjects) in slices.by_ref().take(BUILD_STEP) {
+                let results = self.indexing_answers(&db, &query).await?;
+                let results = expand_ids_in_results(results, &prefix_map);
+                let results = expand_properties_in_results(results, &prefix_map);
+                let index = held.read().await;
+                let applied =
+                    IncrementalVectorUpdater::new(source_ledger_alias, &index, &mut changes)
+                        .apply_update(&results, &subjects);
+                all.upserted += applied.upserted;
+                all.removed += applied.removed;
+                all.skipped += applied.skipped;
+                last = subjects.into_iter().max();
+            }
+            let more = slices.peek().is_some();
+            changes.built = Some(match last {
+                Some(last) if more => Built::To(last),
+                _ => Built::Whole,
+            });
+            *head = self
+                .advance_vector_index(
+                    graph_source_id,
+                    held,
+                    head,
+                    changes,
+                    ledger,
+                    source_ledger_alias,
+                    t,
+                )
+                .await?;
+            if !more {
+                return Ok(all);
+            }
+        }
+    }
+
     /// Store what `changes` makes of the index held as of `loaded`, publish
-    /// it as of `ledger`, and only then make it so in memory. Returns its
-    /// head.
+    /// it as of `t`, and only then make it so in memory. Returns its head.
+    #[allow(clippy::too_many_arguments)]
     async fn advance_vector_index(
         &self,
         graph_source_id: &str,
@@ -768,6 +893,7 @@ impl crate::Fluree {
         changes: VectorChanges,
         ledger: &LedgerState,
         source_ledger_alias: &str,
+        t: i64,
     ) -> Result<ContentId> {
         let store = self.graph_source_store(graph_source_id)?;
         let stored = {
@@ -778,12 +904,12 @@ impl crate::Fluree {
                 return Err(moved(graph_source_id));
             }
             let mut watermark = index.watermark.clone();
-            watermark.update(source_ledger_alias, ledger.t());
+            watermark.update(source_ledger_alias, t);
             index.save(&changes, watermark, None, &*store).await?
         };
         let head = stored.head().clone();
         let _moving = held.moving().await;
-        self.publish_vector_head(graph_source_id, Over::Loaded(loaded), &stored, ledger)
+        self.publish_vector_head(graph_source_id, Over::Loaded(loaded), &stored, ledger, t)
             .await?;
         held.published(loaded, stored, changes).await;
         Ok(head)
@@ -877,14 +1003,14 @@ impl crate::Fluree {
             _ => fluree_db_query::vector::DistanceMetric::Cosine,
         };
         let built = self
-            .built_vector_index(
-                &ledger,
-                &source_ledger_alias,
-                &query,
+            .built_vector_index(&VectorIndexOf {
+                ledger: &ledger,
+                ledger_alias: &source_ledger_alias,
+                query: &query,
                 embedding_property,
                 dimensions,
                 metric,
-            )
+            })
             .await?;
         let upserted = built.indexed_count();
         let skipped = built.skipped_count();
@@ -913,7 +1039,7 @@ impl crate::Fluree {
         // 6. Update graph source index record (head pointer): built fresh
         // from the ledger, so a purge's rebuild replaces one at the same `t`.
         let over = if replace { Over::Same } else { Over::Earlier };
-        self.publish_vector_head(graph_source_id, over, &stored, &ledger)
+        self.publish_vector_head(graph_source_id, over, &stored, &ledger, ledger_t)
             .await?;
         index.saved(stored, none);
         self.vector_indexes.hold(graph_source_id, index).await;
@@ -1004,5 +1130,87 @@ impl crate::Fluree {
             warn!(graph_source_id = %record.graph_source_id, %why, "A vector index's file is not deleted");
         }
         (deleted, why)
+    }
+}
+
+#[cfg(all(test, feature = "native", feature = "vector"))]
+mod tests {
+    use super::*;
+    use crate::FlureeBuilder;
+    use serde_json::json;
+
+    /// A build stopped on its way, as a server is that goes away, is gone on
+    /// with by the next sync from the last step published. What changed in
+    /// between is in the index too, whether the build had read it or not.
+    #[tokio::test]
+    async fn a_build_stopped_on_its_way_goes_on_from_there() {
+        const DOCS: usize = 4_500;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let fluree = FlureeBuilder::file(&path).build_async().await.unwrap();
+        fluree.create_ledger("docs").await.unwrap();
+        let doc = |n: usize, is: f32| {
+            json!({ "@id": format!("urn:doc:{n:04}"),
+                    "urn:is": { "@value": [is, 1.0, 2.0], "@type": "@vector" } })
+        };
+        let ledger = fluree.ledger("docs:main").await.unwrap();
+        let docs: Vec<_> = (0..DOCS).map(|n| doc(n, n as f32)).collect();
+        let docs = json!({ "@graph": docs });
+        fluree.insert(ledger, &docs).await.unwrap();
+
+        let query = json!({
+            "where": [{ "@id": "?x", "urn:is": "?v" }],
+            "select": { "?x": ["@id", "urn:is"] }
+        });
+        let config = VectorCreateConfig::new("found", "docs:main", query, "urn:is", 3);
+        let part_built = async {
+            loop {
+                tokio::task::yield_now().await;
+                if let Ok(index) = fluree.load_vector_index("found:main").await {
+                    if !index.is_empty() {
+                        return (index.len(), index.metadata.built.clone());
+                    }
+                }
+            }
+        };
+        let (had, built) = tokio::select! {
+            created = fluree.create_vector_index(config) => panic!("not stopped: {created:?}"),
+            part = part_built => part,
+        };
+        assert!(
+            matches!(built, Built::To(_)) && had < DOCS,
+            "{had}: {built:?}"
+        );
+        drop(fluree);
+
+        // One it had read changes and one goes; one is new, before where it
+        // got to, and one after.
+        let fluree = FlureeBuilder::file(&path).build_async().await.unwrap();
+        let ledger = fluree.ledger("docs:main").await.unwrap();
+        let mut early = doc(0, 0.0);
+        early["@id"] = json!("urn:doc:0000a");
+        let changed = json!({ "@graph": [doc(1, -5.0), early, doc(DOCS, 7.0)] });
+        let ledger = fluree.upsert(ledger, &changed).await.unwrap().ledger;
+        let gone = json!({ "where": { "@id": "urn:doc:0002", "?p": "?o" },
+                           "delete": { "@id": "urn:doc:0002", "?p": "?o" } });
+        let ledger = fluree.update(ledger, &gone).await.unwrap().ledger;
+
+        let synced = fluree.sync_vector_index("found:main").await.unwrap();
+        assert!(!synced.was_full_resync);
+        // Those not read, the last one new among them; then the three changed.
+        assert_eq!(synced.upserted, DOCS + 1 - had + 3);
+        let index = fluree.load_vector_index("found:main").await.unwrap();
+        assert_eq!(index.metadata.built, Built::Whole);
+        assert_eq!(index.watermark.get("docs:main"), Some(ledger.t()));
+        assert_eq!(index.len(), DOCS + 1);
+        let holds = |iri: &str| index.contains("docs:main", iri);
+        assert!(holds("urn:doc:0000a") && holds(&format!("urn:doc:{DOCS}")));
+        assert!(!holds("urn:doc:0002"));
+        let near = index.search(&[-5.0, 1.0, 2.0], 1).unwrap();
+        assert_eq!(&*near[0].iri, "urn:doc:0001", "as it is now");
+
+        // Nothing is left to build.
+        let again = fluree.sync_vector_index("found:main").await.unwrap();
+        assert_eq!(again.upserted, 0);
     }
 }

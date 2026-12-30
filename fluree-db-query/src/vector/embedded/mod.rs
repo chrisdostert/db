@@ -26,7 +26,7 @@ pub use builder::{IncrementalVectorUpdateResult, IncrementalVectorUpdater, Vecto
 pub use error::{Result, VectorError};
 pub use held::{HeldVectorIndexes, HeldVectors};
 pub use index::{
-    PointIdAssigner, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
+    Built, PointIdAssigner, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
     VectorSearchResult,
 };
 pub use stored::{every_file_of, segments_of, Newer, Stored};

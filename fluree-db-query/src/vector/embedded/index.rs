@@ -243,6 +243,17 @@ impl PointIdAssigner {
     }
 }
 
+/// How much of what its indexing query answers a new index has so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Built {
+    /// All of it.
+    #[default]
+    Whole,
+    /// The documents up to this IRI, in their order: those after it are still
+    /// to be read, by whoever syncs the index next.
+    To(Arc<str>),
+}
+
 /// Metadata for a vector index snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VectorIndexMetadata {
@@ -252,6 +263,9 @@ pub struct VectorIndexMetadata {
     pub metric: DistanceMetric,
     /// Number of vectors in the index
     pub vector_count: usize,
+    /// How much of it is built
+    #[serde(default)]
+    pub built: Built,
 }
 
 impl VectorIndexMetadata {
@@ -261,6 +275,7 @@ impl VectorIndexMetadata {
             dimensions,
             metric,
             vector_count,
+            built: Built::Whole,
         }
     }
 }
@@ -342,6 +357,8 @@ pub(crate) type ChangesOf = BTreeMap<Document, Option<Vec<f32>>>;
 #[derive(Debug, Default)]
 pub struct VectorChanges {
     pub(crate) of: ChangesOf,
+    /// How much of the index is built with them, when that changes.
+    pub built: Option<Built>,
 }
 
 impl VectorChanges {
@@ -449,6 +466,9 @@ impl VectorIndex {
             }
         }
         self.metadata.vector_count = self.id_assigner.len();
+        if let Some(built) = changes.built {
+            self.metadata.built = built;
+        }
     }
 
     /// Put a document's vector in the index by its codes, in full as it is in
