@@ -631,6 +631,14 @@ impl ForwardPackReader {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// The pack that holds `id`, when nothing has read it yet.
+    pub(crate) fn unread(&self, id: u64) -> Option<&ContentId> {
+        match &self.find_pack(id)?.inner {
+            PackInner::Lazy { pack_cid, loaded } if loaded.get().is_none() => Some(pack_cid),
+            _ => None,
+        }
+    }
+
     /// Binary search packs by ID to find the one containing `id`.
     fn find_pack(&self, id: u64) -> Option<&PackHandle> {
         let idx = self.packs.partition_point(|p| p.first_id <= id);

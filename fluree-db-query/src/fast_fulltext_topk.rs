@@ -443,6 +443,10 @@ fn search(
     }
 
     let gv = ctx.one_graph_view();
+    store.fetch_names_ahead(
+        page.iter().map(|f| f.s_id),
+        page.iter().map(|f| f.string_id as u32),
+    );
     let mut cols: Vec<Vec<Binding>> = Vec::with_capacity(schema.len());
     for var in schema.iter() {
         let mut col = Vec::with_capacity(page.len());

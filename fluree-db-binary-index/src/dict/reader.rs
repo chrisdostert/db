@@ -664,6 +664,28 @@ impl DictTreeReader {
         Ok(results)
     }
 
+    /// Fetch, side by side, those of the leaves at `addresses` that are not
+    /// in memory.
+    pub(crate) fn fetch_ahead<'a>(&self, addresses: impl IntoIterator<Item = &'a str>) {
+        let LeafSource::Cas { cs, cids } = &self.leaf_source else {
+            return;
+        };
+        #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+        if cs.miss_register().is_some() {
+            return;
+        }
+        let wanted = addresses
+            .into_iter()
+            .filter(|address| {
+                let key = xxhash_rust::xxh3::xxh3_128(address.as_bytes());
+                let cache = self.global_cache.as_ref();
+                cache.is_none_or(|cache| cache.get_dict_leaf(key).is_none())
+            })
+            .filter_map(|address| cids.get(address).cloned())
+            .collect();
+        crate::read::binary_index_store::fetch_side_by_side(cs, wanted, "dictionary read ahead");
+    }
+
     fn lookup_keys_batched(&self, key_refs: &[&[u8]]) -> io::Result<Vec<Option<u64>>> {
         const SLOW_BATCH_WARN_MS: u64 = 250;
 
@@ -687,6 +709,9 @@ impl DictTreeReader {
                 }
             }
             find_leaf += clock.lap();
+            let touched = layer.clone().zip(&key_indices_by_leaf);
+            let touched = touched.filter(|(_, keys)| !keys.is_empty());
+            self.fetch_ahead(touched.map(|(leaf, _)| self.branch.leaves[leaf].address.as_str()));
 
             for (leaf_idx, key_indices) in layer.zip(&key_indices_by_leaf) {
                 if key_indices.is_empty() {

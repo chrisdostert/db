@@ -50,6 +50,9 @@ const HOT_REMOTE_LEAF_PROMOTION_TOUCHES: usize = 2;
 /// held whole, some megabytes, until it is written to the disk cache.
 #[cfg(not(target_arch = "wasm32"))]
 const FETCHED_AHEAD: usize = 8;
+/// How many leaves a reader has fetched before it opens the first of them
+/// ([`BinaryIndexStore::ahead`]).
+const LEAVES_AHEAD: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const CAS_HELPER_RUNTIME_THREADS: usize = 2;
 
@@ -416,6 +419,34 @@ async fn prefetch_all(
         .await;
     count
 }
+
+/// Fetch `wanted`, files this machine does not hold, side by side; blocks
+/// until they are here, so that a reader that knows what it reads next waits
+/// for storage once and not once a file. One alone, its read fetches as soon;
+/// one that could not be fetched, its read fetches.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_side_by_side(
+    cs: &Arc<dyn ContentStore>,
+    wanted: Vec<ContentId>,
+    what: &'static str,
+) {
+    if wanted.len() < 2 {
+        return;
+    }
+    let cs = Arc::clone(cs);
+    let fetched = run_sync_on_runtime(async move {
+        let budget = Arc::new(tokio::sync::Semaphore::new(FETCHED_AHEAD));
+        prefetch_all(&cs, wanted, &budget, what).await;
+        Ok(())
+    });
+    if let Err(error) = fetched {
+        tracing::debug!(%error, what, "not read ahead");
+    }
+}
+
+/// No thread to block: a miss is fetched and the read retried.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fetch_side_by_side(_: &Arc<dyn ContentStore>, _: Vec<ContentId>, _: &'static str) {}
 
 /// Memo behind [`BinaryIndexStore::predicate_id_for_sid`]: the map, and per
 /// namespace code the name lengths (mod 64) its predicates have, so most IRIs
@@ -1410,12 +1441,7 @@ impl BinaryIndexStore {
             ),
         >,
     ) {
-        #[cfg(feature = "residency")]
-        if self.residency_mode() {
-            return;
-        }
-        let (Some(cs), Some(branch)) = (self.cas.as_ref(), self.dedicated_branch(g_id, order))
-        else {
+        let Some(branch) = self.dedicated_branch(g_id, order) else {
             return;
         };
         let cmp = crate::format::run_record_v2::cmp_v2_for_order(order);
@@ -1423,6 +1449,37 @@ impl BinaryIndexStore {
             .into_iter()
             .flat_map(|(least, most)| branch.find_leaves_in_range(&least, &most, cmp))
             .collect();
+        self.fetch_leaves(branch, leaves);
+    }
+
+    /// `leaves` of `branch`, for a reader that opens each in turn: the next
+    /// some of them are fetched side by side as it comes to them, so that it
+    /// waits for storage once for those and not once a leaf.
+    pub fn ahead<'a>(
+        &'a self,
+        branch: &'a BranchManifest,
+        leaves: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let leaves: Vec<usize> = leaves.into_iter().collect();
+        (0..leaves.len()).map(move |at| {
+            if at % LEAVES_AHEAD == 0 {
+                let next = leaves[at..].iter().take(LEAVES_AHEAD).copied();
+                self.fetch_leaves(branch, next);
+            }
+            leaves[at]
+        })
+    }
+
+    /// Fetch, side by side, those of `leaves` of `branch` that this machine
+    /// does not hold.
+    fn fetch_leaves(&self, branch: &BranchManifest, leaves: impl IntoIterator<Item = usize>) {
+        let Some(cs) = self.cas.as_ref() else {
+            return;
+        };
+        #[cfg(feature = "residency")]
+        if self.residency_mode() {
+            return;
+        }
         let held = |cid: &ContentId| {
             let leaf_id = xxhash_rust::xxh3::xxh3_128(cid.to_bytes().as_ref());
             let cache = self.leaflet_cache.as_ref();
@@ -1434,19 +1491,7 @@ impl BinaryIndexStore {
             .filter(|cid| !held(cid))
             .cloned()
             .collect();
-        // One alone, its read fetches as soon.
-        if wanted.len() < 2 {
-            return;
-        }
-        let cs = Arc::clone(cs);
-        let fetched = run_sync_on_runtime(async move {
-            let budget = Arc::new(tokio::sync::Semaphore::new(FETCHED_AHEAD));
-            prefetch_all(&cs, wanted, &budget, "leaf read ahead").await;
-            Ok(())
-        });
-        if let Err(error) = fetched {
-            tracing::debug!(%error, "leaves not read ahead");
-        }
+        fetch_side_by_side(cs, wanted, "leaf read ahead");
     }
 
     /// No thread to block: a miss is fetched and the read retried.
@@ -2568,6 +2613,54 @@ impl BinaryIndexStore {
             )
         })?;
         Ok((ns_code, suffix))
+    }
+
+    /// Fetch, side by side, the dictionary files that hold the names of
+    /// `subjects` and the values of `strings` and are not on this machine: for
+    /// a reader about to resolve many, one after another.
+    pub fn fetch_names_ahead(
+        &self,
+        subjects: impl IntoIterator<Item = u64>,
+        strings: impl IntoIterator<Item = u32>,
+    ) {
+        let Some(cs) = self.cas.as_ref() else {
+            return;
+        };
+        #[cfg(feature = "residency")]
+        if self.residency_mode() {
+            return;
+        }
+        let mut wanted = std::collections::BTreeSet::new();
+        for s_id in subjects {
+            let id = fluree_db_core::subject_id::SubjectId::from_u64(s_id);
+            if let Some(packs) = self.dicts.subject_forward_packs.get(&id.ns_code()) {
+                wanted.extend(packs.unread(id.local_id()));
+            }
+        }
+        for str_id in strings {
+            wanted.extend(self.dicts.string_forward_packs.unread(u64::from(str_id)));
+        }
+        fetch_side_by_side(
+            cs,
+            wanted.into_iter().cloned().collect(),
+            "names read ahead",
+        );
+    }
+
+    /// Fetch, side by side, what finding the ids of `names` (a namespace's
+    /// code and the rest of the name) reads and is not in memory: for a reader
+    /// about to look up many, one after another.
+    pub fn fetch_ids_ahead<'a>(&self, names: impl IntoIterator<Item = (u16, &'a str)>) {
+        let Some(tree) = &self.dicts.subject_reverse_tree else {
+            return;
+        };
+        let keys: Vec<Vec<u8>> = names
+            .into_iter()
+            .map(|(ns, name)| crate::dict::reverse_leaf::subject_reverse_key(ns, name.as_bytes()))
+            .collect();
+        if keys.len() > 1 {
+            tree.fetch_ahead(tree.touched_leaf_addresses(keys.iter().map(Vec::as_slice)));
+        }
     }
 
     /// Resolve a subject ID (u64) to its full IRI string.
@@ -7451,6 +7544,93 @@ pub(crate) mod tests {
             binary_store.open_leaf_handle(cid, None, false).unwrap();
         }
         assert_eq!(store.get_calls(), 16);
+    }
+
+    /// The ids of many names, and the values of many ids, wait for storage
+    /// once and not once a dictionary file, and each file is fetched once.
+    #[test]
+    fn what_many_lookups_read_is_fetched_side_by_side() {
+        use crate::dict::reader::LeafSource;
+        use crate::format::wire_helpers::PackBranchEntry;
+
+        const DELAY: Duration = Duration::from_millis(50);
+        const FILES: u32 = 12;
+        let store = CountingContentStore::with_get_delay(DELAY);
+        let cached: Arc<dyn ContentStore> =
+            Arc::new(fluree_db_core::disk_cache::CachedContentStore::new(
+                Arc::new(store.clone()),
+                fluree_db_core::disk_cache::DiskArtifactCache::for_dir(&temp_cache_dir()),
+            ));
+        let put = |bytes: Vec<u8>| {
+            let store = store.clone();
+            run_sync_on_runtime(async move {
+                let put = store.put(ContentKind::IndexLeaf, &bytes).await;
+                put.map_err(storage_io_error)
+            })
+            .unwrap()
+        };
+
+        let name = |i: u32| format!("subject-{i:04}");
+        let entries = (0..FILES * 10).map(|i| crate::dict::reverse_leaf::ReverseEntry {
+            key: crate::dict::reverse_leaf::subject_reverse_key(2, name(i).as_bytes()),
+            id: u64::from(i),
+        });
+        let built = crate::dict::builder::build_reverse_tree(entries.collect(), 300).unwrap();
+        let leaves = built.leaves.len();
+        assert!(leaves > 8, "{leaves}");
+        let addresses = built.branch.leaves.iter().map(|l| l.address.clone());
+        let cids = addresses
+            .zip(built.leaves.iter().map(|l| put(l.bytes.clone())))
+            .collect();
+        let cs = Arc::clone(&cached);
+        let tree = DictTreeReader::new(built.branch, LeafSource::Cas { cs, cids });
+
+        let packs: Vec<PackBranchEntry> = (0..FILES)
+            .map(|i| {
+                let value = format!("value-{i}");
+                let entries = [(u64::from(i), value.as_bytes())];
+                let bytes = crate::dict::forward_pack::encode_forward_pack(
+                    &entries,
+                    crate::dict::forward_pack::KIND_STRING_FWD,
+                    0,
+                    4096,
+                );
+                PackBranchEntry {
+                    first_id: u64::from(i),
+                    last_id: u64::from(i),
+                    pack_cid: put(bytes.unwrap()),
+                }
+            })
+            .collect();
+        let values = {
+            let cs = Arc::clone(&cached);
+            run_sync_on_runtime(async move {
+                let kind = crate::dict::forward_pack::KIND_STRING_FWD;
+                ForwardPackReader::from_pack_refs(cs, &packs, kind, 0).await
+            })
+        };
+        let mut binary_store = empty_store(cached);
+        binary_store.dicts_mut().subject_reverse_tree = Some(Arc::new(tree));
+        binary_store.dicts_mut().string_forward_packs = values.unwrap();
+
+        let names: Vec<String> = (0..FILES * 10).map(name).collect();
+        let began = std::time::Instant::now();
+        binary_store.fetch_ids_ahead(names.iter().map(|n| (2, n.as_str())));
+        assert!(began.elapsed() < DELAY * 5, "{:?}", began.elapsed());
+        assert_eq!(store.get_calls(), leaves);
+        for (i, name) in names.iter().enumerate() {
+            let id = binary_store.find_subject_id_by_parts(2, name).unwrap();
+            assert_eq!(id, Some(i as u64));
+        }
+
+        let began = std::time::Instant::now();
+        binary_store.fetch_names_ahead([], 0..FILES);
+        assert!(began.elapsed() < DELAY * 5, "{:?}", began.elapsed());
+        for i in 0..FILES {
+            let value = binary_store.resolve_string_value(i).unwrap();
+            assert_eq!(value, format!("value-{i}"));
+        }
+        assert_eq!(store.get_calls(), leaves + FILES as usize);
     }
 
     /// One leaf-open miss on a large routed scan registers a BOUNDED

@@ -2058,6 +2058,7 @@ impl Operator for NestedLoopJoinOperator {
                 ctx.check_cancelled()?;
                 match self.left.next_batch(ctx).await? {
                     Some(batch) => {
+                        self.fetch_ids_ahead(ctx, &batch);
                         self.current_left_batch = Some(Arc::new(batch));
                         self.current_left_row = 0;
                         // New batch loaded: reset stored index cache.
@@ -2576,6 +2577,24 @@ impl NestedLoopJoinOperator {
         }
     }
 
+    /// Fetch, side by side, what finding the ids of the names `left` joins on
+    /// reads, whichever path then looks each up.
+    fn fetch_ids_ahead(&self, ctx: &ExecutionContext<'_>, left: &Batch) {
+        let Some(store) = ctx.binary_store() else {
+            return;
+        };
+        let cols = [self.subject_left_col, self.object_left_col];
+        let joined = cols.into_iter().flatten();
+        let joined = joined.filter_map(|col| left.column_by_idx(col)).flatten();
+        store.fetch_ids_ahead(joined.filter_map(|binding| match binding {
+            Binding::Sid { sid, .. }
+            | Binding::IriMatch {
+                primary_sid: sid, ..
+            } => Some((sid.namespace_code, &*sid.name)),
+            _ => None,
+        }));
+    }
+
     /// Resolve keys accumulated unresolved. Rows whose key has no id go to
     /// the per-row path, as they would have when accumulated.
     fn resolve_accumulated_keys(&mut self, ctx: &ExecutionContext<'_>) {
@@ -3075,7 +3094,7 @@ impl NestedLoopJoinOperator {
             return Ok(());
         };
         let proj = fluree_db_binary_index::ColumnProjection::all();
-        for leaf_idx in leaf_range {
+        for leaf_idx in store.ahead(branch, leaf_range) {
             ctx.check_cancelled()?;
             let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], false)?;
             for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
@@ -3358,14 +3377,13 @@ impl NestedLoopJoinOperator {
             );
         }
 
-        for leaf_idx in leaf_range {
+        let holds = |leaf: &usize| {
+            let leaf = &branch.leaves[*leaf];
+            !check_leaves || psot_leaf_may_hold_subjects(leaf, p_id, unique_s_ids, need_replay)
+        };
+        for leaf_idx in store.ahead(branch, leaf_range.filter(holds)) {
             ctx.check_cancelled()?;
             let leaf_entry = &branch.leaves[leaf_idx];
-            if check_leaves
-                && !psot_leaf_may_hold_subjects(leaf_entry, p_id, unique_s_ids, need_replay)
-            {
-                continue;
-            }
             leaves_opened += 1;
             let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
@@ -5290,7 +5308,7 @@ fn pooled_subject_probe(
     let proj = ColumnProjection::all();
     let mut out = Vec::new();
     let mut verdicts = ObjectVerdicts::default();
-    for leaf_idx in leaf_range {
+    for leaf_idx in store.ahead(branch, leaf_range) {
         ctx.check_cancelled()?;
         let leaf = prepare_leaf_for_scan(store, &branch.leaves[leaf_idx], false)?;
         for (leaflet_idx, entry) in leaf.dir().entries.iter().enumerate() {
@@ -5427,7 +5445,7 @@ fn for_each_object_probe_match_by_fact(
 
     let need_replay = ctx.to_t < store.max_t();
     let replay_to = need_replay.then_some(ctx.to_t);
-    for leaf_idx in leaf_indices {
+    for leaf_idx in store.ahead(branch, leaf_indices) {
         ctx.check_cancelled()?;
         let leaf_entry = &branch.leaves[leaf_idx];
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
@@ -5757,12 +5775,12 @@ fn batched_subject_probe_binary_uncharged(
     let mut leaves_opened = 0u64;
     let mut verdicts = ObjectVerdicts::default();
 
-    for leaf_idx in leaf_range {
+    let holds = |leaf: &usize| {
+        psot_leaf_may_hold_subjects(&branch.leaves[*leaf], p_id, &unique_s_ids, need_replay)
+    };
+    for leaf_idx in store.ahead(branch, leaf_range.filter(holds)) {
         ctx.check_cancelled()?;
         let leaf_entry = &branch.leaves[leaf_idx];
-        if !psot_leaf_may_hold_subjects(leaf_entry, p_id, &unique_s_ids, need_replay) {
-            continue;
-        }
         leaves_opened += 1;
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
@@ -6206,12 +6224,12 @@ fn batched_subject_star_spot_uncharged(
     let (mut leaflets_read, mut leaflets_replayed, mut leaflets_skipped) = (0u64, 0u64, 0u64);
     let mut leaves_opened = 0u64;
 
-    for leaf_idx in leaf_range {
+    let holds = |leaf: &usize| {
+        spot_leaf_may_hold_subjects(&branch.leaves[*leaf], &unique_s_ids, need_replay)
+    };
+    for leaf_idx in store.ahead(branch, leaf_range.filter(holds)) {
         ctx.check_cancelled()?;
         let leaf_entry = &branch.leaves[leaf_idx];
-        if !spot_leaf_may_hold_subjects(leaf_entry, &unique_s_ids, need_replay) {
-            continue;
-        }
         leaves_opened += 1;
         let leaf = prepare_leaf_for_scan(store, leaf_entry, need_replay)?;
 
