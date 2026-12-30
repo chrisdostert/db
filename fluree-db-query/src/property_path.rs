@@ -1941,7 +1941,7 @@ impl Operator for PropertyPathOperator {
                 }
             }
 
-            let batch = crate::dataset_operator::stamp_if_armed(
+            let batch = crate::dataset_operator::stamp_path(
                 Batch::new(self.in_schema.clone(), columns)?,
                 ctx,
             )?;
@@ -2014,7 +2014,7 @@ impl Operator for PropertyPathOperator {
                     }
                 }
 
-                let batch = crate::dataset_operator::stamp_if_armed(
+                let batch = crate::dataset_operator::stamp_path(
                     Batch::new(self.in_schema.clone(), columns)?,
                     ctx,
                 )?;

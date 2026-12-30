@@ -896,9 +896,9 @@ impl From<Arc<str>> for ComparableValue {
 // =============================================================================
 
 /// A reference minted by an expression (`BIND(<iri> AS ?x)`, `IRI(..)`,
-/// `DATATYPE(..)`) is encoded in the ACTIVE snapshot's space. Inside a
-/// cross-ledger SERVICE or multi-ledger GRAPH body every scan output is
-/// stamped to `IriMatch`, and `Sid` vs `IriMatch` never compares equal — so
+/// `DATATYPE(..)`) is encoded in the ACTIVE snapshot's space. Where scans
+/// stamp what they bind ([`ExecutionContext::stamps_provenance`]) every scan
+/// output is an `IriMatch`, and `Sid` vs `IriMatch` never compares equal — so
 /// the minted term carries provenance too, or the fused-BIND clobber check
 /// and `?x = ?y` drop rows that should join. Stamped in the active snapshot's
 /// own ledger (the SERVICE path switches it to the target; the GRAPH path
@@ -908,7 +908,7 @@ fn stamp_minted(
     binding: Binding,
     ctx: Option<&ExecutionContext<'_>>,
 ) -> crate::error::Result<Binding> {
-    let Some(ctx) = ctx.filter(|c| c.scan_provenance_ledger.is_some()) else {
+    let Some(ctx) = ctx.filter(|c| c.stamps_provenance()) else {
         return Ok(binding);
     };
     let Binding::Sid { sid, .. } = binding else {

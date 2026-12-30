@@ -585,35 +585,35 @@ fn stamp_row_facts(
     Ok(facts)
 }
 
-/// Stamp `batch` in the ledger a cross-ledger SERVICE body executes against,
-/// when the context arms per-scan provenance (`scan_provenance_ledger`); a
-/// pass-through everywhere else. For binding producers that are not wrapped
-/// by a `DatasetOperator` (property paths) but emit target-encoded `Sid`s.
-pub(crate) fn stamp_if_armed(batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
-    match &ctx.scan_provenance_ledger {
-        Some(ledger_id) => stamp_provenance(batch, ledger_id, ctx),
-        None => Ok(batch),
+/// Stamp what a path bound in the ledger it walked, where scans stamp what
+/// they bind ([`ExecutionContext::stamps_provenance`]); a pass-through
+/// everywhere else. A path is not wrapped by a `DatasetOperator`, and emits
+/// that ledger's own `Sid`s.
+pub(crate) fn stamp_path(batch: Batch, ctx: &ExecutionContext<'_>) -> Result<Batch> {
+    if !ctx.stamps_provenance() {
+        return Ok(batch);
     }
+    let walked = Arc::from(ctx.path_snapshot()?.ledger_id.as_str());
+    stamp_provenance(batch, &walked, ctx)
 }
 
-/// Stamp the raw `Sid`s of a parent row, or a column of them, in the REQUESTER's ledger (the context's
-/// active snapshot) before it seeds a body that executes against another
-/// ledger. Inside such a body every reference is namespace-neutral; a
-/// requester-encoded `Sid` copied into a body column (`BIND(?parent AS ?x)`)
-/// would otherwise be decoded through the target's table at the boundary.
-/// An undecodable `Sid` is left as is.
-pub(crate) fn stamp_seed(bindings: Vec<Binding>, ctx: &ExecutionContext<'_>) -> Vec<Binding> {
-    let requester: Arc<str> = Arc::from(ctx.active_snapshot.ledger_id.as_str());
-    bindings
-        .into_iter()
-        .map(|b| match b {
-            Binding::Sid { sid, .. } => match ctx.decode_sid(&sid) {
-                Some(iri) => Binding::iri_match(iri, sid, Arc::clone(&requester)),
-                None => Binding::sid(sid),
-            },
-            other => other,
-        })
-        .collect()
+/// Stamp a raw `Sid` in the REQUESTER's ledger (the context's active snapshot):
+/// a parent row's, before it seeds a body that executes against another
+/// ledger, or one a producer other than a scan binds. Inside such a scope
+/// every reference is namespace-neutral; a requester-encoded `Sid` copied into
+/// a body column (`BIND(?parent AS ?x)`) would otherwise be decoded through the
+/// target's table at the boundary. An undecodable `Sid` is left as is.
+pub(crate) fn stamp_seed(binding: Binding, ctx: &ExecutionContext<'_>) -> Binding {
+    match binding {
+        Binding::Sid { sid, .. } => match ctx.decode_sid(&sid) {
+            Some(iri) => {
+                let requester = Arc::from(ctx.active_snapshot.ledger_id.as_str());
+                Binding::iri_match(iri, sid, requester)
+            }
+            None => Binding::sid(sid),
+        },
+        other => other,
+    }
 }
 
 /// Stamp a single binding with ledger provenance.

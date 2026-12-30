@@ -43,12 +43,26 @@ const SHAPES: &[&str] = &[
     "VALUES (?s ?k) { (w:city1 w:land1) (UNDEF w:land2) } ?s w:in ?k",
     "?s w:name ?n BIND(IRI(CONCAT(STR(?s), \"x\")) AS ?x) FILTER(STRSTARTS(STR(?s), \"http://world.example/\"))",
     "BIND(w:city2 AS ?s) ?s w:in ?l",
+    "BIND(w:city2 AS ?s) OPTIONAL { ?s w:in ?l . ?l w:name ?ln }",
+    "BIND(w:land1 AS ?k) ?s w:in ?l FILTER(?l = ?k)",
+    "?s w:in ?l BIND(w:land1 AS ?k) FILTER(sameTerm(?l, ?k))",
+    "?s w:in ?l BIND(w:land1 AS ?l2) MINUS { ?l2 w:in w:earth . ?s w:in ?l2 }",
+    "w:city1 w:in+ ?l OPTIONAL { ?l w:name ?n }",
+    "w:city1 w:in+ ?l . ?s w:in ?l",
+    "?s w:in ?l . w:city1 w:in+ ?l2 FILTER(?l = ?l2)",
+    "?s w:in+ ?l MINUS { ?s w:in ?l }",
     "{ SELECT ?l (COUNT(?s) AS ?c) WHERE { ?s w:in ?l } GROUP BY ?l HAVING(?l != w:land1) }",
     "{ SELECT ?s ?z WHERE { ?s w:rank ?z } ORDER BY DESC(?z) LIMIT 3 }",
     "{ SELECT DISTINCT ?l WHERE { ?s w:in ?l } }",
     "?r rdf:reifies <<( ?s w:in ?l )>> ; w:source ?w",
     "?r rdf:reifies <<( w:city1 w:in ?l )>>",
     "?r rdf:reifies ?t",
+    "?r rdf:reifies <<( ?s w:in ?l )>> . ?l w:name ?n",
+    "?r rdf:reifies <<( ?s w:in ?l )>> OPTIONAL { ?s w:near ?m . ?m w:in ?l }",
+    "?r rdf:reifies ?t . ?r2 rdf:reifies ?t FILTER(?r = ?r2)",
+    "?r rdf:reifies ?t BIND(SUBJECT(?t) AS ?s) OPTIONAL { ?s w:near ?m . ?m w:name ?n }",
+    "{ SELECT ?l (SAMPLE(?s) AS ?one) WHERE { ?s w:in ?l FILTER(?s = w:city1) } GROUP BY ?l } OPTIONAL { ?one w:name ?n }",
+    "?s w:size ?z OPTIONAL { ?s w:size ?z ; w:rank ?k }",
 ];
 
 async fn insert(fluree: &MemoryFluree, ledger: &str, data: &str) {
@@ -147,6 +161,22 @@ async fn another_ledgers_graph_answers_as_that_ledger_does() {
     }
 }
 
+/// A named graph of another ledger beside it changes nothing a default graph
+/// answers: a name is one term however it was bound.
+#[tokio::test]
+async fn a_default_graph_answers_the_same_beside_another_ledger() {
+    for indexed in [true, false] {
+        let (fluree, own, world) = seeded(indexed).await;
+        let alone = dataset(&fluree, &world, None).await;
+        let beside = dataset(&fluree, &world, Some(&own)).await;
+        for shape in SHAPES {
+            let expected = rows(&fluree, &alone, shape).await;
+            let got = rows(&fluree, &beside, shape).await;
+            assert_eq!(got, expected, "indexed {indexed}: {shape}");
+        }
+    }
+}
+
 /// Names enter the block from the default graph and leave it for a join
 /// outside, a row at a time or many.
 #[tokio::test]
@@ -172,6 +202,9 @@ async fn names_cross_into_the_other_ledger_and_back() {
             format!("GRAPH <{world}> {{ ?c w:name ?n }} ?who o:lives ?c"),
             format!("?who o:lives ?c {{ {{ ?c o:name ?n }} UNION {{ GRAPH <{world}> {{ ?c w:name ?n }} }} }}"),
             format!("?who o:lives ?c GRAPH <{world}> {{ ?d w:name ?n FILTER(?c = ?d) }}"),
+            format!("?own o:name ?name BIND(?own AS ?who) ?who o:lives ?c OPTIONAL {{ ?who o:lives ?c GRAPH <{world}> {{ ?c w:name ?n }} }}"),
+            format!("{{ BIND(o:mine AS ?who) }} UNION {{ BIND(IRI(\"{OWN}yours\") AS ?who) }} OPTIONAL {{ ?who o:lives ?c . GRAPH <{world}> {{ ?c w:name ?n }} }}"),
+            format!("?who (o:lives|o:none)+ ?c OPTIONAL {{ ?who o:lives ?c GRAPH <{world}> {{ ?c w:name ?n }} }}"),
         ] {
             assert_eq!(named(rows(&fluree, &both, &body).await), lives, "{body}");
         }

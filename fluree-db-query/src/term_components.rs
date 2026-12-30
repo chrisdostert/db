@@ -17,15 +17,25 @@
 //!
 //! Terms the index has not interned yet appear only in novelty's links; they
 //! are offered alongside the dictionary's: those of the row's subject when it
-//! is known, else all of them, collected once, when a row first needs them. Output is emitted a batch at a time, resuming mid-row, and
-//! the dictionary reads a batch caches are charged to the query budget.
+//! is known, else all of them, collected once, when a row first needs them.
+//! Output is emitted a batch at a time, resuming mid-row, and the dictionary
+//! reads a batch caches are charged to the query budget.
+//!
+//! Handles are one ledger's own. Where the scope's scans stamp what they bind
+//! (a dataset that spans ledgers), the same lookup runs in the context of each
+//! graph's ledger, and its terms are offered materialized, in the query's
+//! names.
 
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
+use crate::dataset::ActiveGraphs;
 use crate::error::{QueryError, Result};
 use crate::fast_path_outcome::{stamp_fast_path, FastPathFallback, FastPathOutcome};
-use crate::ir::{Component, TermComponentsPattern};
+use crate::ir::respell::Respelling;
+use crate::ir::{Component, Pattern, TermComponentsPattern};
+use crate::object_binding::ScopeCrossing;
 use crate::operator::{BoxedOperator, Operator, OperatorState};
+use crate::seed::SeedOperator;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
 use fluree_db_binary_index::BinaryIndexStore;
@@ -54,8 +64,9 @@ struct EncodedConstants {
     o: Option<(u16, u64)>,
 }
 
-/// A term only novelty's links name: encoded under its provisional handle
-/// when dictionary novelty gives it one, else materialized.
+/// A term no dictionary of the query's store names: one only novelty's links
+/// hold, encoded under its provisional handle when dictionary novelty gives it
+/// one, or one of another ledger, materialized.
 struct NoveltyTerm {
     term: Arc<TripleTermValue>,
     encoded: Option<(u64, TermKey)>,
@@ -244,16 +255,76 @@ impl TermComponentsOperator {
                     }
                 })
                 .collect();
-            if let Some(cursor) = self.row_cursor(row, ctx)? {
+            let members = match self.value(&row, self.pattern.term) {
+                None => self.member_terms(&row, ctx).await?,
+                Some(_) => None,
+            };
+            if let Some(cursor) = self.row_cursor(row, members, ctx)? {
                 return Ok(Some(cursor));
             }
         }
     }
 
-    /// Where `row`'s candidates come from; `None` when it has none.
+    /// The terms `row` can match in the ledgers this scope reads, each found
+    /// as that ledger's own queries find them; `None` where the scope reads
+    /// one ledger and its handles are the query's.
+    async fn member_terms(
+        &mut self,
+        row: &[Binding],
+        ctx: &ExecutionContext<'_>,
+    ) -> Result<Option<Arc<Vec<NoveltyTerm>>>> {
+        let graphs = match ctx.active_graphs() {
+            ActiveGraphs::Many(graphs) if ctx.stamps_provenance() && !ctx.is_history_range() => {
+                graphs
+            }
+            _ => return Ok(None),
+        };
+        let mut terms: HashSet<Arc<TripleTermValue>> = HashSet::new();
+        for graph in graphs {
+            let member = ctx.within_member(graph);
+            let names = Respelling::new(ctx.original_snapshot, graph.snapshot);
+            let mut seed = row[..self.child_width].to_vec();
+            names.bindings(&mut seed);
+            let schema = Arc::from(&self.schema[..self.child_width]);
+            let respelled = names.patterns(&[Pattern::TermComponents(self.pattern.clone())]);
+            let Some(Pattern::TermComponents(pattern)) = respelled.into_iter().next() else {
+                unreachable!("a respelled pattern is of its own kind");
+            };
+            let mut lookup = Self::new(Box::new(SeedOperator::from_row(schema, seed)), pattern);
+            lookup.open(&member).await?;
+            let crossing = ScopeCrossing::across_ledgers(ctx, &member);
+            let back = Respelling::new(graph.snapshot, ctx.original_snapshot);
+            while let Some(batch) = lookup.next_batch(&member).await? {
+                let found = batch.column(self.pattern.term).unwrap_or_default();
+                let mut found = crossing.leave_column(found, None)?;
+                back.bindings(&mut found);
+                terms.extend(found.into_iter().filter_map(|term| match term {
+                    Binding::Lit {
+                        val: FlakeValue::TripleTerm(term),
+                        ..
+                    } => Some(term),
+                    _ => None,
+                }));
+            }
+            lookup.close();
+        }
+        let terms: Vec<NoveltyTerm> = terms
+            .into_iter()
+            .map(|term| NoveltyTerm {
+                term,
+                encoded: None,
+            })
+            .collect();
+        self.cache_bytes += charge(&terms, ctx)?;
+        Ok(Some(Arc::new(terms)))
+    }
+
+    /// Where `row`'s candidates come from, `members` when
+    /// [`Self::member_terms`] found them; `None` when it has none.
     fn row_cursor(
         &mut self,
         row: Vec<Binding>,
+        members: Option<Arc<Vec<NoveltyTerm>>>,
         ctx: &ExecutionContext<'_>,
     ) -> Result<Option<RowCursor>> {
         let cursor = |row, t, single, found| RowCursor {
@@ -303,6 +374,11 @@ impl TermComponentsOperator {
             ))),
             // Bound to something that is not a term.
             Some(_) => Ok(None),
+            None if members.is_some() => {
+                let mut cursor = cursor(row, 0, None, None);
+                cursor.novelty = members;
+                Ok(Some(cursor))
+            }
             None => {
                 let found = match self.store.clone() {
                     Some(store) => self.dictionary_candidates(&row, &store, ctx)?,
@@ -449,10 +525,10 @@ impl TermComponentsOperator {
                     );
                 };
                 match ctx.active_graphs() {
-                    crate::dataset::ActiveGraphs::Single => {
+                    ActiveGraphs::Single => {
                         visit(ctx.overlay(), ctx.binary_g_id, ctx.to_t);
                     }
-                    crate::dataset::ActiveGraphs::Many(graphs) => {
+                    ActiveGraphs::Many(graphs) => {
                         for g in graphs {
                             visit(g.overlay, g.g_id, g.to_t);
                         }
@@ -676,11 +752,17 @@ impl TermComponentsOperator {
                     1 => Binding::EncodedPid { p_id: key.p_id },
                     _ => crate::eval::rdf::term_object_binding(key, t, ctx)?,
                 },
-                (Component::Var(_), Candidate::Materialized(term)) => match position {
-                    0 => Binding::sid(term.s.clone()),
-                    1 => Binding::sid(term.p.clone()),
-                    _ => Binding::term_object(term),
-                },
+                (Component::Var(_), Candidate::Materialized(term)) => {
+                    let bound = match position {
+                        0 => Binding::sid(term.s.clone()),
+                        1 => Binding::sid(term.p.clone()),
+                        _ => Binding::term_object(term),
+                    };
+                    match ctx.stamps_provenance() {
+                        true => crate::dataset_operator::stamp_seed(bound, ctx),
+                        false => bound,
+                    }
+                }
             };
             let Component::Var(v) = component else {
                 continue;

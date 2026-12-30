@@ -265,6 +265,8 @@ pub struct DataSet<'a> {
     /// ledger's union default graph is not named by the query; see
     /// [`Self::implicit`].
     explicit: bool,
+    /// Whether the default and named graphs are of more than one ledger.
+    spans_ledgers: bool,
     /// Reads any other name as one of the above
     /// ([`DataSet::with_name_resolver`]).
     name_resolver: Option<GraphNameResolver<'a>>,
@@ -296,6 +298,7 @@ impl<'a> DataSet<'a> {
             named_graphs: HashMap::new(),
             named_graph_aliases: HashMap::new(),
             explicit: true,
+            spans_ledgers: false,
             name_resolver: None,
         }
     }
@@ -330,14 +333,21 @@ impl<'a> DataSet<'a> {
 
     /// Add a default graph
     pub fn with_default_graph(mut self, graph: GraphRef<'a>) -> Self {
+        self.count_ledger(&graph);
         self.default_graphs.push(graph);
         self
     }
 
     /// Add a named graph
     pub fn with_named_graph(mut self, iri: impl Into<Arc<str>>, graph: GraphRef<'a>) -> Self {
+        self.count_ledger(&graph);
         self.named_graphs.insert(iri.into(), graph);
         self
+    }
+
+    fn count_ledger(&mut self, added: &GraphRef<'a>) {
+        let mut held = self.default_graphs.iter().chain(self.named_graphs.values());
+        self.spans_ledgers |= held.next().is_some_and(|g| g.ledger_id != added.ledger_id);
     }
 
     /// Add a name that resolves to `graph` for `GRAPH <name>` without being
@@ -472,6 +482,7 @@ impl<'a> DataSet<'a> {
                 .map(|(iri, g)| (Arc::clone(iri), patch(g)))
                 .collect(),
             explicit: self.explicit,
+            spans_ledgers: self.spans_ledgers,
             name_resolver: self.name_resolver.as_ref().map(|resolver| {
                 let resolve: Arc<ResolveGraphName<'b>> = resolver.0.clone();
                 GraphNameResolver(resolve)
@@ -530,15 +541,7 @@ impl<'a> DataSet<'a> {
     /// stamp inner results with their home ledger so the formatter decodes
     /// SIDs against the correct namespace table.
     pub fn spans_multiple_ledgers(&self) -> bool {
-        let mut first: Option<&str> = None;
-        for graph in self.default_graphs.iter().chain(self.named_graphs.values()) {
-            match first {
-                None => first = Some(graph.ledger_id.as_ref()),
-                Some(f) if f != graph.ledger_id.as_ref() => return true,
-                _ => {}
-            }
-        }
-        false
+        self.spans_ledgers
     }
 
     /// The member a SERVICE naming `ledger_id` reads, chosen the same way on

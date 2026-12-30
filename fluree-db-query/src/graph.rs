@@ -610,7 +610,10 @@ impl GraphOperator {
                 respelling.bindings(&mut bindings);
                 bindings
             }
-            (Scope::Stamped(_), None) => crate::dataset_operator::stamp_seed(bindings, ctx),
+            (Scope::Stamped(_), None) => bindings
+                .into_iter()
+                .map(|binding| crate::dataset_operator::stamp_seed(binding, ctx))
+                .collect(),
             _ => bindings,
         };
         let seed: BoxedOperator = match row {

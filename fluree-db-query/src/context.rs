@@ -1638,16 +1638,8 @@ impl<'a> ExecutionContext<'a> {
     /// named graph). Every binding producer that joins with scans in such a
     /// scope must stamp too, or equal IRIs compare apart.
     pub(crate) fn stamps_provenance(&self) -> bool {
-        match self.active_graphs() {
-            ActiveGraphs::Single => self.scan_provenance_ledger.is_some(),
-            ActiveGraphs::Many(graphs) => {
-                graphs.windows(2).any(|w| w[0].ledger_id != w[1].ledger_id)
-                    || self
-                        .dataset
-                        .as_ref()
-                        .is_some_and(|d| d.spans_multiple_ledgers())
-            }
-        }
+        self.scan_provenance_ledger.is_some()
+            || self.dataset.is_some_and(DataSet::spans_multiple_ledgers)
     }
 
     /// Get active graphs for scanning

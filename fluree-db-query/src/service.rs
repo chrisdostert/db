@@ -251,7 +251,8 @@ impl ServiceOperator {
         let schema: Arc<[VarId]> = Arc::from(parent_batch.schema().to_vec().into_boxed_slice());
         let seed = match &cross_ledger {
             Some(_) => {
-                SeedOperator::from_row(schema, crate::dataset_operator::stamp_seed(row, ctx))
+                let stamp = |binding| crate::dataset_operator::stamp_seed(binding, ctx);
+                SeedOperator::from_row(schema, row.into_iter().map(stamp).collect())
             }
             None => SeedOperator::from_row(schema, row),
         };

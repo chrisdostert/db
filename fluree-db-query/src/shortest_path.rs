@@ -1272,7 +1272,10 @@ impl Operator for ShortestPathOperator {
                         columns[col_idx].push(binding);
                     }
                 }
-                let batch = Batch::new(self.in_schema.clone(), columns)?;
+                let batch = crate::dataset_operator::stamp_path(
+                    Batch::new(self.in_schema.clone(), columns)?,
+                    ctx,
+                )?;
                 return Ok(trim_batch(&self.out_schema, batch));
             }
         }
