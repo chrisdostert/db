@@ -248,7 +248,9 @@ impl CachedEntry {
             CachedEntry::LeafBytes(ContentBytes::Owned(_)) => "leaf-bytes-heap",
             CachedEntry::LeafBytes(ContentBytes::Shared(_)) => "leaf-bytes-shared",
             #[cfg(not(target_arch = "wasm32"))]
-            CachedEntry::LeafBytes(ContentBytes::Mapped(_)) => "leaf-bytes-mapped",
+            CachedEntry::LeafBytes(ContentBytes::Mapped(_) | ContentBytes::Kept(_)) => {
+                "leaf-bytes-mapped"
+            }
             CachedEntry::RangedLeaf(_) => "ranged-leaf",
             CachedEntry::SourceUnit(_) => "source-unit",
             CachedEntry::Bm25Leaflet(_) => "bm25-leaflet",

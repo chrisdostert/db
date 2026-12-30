@@ -14,6 +14,13 @@ const CACHE_BUDGET_NUMERATOR: u64 = 9;
 const CACHE_BUDGET_DENOMINATOR: u64 = 10;
 const CACHE_EVICT_NUMERATOR: u64 = 8;
 const CACHE_EVICT_DENOMINATOR: u64 = 10;
+/// How long writes go uncached after an eviction that could not make room, so
+/// a disk something else fills does not cost a walk of the cache per write.
+const NO_ROOM_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+/// The most files kept mapped. Each costs one of the 65,530 mappings Linux
+/// gives a process, whatever its size.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_MAPPED: usize = 16 * 1024;
 const DEFAULT_LAMBDA_TMP_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_LAMBDA_TMP_WARN_SLACK_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -206,11 +213,37 @@ impl<K: Clone + Eq + std::hash::Hash> Drop for FlightGuard<K> {
 pub struct DiskArtifactCache {
     root: PathBuf,
     budget_bytes: u64,
+    /// The free space left on the disk for everything else: when less is
+    /// free, whatever took it, the cache gives some of its own back.
+    reserve_bytes: u64,
     /// Shared with the background scan that sizes the directory.
     state: Arc<Mutex<DiskArtifactCacheState>>,
+    /// The entries readers have mapped. A deleted file keeps its disk space
+    /// for as long as it is mapped, so the cache is the one that holds them,
+    /// and lets go of what it deletes.
+    #[cfg(not(target_arch = "wasm32"))]
+    mapped: Mutex<HashMap<PathBuf, MappedEntry>>,
+    /// Until when nothing is written, after an eviction made too little room.
+    no_room_until: Mutex<Option<std::time::Instant>>,
     /// Coalesces concurrent fetches for one cache target into one remote read
     /// and one tmp-file write, for [`Self::coalesced_fetch`].
     flights: Arc<Flights<PathBuf>>,
+}
+
+/// A mapped entry, and when it was last asked for.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct MappedEntry {
+    map: Arc<memmap2::Mmap>,
+    used: std::time::SystemTime,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MappedEntry {
+    /// Whether a reader holds it now, and so its disk space.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.map) > 1
+    }
 }
 
 /// The byte accounting a cache keeps for its directory.
@@ -470,6 +503,8 @@ struct CacheEntry {
 fn storage_to_io_error(e: crate::error::Error) -> io::Error {
     let kind = match &e {
         crate::error::Error::NotFound(_) => io::ErrorKind::NotFound,
+        // Storage did not answer, and may when asked again.
+        crate::error::Error::Io(_) => io::ErrorKind::TimedOut,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, e.to_string())
@@ -615,6 +650,20 @@ impl DiskArtifactCache {
         cache
     }
 
+    /// A cache of nothing, which writes nothing.
+    fn empty() -> Self {
+        Self {
+            root: PathBuf::new(),
+            budget_bytes: 0,
+            reserve_bytes: 0,
+            state: Arc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mapped: Mutex::default(),
+            no_room_until: Mutex::default(),
+            flights: Arc::default(),
+        }
+    }
+
     fn new(root: PathBuf) -> Self {
         if let Err(err) = fs::create_dir_all(&root) {
             tracing::warn!(
@@ -624,9 +673,7 @@ impl DiskArtifactCache {
             );
             return Self {
                 root,
-                budget_bytes: 0,
-                state: Arc::new(Mutex::new(DiskArtifactCacheState::default())),
-                flights: Arc::default(),
+                ..Self::empty()
             };
         }
 
@@ -687,8 +734,11 @@ impl DiskArtifactCache {
         Self {
             root,
             budget_bytes,
-            state: Arc::new(Mutex::new(DiskArtifactCacheState::default())),
-            flights: Arc::default(),
+            // What the budget leaves of the space there is, at most a tenth.
+            reserve_bytes: available
+                .saturating_sub(budget_bytes)
+                .min(available / CACHE_BUDGET_DENOMINATOR),
+            ..Self::empty()
         }
     }
 
@@ -698,8 +748,7 @@ impl DiskArtifactCache {
         Self {
             root,
             budget_bytes,
-            state: Arc::new(Mutex::new(DiskArtifactCacheState::default())),
-            flights: Arc::default(),
+            ..Self::empty()
         }
     }
 
@@ -784,7 +833,7 @@ impl DiskArtifactCache {
             id,
             delta: 0,
         };
-        match fs::remove_file(path) {
+        match self.unlink(path) {
             Ok(()) => landing.delta = -(metadata.len() as i64),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => tracing::debug!(
@@ -798,15 +847,91 @@ impl DiskArtifactCache {
         pause_at(&self.state, "evicted");
     }
 
-    /// Remove entries, oldest first by mtime, until the directory holds no
-    /// more than `target_bytes`.
-    ///
-    /// Reads never touch mtime ([`try_read_cached_bytes`] is a plain
-    /// `fs::read`), so this is write order, not access order: the entries
-    /// that go first are the ones resident longest, however often they are
-    /// read. A bulk writer sharing the directory with the read path — the
-    /// index sweep walks and caches every root in a chain — can push out hot
-    /// leaves once the budget is reached.
+    /// Delete an entry's file and let go of its mapping, which would keep its
+    /// disk space.
+    fn unlink(&self, path: &Path) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut mapped = self.mapped.lock();
+        let removed = fs::remove_file(path);
+        #[cfg(not(target_arch = "wasm32"))]
+        mapped.remove(path);
+        removed
+    }
+
+    /// An entry's bytes, or `None` when there is none. A large one is mapped
+    /// once, and the mapping kept here ([`Self::mapped`]) for the next reader.
+    /// Read failures are misses: the entry is a copy, and the inner store is
+    /// the authority. So is an empty entry; see
+    /// [`read_result_as_cache_outcome`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read(&self, id: &ContentId, path: &Path) -> Option<ContentBytes> {
+        let kept = |mapped: &mut HashMap<PathBuf, MappedEntry>| {
+            let entry = mapped.get_mut(path)?;
+            entry.used = std::time::SystemTime::now();
+            Some(ContentBytes::Kept(Arc::clone(&entry.map)))
+        };
+        if let Some(bytes) = kept(&mut self.mapped.lock()) {
+            return Some(bytes);
+        }
+        let large = fs::metadata(path).ok()?.len() > crate::storage::mmap_min_bytes();
+        let mut mapped = large.then(|| self.mapped.lock());
+        if let Some(bytes) = mapped.as_mut().and_then(|mapped| kept(mapped)) {
+            return Some(bytes);
+        }
+        // A large one is opened under the lock an eviction deletes under: a file deleted
+        // between opening and keeping it would be kept for good.
+        // SAFETY: entries land by renaming a staged file into place
+        // (`write_atomic`) and are only ever unlinked after that. The one
+        // entry replaced in place is an empty one, which is read, never
+        // mapped.
+        let bytes = match unsafe { ContentBytes::open(path) } {
+            Ok(bytes) => bytes.filter(|bytes| !bytes.is_empty())?,
+            Err(err) => {
+                tracing::debug!(path = %path.display(), error = %err, "unreadable cache entry; fetching");
+                return None;
+            }
+        };
+        crate::storage::record_read(id, "cache", &bytes);
+        let (ContentBytes::Mapped(map), Some(mapped)) = (&bytes, &mut mapped) else {
+            return Some(bytes);
+        };
+        if mapped.len() >= MOST_MAPPED {
+            let mut used: Vec<_> = mapped.values().map(|entry| entry.used).collect();
+            let middle = used.len() / 2;
+            let half = *used.select_nth_unstable(middle).1;
+            mapped.retain(|_, entry| entry.used > half || entry.in_use());
+        }
+        mapped.insert(
+            path.to_path_buf(),
+            MappedEntry {
+                map: Arc::clone(map),
+                used: std::time::SystemTime::now(),
+            },
+        );
+        Some(ContentBytes::Kept(Arc::clone(map)))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read(&self, _id: &ContentId, _path: &Path) -> Option<ContentBytes> {
+        None
+    }
+
+    /// When each mapped entry was last asked for, or `None` for one a reader
+    /// holds now: deleting that would free nothing.
+    fn last_used(&self) -> HashMap<PathBuf, Option<std::time::SystemTime>> {
+        #[cfg(target_arch = "wasm32")]
+        return HashMap::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mapped
+            .lock()
+            .iter()
+            .map(|(path, entry)| (path.clone(), (!entry.in_use()).then_some(entry.used)))
+            .collect()
+    }
+
+    /// Remove entries until the directory holds no more than `target_bytes`,
+    /// or an error when it cannot: what was written or, for a mapped entry,
+    /// asked for longest ago first, and none a reader holds.
     ///
     /// It rescans the directory, so it lands as a scan, and each removal is
     /// a registered eviction: entries another write or eviction is changing
@@ -817,8 +942,21 @@ impl DiskArtifactCache {
         #[cfg(test)]
         pause_at(&self.state, "rescan");
         let walked_total = walked_bytes(&entries);
+        let walked: HashMap<PathBuf, u64> = entries
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.bytes))
+            .collect();
         let mut current = walked_total;
         if current > target_bytes {
+            let used = self.last_used();
+            entries.retain_mut(|entry| match used.get(&entry.path) {
+                Some(Some(used)) => {
+                    entry.modified = entry.modified.max(*used);
+                    true
+                }
+                Some(None) => false,
+                None => true,
+            });
             entries.sort_by_key(|entry| entry.modified);
             for entry in &entries {
                 if current <= target_bytes {
@@ -832,7 +970,7 @@ impl DiskArtifactCache {
                     id,
                     delta: 0,
                 };
-                match fs::remove_file(&entry.path) {
+                match self.unlink(&entry.path) {
                     Ok(()) => {
                         landing.delta = -(entry.bytes as i64);
                         current = current.saturating_sub(entry.bytes);
@@ -854,17 +992,45 @@ impl DiskArtifactCache {
                 }
             }
         }
-        scan.land(walked_total, &walked_paths(&entries));
+        let walked = walked.iter().map(|(path, bytes)| (path.as_path(), *bytes));
+        scan.land(walked_total, &walked.collect());
+        if current > target_bytes {
+            *self.no_room_until.lock() = Some(std::time::Instant::now() + NO_ROOM_PAUSE);
+            return Err(io::Error::other(format!(
+                "{current} bytes cached, {target_bytes} wanted, and the rest in use"
+            )));
+        }
         Ok(())
     }
 
+    /// Whether `incoming_bytes` more would leave the disk less than its
+    /// reserve.
+    fn disk_is_short(&self, incoming_bytes: u64) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return false;
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.reserve_bytes > 0
+            && fs2::available_space(&self.root)
+                .is_ok_and(|free| free < self.reserve_bytes.saturating_add(incoming_bytes));
+    }
+
+    /// What the directory may hold once a disk it shares runs short: a fifth
+    /// of the budget less than now.
+    fn shed_mark(&self) -> u64 {
+        let now = self.state.lock().tracked_bytes.unwrap_or(self.budget_bytes);
+        now.saturating_sub(self.budget_bytes - self.low_water_mark())
+    }
+
     /// Make room for `incoming_bytes` when the directory's size is `known`
-    /// and the write would pass the budget.
+    /// and the write would pass the budget or the disk's reserve.
     fn ensure_capacity(&self, known: Option<u64>, incoming_bytes: u64) -> io::Result<()> {
         let Some(current) = known else {
             return Ok(());
         };
         if current.saturating_add(incoming_bytes) <= self.budget_bytes {
+            if self.disk_is_short(incoming_bytes) {
+                return self.evict_until(self.shed_mark());
+            }
             return Ok(());
         }
 
@@ -920,6 +1086,10 @@ impl DiskArtifactCache {
             || bytes.is_empty()
             || bytes.len() as u64 > self.budget_bytes
             || fs::metadata(target).is_ok_and(|meta| meta.len() > 0)
+            || self
+                .no_room_until
+                .lock()
+                .is_some_and(|until| std::time::Instant::now() < until)
         {
             return;
         }
@@ -956,7 +1126,7 @@ impl DiskArtifactCache {
 
         let written = match self.write_atomic(target, bytes) {
             Err(err) if is_disk_full(&err) => {
-                if let Err(evict_err) = self.evict_until(self.low_water_mark()) {
+                if let Err(evict_err) = self.evict_until(self.shed_mark()) {
                     tracing::warn!(
                         cache_dir = %self.root.display(),
                         error = %evict_err,
@@ -1162,6 +1332,10 @@ impl CachedContentStore {
             .then(|| cache.root.join(id.to_string()))
     }
 
+    fn read_entry(&self, id: &ContentId, path: &Path) -> Option<ContentBytes> {
+        self.disk.as_ref()?.read(id, path)
+    }
+
     /// `id` from the inner store, one fetch per object in flight in this
     /// store's namespace. The leader writes `entry` unless a prior flight has
     /// just written it.
@@ -1194,28 +1368,6 @@ impl CachedContentStore {
             cache.evict_entry(&path);
         }
     }
-}
-
-/// A cache entry's bytes. Read failures are misses: the entry is a copy, and
-/// the inner store is the authority. So is an empty entry; see
-/// [`read_result_as_cache_outcome`].
-#[cfg(not(target_arch = "wasm32"))]
-fn read_entry(path: &Path) -> Option<ContentBytes> {
-    // SAFETY: entries land by renaming a staged file into place
-    // (`write_atomic`) and are only ever unlinked after that. The one entry
-    // replaced in place is an empty one, which is read, never mapped.
-    match unsafe { ContentBytes::open(path) } {
-        Ok(bytes) => bytes.filter(|bytes| !bytes.is_empty()),
-        Err(err) => {
-            tracing::debug!(path = %path.display(), error = %err, "unreadable cache entry; fetching");
-            None
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn read_entry(_path: &Path) -> Option<ContentBytes> {
-    None
 }
 
 /// `range` of a cache entry, read positionally and clamped to the entry, as
@@ -1254,6 +1406,7 @@ fn read_entry_range(_path: &Path, _range: std::ops::Range<u64>) -> Option<Vec<u8
 fn io_to_storage_error(e: io::Error) -> crate::error::Error {
     match e.kind() {
         io::ErrorKind::NotFound => crate::error::Error::not_found(e.to_string()),
+        io::ErrorKind::TimedOut => crate::error::Error::io(e.to_string()),
         _ => crate::error::Error::storage(e.to_string()),
     }
 }
@@ -1280,25 +1433,20 @@ impl ContentStore for CachedContentStore {
         let Some(path) = self.entry(id) else {
             return self.fetch(id, None).await.map(Into::into);
         };
-        if let Some(bytes) = read_entry(&path) {
-            crate::storage::record_read(id, "cache", &bytes);
+        if let Some(bytes) = self.read_entry(id, &path) {
             return Ok(bytes);
         }
         let bytes = self.fetch(id, Some(&path)).await?;
         // Read back the entry just written, so a large object is held as a
         // mapping (page cache) rather than heap.
-        Ok(read_entry(&path).unwrap_or_else(|| bytes.into()))
+        Ok(self.read_entry(id, &path).unwrap_or_else(|| bytes.into()))
     }
 
     fn get_local(&self, id: &ContentId) -> crate::error::Result<Option<ContentBytes>> {
         if let Some(bytes) = self.inner.get_local(id)? {
             return Ok(Some(bytes));
         }
-        let bytes = self.entry(id).and_then(|path| read_entry(&path));
-        if let Some(bytes) = &bytes {
-            crate::storage::record_read(id, "cache", bytes);
-        }
-        Ok(bytes)
+        Ok(self.entry(id).and_then(|path| self.read_entry(id, &path)))
     }
 
     /// Only the inner store reads by range: entries hold plaintext, which
@@ -1450,6 +1598,89 @@ mod tests {
     /// wasm32-unknown-unknown returns `Unsupported` from every `std::fs`
     /// call. That MUST read as a cache miss (fall through to CAS fetch), not
     /// an error.
+    /// A file large enough to be mapped.
+    const LARGE: usize = 100_000;
+
+    /// A cache of room for `entries` large files, and the store id and path
+    /// of each of `names`, written in order.
+    fn large_entries<const N: usize>(
+        dir: &Path,
+        entries: u64,
+        names: [&[u8]; N],
+    ) -> (DiskArtifactCache, [(ContentId, PathBuf); N]) {
+        let cache = DiskArtifactCache::with_budget(dir.to_path_buf(), entries * LARGE as u64);
+        cache.current_bytes().unwrap();
+        let kept = names.map(|name| {
+            let id = ContentId::new(ContentKind::IndexLeaf, name);
+            let path = dir.join(id.to_string());
+            cache.best_effort_write(&path, &[7u8; LARGE]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            (id, path)
+        });
+        (cache, kept)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_deleted_entry_is_no_longer_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, [(id, path)]) = large_entries(dir.path(), 4, [b"a"]);
+        let bytes = cache.read(&id, &path).unwrap();
+        let ContentBytes::Kept(map) = &bytes else {
+            panic!("{bytes:?}");
+        };
+        let map = Arc::downgrade(map);
+        drop(bytes);
+        assert!(map.upgrade().is_some(), "kept for the next reader");
+        cache.evict_until(0).unwrap();
+        assert!(!path.exists());
+        assert!(map.upgrade().is_none(), "its disk space is free");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn what_was_read_last_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, [a, b, c]) = large_entries(dir.path(), 3, [b"a", b"b", b"c"]);
+        cache.read(&a.0, &a.1).unwrap();
+        cache.best_effort_write(&dir.path().join("d"), &[7u8; LARGE]);
+        assert!(a.1.exists(), "written first, read last");
+        assert!(!b.1.exists());
+        assert!(c.1.exists() || dir.path().join("d").exists());
+    }
+
+    /// Deleting an entry being read frees nothing, so it is left, and writes
+    /// that find no room stop asking for a while.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_entry_being_read_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, [a, b]) = large_entries(dir.path(), 2, [b"a", b"b"]);
+        let read = [&a, &b].map(|(id, path)| cache.read(id, path).unwrap());
+        let c = dir.path().join("c");
+        cache.best_effort_write(&c, &[7u8; LARGE]);
+        assert!(a.1.exists() && b.1.exists() && !c.exists());
+        drop(read);
+        cache.best_effort_write(&c, &[7u8; LARGE]);
+        assert!(!c.exists(), "not asked again so soon");
+        *cache.no_room_until.lock() = None;
+        cache.best_effort_write(&c, &[7u8; LARGE]);
+        assert!(c.exists());
+    }
+
+    /// Whatever fills the disk, the cache gives some of its own back.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_short_disk_is_given_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, [a, b]) = large_entries(dir.path(), 5, [b"a", b"b"]);
+        cache.reserve_bytes = u64::MAX;
+        let c = dir.path().join("c");
+        cache.best_effort_write(&c, &[7u8; LARGE]);
+        assert!(!a.1.exists(), "the oldest went");
+        assert!(b.1.exists() && c.exists());
+    }
+
     #[test]
     fn unsupported_read_is_a_miss_not_an_error() {
         let miss = read_result_as_cache_outcome(Err(io::Error::new(

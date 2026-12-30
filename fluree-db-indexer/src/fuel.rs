@@ -33,6 +33,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fluree_db_binary_index::read::written::WrittenObjects;
@@ -65,6 +66,17 @@ pub fn charge_extra_leaflets(tracker: &Tracker, re_encoded_leaflet_count: u32) -
     }
     Ok(())
 }
+
+/// How long a build waits before each time it asks storage again for what
+/// storage did not answer.
+const PATIENCE: [Duration; 6] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1_600),
+    Duration::from_millis(3_200),
+    Duration::from_millis(6_400),
+];
 
 /// A [`ContentStore`] wrapper that charges fuel for every successful CAS
 /// write the indexer makes through it.
@@ -110,6 +122,27 @@ impl MeteredContentStore {
     /// object it says it does not hold is an answer.
     pub fn storage_failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// What storage answers `ask`, asked again when it did not answer. A
+    /// build reads and writes thousands of objects and, failed, starts over:
+    /// one request lost on a busy network must not cost the rest. Objects are
+    /// named by their content, so writing one twice writes the same.
+    async fn asked<T, F>(&self, ask: impl Fn() -> F + Send + Sync) -> StorageResult<T>
+    where
+        T: Send,
+        F: std::future::Future<Output = StorageResult<T>> + Send,
+    {
+        for wait in PATIENCE {
+            match ask().await {
+                Err(Error::Io(why)) => {
+                    tracing::debug!(%why, ?wait, "storage did not answer the build; asking again");
+                    tokio::time::sleep(wait).await;
+                }
+                answer => return self.answered(answer),
+            }
+        }
+        self.answered(ask().await)
     }
 
     fn answered<T>(&self, answer: StorageResult<T>) -> StorageResult<T> {
@@ -174,7 +207,7 @@ impl fmt::Debug for MeteredContentStore {
 #[async_trait]
 impl ContentStore for MeteredContentStore {
     async fn has(&self, id: &ContentId) -> StorageResult<bool> {
-        self.answered(self.inner.has(id).await)
+        self.asked(|| self.inner.has(id)).await
     }
 
     async fn sync(&self) -> StorageResult<()> {
@@ -182,11 +215,11 @@ impl ContentStore for MeteredContentStore {
     }
 
     async fn get(&self, id: &ContentId) -> StorageResult<fluree_db_core::ContentBytes> {
-        self.answered(self.inner.get(id).await)
+        self.asked(|| self.inner.get(id)).await
     }
 
     async fn put(&self, kind: ContentKind, bytes: &[u8]) -> StorageResult<ContentId> {
-        let cid = self.answered(self.inner.put(kind, bytes).await)?;
+        let cid = self.asked(|| self.inner.put(kind, bytes)).await?;
         self.record(Some(kind), &cid, bytes);
         // Tracker is no-limit by design; FuelExceededError → core::Error via
         // the trait's existing From impl preserves the trait contract.
@@ -195,7 +228,7 @@ impl ContentStore for MeteredContentStore {
     }
 
     async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> StorageResult<()> {
-        self.answered(self.inner.put_with_id(id, bytes).await)?;
+        self.asked(|| self.inner.put_with_id(id, bytes)).await?;
         self.record(id.content_kind(), id, bytes);
         self.tracker.consume_fuel(INDEX_CAS_WRITE_MICRO_FUEL)?;
         Ok(())
@@ -225,7 +258,7 @@ impl ContentStore for MeteredContentStore {
     }
 
     async fn prefetch(&self, id: &ContentId) -> StorageResult<()> {
-        self.inner.prefetch(id).await
+        self.asked(|| self.inner.prefetch(id)).await
     }
 
     async fn release(&self, id: &ContentId) -> StorageResult<()> {
@@ -241,7 +274,7 @@ impl ContentStore for MeteredContentStore {
         id: &ContentId,
         range: std::ops::Range<u64>,
     ) -> StorageResult<Vec<u8>> {
-        self.answered(self.inner.get_range(id, range).await)
+        self.asked(|| self.inner.get_range(id, range.clone())).await
     }
 }
 
@@ -285,6 +318,71 @@ mod tests {
         let t = Tracker::disabled();
         charge_index_write(&t, 100).unwrap();
         assert!(t.tally().is_none());
+    }
+
+    /// Does not answer the first `silent` requests.
+    #[derive(Debug)]
+    struct Busy {
+        silent: std::sync::atomic::AtomicUsize,
+        held: MemoryContentStore,
+    }
+
+    impl Busy {
+        fn answers(&self) -> StorageResult<()> {
+            let silent = |n: usize| n.checked_sub(1);
+            match self
+                .silent
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, silent)
+            {
+                Ok(_) => Err(Error::io("connection timed out")),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ContentStore for Busy {
+        async fn has(&self, id: &ContentId) -> StorageResult<bool> {
+            self.held.has(id).await
+        }
+        async fn get(&self, id: &ContentId) -> StorageResult<fluree_db_core::ContentBytes> {
+            self.answers()?;
+            self.held.get(id).await
+        }
+        async fn put(&self, kind: ContentKind, bytes: &[u8]) -> StorageResult<ContentId> {
+            self.answers()?;
+            self.held.put(kind, bytes).await
+        }
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> StorageResult<()> {
+            self.held.put_with_id(id, bytes).await
+        }
+        async fn release(&self, id: &ContentId) -> StorageResult<()> {
+            self.held.release(id).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_storage_does_not_answer_is_made_again() {
+        let busy = |silent: usize| {
+            let held = Busy {
+                silent: silent.into(),
+                held: MemoryContentStore::new(),
+            };
+            MeteredContentStore::new(Arc::new(held), enabled_tracker())
+        };
+        let store = busy(PATIENCE.len());
+        let id = store.put(ContentKind::IndexLeaf, b"leaf").await.unwrap();
+        assert_eq!(store.get(&id).await.unwrap(), *b"leaf");
+        assert_eq!(used(store.tracker()), 1.0, "one write");
+        assert!(!store.storage_failed());
+
+        let store = busy(PATIENCE.len() + 1);
+        let put = store.put(ContentKind::IndexLeaf, b"leaf").await;
+        assert!(matches!(put, Err(Error::Io(_))), "{put:?}");
+        assert!(store.storage_failed());
+
+        let absent = busy(0).get(&id).await;
+        assert!(matches!(absent, Err(Error::NotFound(_))), "{absent:?}");
     }
 
     /// Records which hints reach it.

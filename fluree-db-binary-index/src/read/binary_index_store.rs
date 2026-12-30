@@ -1725,9 +1725,10 @@ impl BinaryIndexStore {
     /// or the store's local tier (for a remote store, its disk cache). `None`
     /// means the leaf has to be fetched.
     ///
-    /// Bytes the store already shares (memory storage) are returned as they
-    /// are; caching them again would charge the budget for memory the store
-    /// holds anyway. Mapped and heap bytes enter the cache, so a local leaf is
+    /// Bytes the store already holds for every reader (memory storage, the disk
+    /// cache's mappings) are returned as they are; caching them again would
+    /// charge the budget for memory the store holds anyway, and keep the disk
+    /// space of a file the disk cache deletes. Other mapped and heap bytes enter the cache, so a local leaf is
     /// opened and mapped once rather than per read. The lookup runs outside
     /// the cache's single-flight loader: nothing here fetches over the
     /// sync→async bridge, and the loader's `block_in_place` would otherwise
@@ -1753,7 +1754,7 @@ impl BinaryIndexStore {
         let Some(bytes) = cs.get_local(leaf_cid).map_err(storage_io_error)? else {
             return Ok(None);
         };
-        if matches!(bytes, ContentBytes::Shared(_)) {
+        if bytes.held_by_store() {
             return Ok(Some(bytes));
         }
         Ok(Some(match &self.leaflet_cache {
@@ -1810,6 +1811,7 @@ impl BinaryIndexStore {
     fn fetch_whole_leaf(&self, leaf_cid: &ContentId, leaf_id: u128) -> io::Result<ContentBytes> {
         let bytes = self.get_leaf_bytes_sync(leaf_cid)?;
         Ok(match &self.leaflet_cache {
+            _ if bytes.held_by_store() => bytes,
             Some(cache) => cache.get_or_insert_leaf_bytes(leaf_id, bytes),
             None => bytes,
         })

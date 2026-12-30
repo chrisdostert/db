@@ -20,6 +20,11 @@ pub enum ContentBytes {
     /// OS page cache rather than the heap.
     #[cfg(not(target_arch = "wasm32"))]
     Mapped(Arc<memmap2::Mmap>),
+    /// A file mapping its store keeps for every reader, and lets go of when
+    /// it deletes the file. Readers hold it only while they read: a deleted
+    /// file keeps its disk space for as long as it is mapped.
+    #[cfg(not(target_arch = "wasm32"))]
+    Kept(Arc<memmap2::Mmap>),
 }
 
 impl ContentBytes {
@@ -33,7 +38,9 @@ impl ContentBytes {
             ContentBytes::Owned(bytes) => bytes.len(),
             ContentBytes::Shared(bytes) => bytes.len(),
             #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Mapped(mmap) => (mmap.len() / 64).max(16 * 1024),
+            ContentBytes::Mapped(mmap) | ContentBytes::Kept(mmap) => {
+                (mmap.len() / 64).max(16 * 1024)
+            }
         }
     }
 
@@ -44,7 +51,7 @@ impl ContentBytes {
             ContentBytes::Owned(bytes) => Arc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone()),
             ContentBytes::Shared(bytes) => bytes.to_vec(),
             #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Mapped(mmap) => mmap.to_vec(),
+            ContentBytes::Mapped(mmap) | ContentBytes::Kept(mmap) => mmap.to_vec(),
         }
     }
 
@@ -54,6 +61,19 @@ impl ContentBytes {
         match self {
             ContentBytes::Shared(bytes) => bytes,
             other => Arc::from(&other[..]),
+        }
+    }
+
+    /// Whether the store these came from holds them for every reader, so that
+    /// a cache of them would only hold them twice.
+    pub fn held_by_store(&self) -> bool {
+        match self {
+            ContentBytes::Owned(_) => false,
+            ContentBytes::Shared(_) => true,
+            #[cfg(not(target_arch = "wasm32"))]
+            ContentBytes::Mapped(_) => false,
+            #[cfg(not(target_arch = "wasm32"))]
+            ContentBytes::Kept(_) => true,
         }
     }
 
@@ -89,7 +109,7 @@ impl ContentBytes {
 pub const DEFAULT_MMAP_MIN_BYTES: u64 = 64 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn mmap_min_bytes() -> u64 {
+pub(crate) fn mmap_min_bytes() -> u64 {
     static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         std::env::var("FLUREE_MMAP_MIN_BYTES")
@@ -152,7 +172,7 @@ impl Deref for ContentBytes {
             ContentBytes::Owned(bytes) => bytes,
             ContentBytes::Shared(bytes) => bytes,
             #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Mapped(mmap) => mmap,
+            ContentBytes::Mapped(mmap) | ContentBytes::Kept(mmap) => mmap,
         }
     }
 }
@@ -210,6 +230,8 @@ impl fmt::Debug for ContentBytes {
             ContentBytes::Shared(_) => "Shared",
             #[cfg(not(target_arch = "wasm32"))]
             ContentBytes::Mapped(_) => "Mapped",
+            #[cfg(not(target_arch = "wasm32"))]
+            ContentBytes::Kept(_) => "Kept",
         };
         f.debug_struct("ContentBytes")
             .field("kind", &kind)

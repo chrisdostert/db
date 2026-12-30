@@ -925,7 +925,7 @@ fn loaded(
             ContentBytes::Owned(_) => "pack held whole (heap)",
             ContentBytes::Shared(_) => "pack held whole (shared)",
             #[cfg(not(target_arch = "wasm32"))]
-            ContentBytes::Mapped(_) => "pack held whole (mapped)",
+            ContentBytes::Mapped(_) | ContentBytes::Kept(_) => "pack held whole (mapped)",
         },
         backing.len(),
     );

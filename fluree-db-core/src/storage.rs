@@ -129,6 +129,8 @@ mod root_lock;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod wal;
 
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub(crate) use content_bytes::mmap_min_bytes;
 pub use content_bytes::ContentBytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub use content_bytes::DEFAULT_MMAP_MIN_BYTES;
