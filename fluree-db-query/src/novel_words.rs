@@ -449,15 +449,23 @@ fn read(
         }
     }
     let none = Words::default();
-    // Those of an indexed string not read before are read from the index.
-    if let Some(p_id) = p_id {
-        let unread = written.iter().flat_map(|(of, written)| {
+    // An indexed string not read before is read from the index: its text, and
+    // the predicate's facts of it.
+    let unread: Vec<(u32, u16)> = written
+        .iter()
+        .flat_map(|(of, written)| {
             let had = base.of.get(of).unwrap_or(&none);
             written
                 .iter()
                 .filter(|(new, facts)| !had.holds(new) && !novel(ctx, facts[0].o_key))
-        });
-        let ranges = unread.map(|(_, facts)| range_of(g_id, p_id, facts[0].o_type, facts[0].o_key));
+        })
+        .map(|(new, facts)| (new.string_id, facts[0].o_type))
+        .collect();
+    store.fetch_names_ahead([], unread.iter().map(|(string_id, _)| *string_id));
+    if let Some(p_id) = p_id {
+        let ranges = unread
+            .iter()
+            .map(|&(string_id, o_type)| range_of(g_id, p_id, o_type, string_id.into()));
         store.fetch_ahead(g_id, RunSortOrder::Post, ranges);
     }
     let of = written

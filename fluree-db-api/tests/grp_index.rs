@@ -45,6 +45,8 @@ mod it_map_order;
 mod it_memory_storage_reads;
 #[path = "it_notify_incremental.rs"]
 mod it_notify_incremental;
+#[path = "it_novel_words_reads.rs"]
+mod it_novel_words_reads;
 #[path = "it_numbig_declared_datatype.rs"]
 mod it_numbig_declared_datatype;
 #[path = "it_numbig_legacy_identity.rs"]
