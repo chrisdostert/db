@@ -232,6 +232,13 @@ pub struct IndexerConfig {
     /// Default: `true`.
     pub catchup_sweeps_enabled: bool,
 
+    /// How many ledgers' indexes the worker builds at once, each ledger's own
+    /// builds one after another. With one, every ledger's build waits for the
+    /// largest ledger's; each more holds a build's memory beside the others.
+    ///
+    /// Default: 1.
+    pub concurrent_builds: usize,
+
     /// Memory budget (bytes) for the run-sort buffer during index building.
     ///
     /// This total is split evenly across all sort orders (SPOT, PSOT, POST, OPST).
@@ -504,6 +511,7 @@ impl Default for IndexerConfig {
             gc_hard_max_old_indexes: Some(DEFAULT_HARD_MAX_OLD_INDEXES),
             catchup_interval: Duration::from_secs(DEFAULT_CATCHUP_INTERVAL_SECS),
             catchup_sweeps_enabled: true,
+            concurrent_builds: 1,
             run_budget_bytes: DEFAULT_RUN_BUDGET_BYTES,
             data_dir: None,
             incremental_enabled: true,
@@ -547,6 +555,7 @@ impl IndexerConfig {
             gc_hard_max_old_indexes: Some(DEFAULT_HARD_MAX_OLD_INDEXES),
             catchup_interval: Duration::from_secs(DEFAULT_CATCHUP_INTERVAL_SECS),
             catchup_sweeps_enabled: true,
+            concurrent_builds: 1,
             run_budget_bytes: DEFAULT_RUN_BUDGET_BYTES,
             data_dir: None,
             incremental_enabled: true,
@@ -583,6 +592,7 @@ impl IndexerConfig {
             gc_hard_max_old_indexes: Some(DEFAULT_HARD_MAX_OLD_INDEXES),
             catchup_interval: Duration::from_secs(DEFAULT_CATCHUP_INTERVAL_SECS),
             catchup_sweeps_enabled: true,
+            concurrent_builds: 1,
             run_budget_bytes: DEFAULT_RUN_BUDGET_BYTES,
             data_dir: None,
             incremental_enabled: true,
@@ -619,6 +629,7 @@ impl IndexerConfig {
             gc_hard_max_old_indexes: Some(DEFAULT_HARD_MAX_OLD_INDEXES),
             catchup_interval: Duration::from_secs(DEFAULT_CATCHUP_INTERVAL_SECS),
             catchup_sweeps_enabled: true,
+            concurrent_builds: 1,
             run_budget_bytes: DEFAULT_RUN_BUDGET_BYTES,
             data_dir: None,
             incremental_enabled: true,
@@ -700,6 +711,14 @@ impl IndexerConfig {
     /// that shares a nameservice with another worker that already sweeps.
     pub fn with_catchup_sweeps(mut self, enabled: bool) -> Self {
         self.catchup_sweeps_enabled = enabled;
+        self
+    }
+
+    /// Builder method to set how many ledgers' indexes are built at once.
+    ///
+    /// See [`IndexerConfig::concurrent_builds`].
+    pub fn with_concurrent_builds(mut self, builds: usize) -> Self {
+        self.concurrent_builds = builds;
         self
     }
 

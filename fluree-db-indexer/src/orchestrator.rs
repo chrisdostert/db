@@ -53,14 +53,14 @@ use fluree_db_nameservice::{
     IndexingNameService, LedgerEventBus, NameServiceEvent, NsRecord, SubscriptionScope,
 };
 use futures::FutureExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::sync::{oneshot, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 /// Exponential indexing-retry backoff: `100ms * 2^retry_count`, capped at 30s.
 /// Matches `schedule_retry` so every retry path backs off consistently instead
@@ -1755,7 +1755,8 @@ impl IndexerHandle {
 
 /// Background indexer worker with predicate-based completion
 ///
-/// This worker processes index requests one ledger at a time with:
+/// This worker processes index requests, as many ledgers at once as
+/// [`IndexerConfig::concurrent_builds`] and one build per ledger, with:
 /// - Per-ledger state tracking with waiters
 /// - Predicate-based completion (resolves when index_t >= min_t)
 /// - Exponential backoff on failures (capped at 30s)
@@ -2036,197 +2037,228 @@ impl BackgroundIndexerWorker {
             }))
         });
 
+        // What the loop itself waits on, apart from what the builds share.
+        let mut ticks = self.tick_rx.clone();
+        let (_, never) = oneshot::channel();
+        let mut shutdown = std::mem::replace(&mut self.shutdown_rx, never);
+        let most = self.config.concurrent_builds.max(1);
+        let worker = Arc::new(self);
+
+        // Ledgers with work, waiting for a place, and those being processed,
+        // each on a task of its own: a ledger in both has more to do once the
+        // processing under way ends. Dropping the set stops its tasks.
+        let mut queued: BTreeSet<LedgerId> = BTreeSet::new();
+        let mut running: HashSet<LedgerId> = HashSet::new();
+        let mut builds: tokio::task::JoinSet<LedgerId> = tokio::task::JoinSet::new();
+
         loop {
+            // Start what there is a place for: a ledger still to be processed
+            // since it was queued, and not being processed.
+            {
+                let states = worker.states.lock().await;
+                queued.retain(|id| states.get(id).is_some_and(LedgerIndexState::is_processable));
+            }
+            while running.len() < most {
+                let Some(id) = queued.iter().find(|id| !running.contains(*id)).cloned() else {
+                    break;
+                };
+                queued.remove(&id);
+                running.insert(id.clone());
+                debug!(ledger_id = %id, "Dispatching queued ledger to process_ledger");
+                let worker = Arc::clone(&worker);
+                builds.spawn(
+                    async move {
+                        worker.process_isolated(&id).await;
+                        id
+                    }
+                    .in_current_span(),
+                );
+            }
+
             // Compute next retry deadline. Only states that are actually
             // processable (pending work, not cancelled) may contribute: a
             // deadline left behind on an idle/cancelled state would otherwise
-            // wake the loop to a tick where `ledgers_to_process` finds nothing,
-            // and — because that stale deadline is already in the past —
+            // wake the loop to a tick that finds nothing to queue, and,
+            // because that stale deadline is already in the past,
             // `sleep_until` would return immediately on every subsequent
-            // iteration, hot-spinning the worker. `is_processable()` keeps this
-            // in lockstep with the processing scan below.
+            // iteration, hot-spinning the worker. One queued or being
+            // processed is looked at again when that ends.
             let retry_deadline = {
-                let states = self.states.lock().await;
-                states
-                    .values()
-                    .filter(|s| s.is_processable())
-                    .filter_map(|s| s.next_retry_at)
-                    .min()
-            };
-
-            // Wait for tick OR retry deadline (whichever comes first),
-            // with explicit shutdown observation. The shutdown signal
-            // is independent of `tick_rx.changed()` because the
-            // subscriber spawn keeps a `watch::Sender` alive — see
-            // `subscriber_trigger`. `biased` so a shutdown signal that
-            // landed concurrently with a tick (or retry deadline) wins
-            // the select and the worker stops processing new work
-            // instead of starting a fresh `process_ledger` that would
-            // resolve waiters as `Failed` rather than `Cancelled`.
-            let wait_result = if let Some(deadline) = retry_deadline {
-                tokio::select! {
-                    biased;
-                    _ = &mut self.shutdown_rx => { break; }
-                    result = self.tick_rx.changed() => result,
-                    () = tokio::time::sleep_until(deadline) => Ok(()),
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = &mut self.shutdown_rx => { break; }
-                    result = self.tick_rx.changed() => result,
-                }
-            };
-
-            if wait_result.is_err() {
-                // Defensive: the shutdown_rx path above is the
-                // primary exit, but if every Sender drops (e.g.
-                // someone disabled the subscriber path) the watch
-                // channel still signals shutdown the old way. Treat
-                // it identically — drain waiters and exit.
-                break;
-            }
-
-            // Collect ledgers that need processing
-            let now = tokio::time::Instant::now();
-            let ledgers_to_process: Vec<LedgerId> = {
-                let states = self.states.lock().await;
+                let states = worker.states.lock().await;
                 states
                     .iter()
-                    .filter(|(_, state)| {
-                        state.is_processable() && state.next_retry_at.is_none_or(|t| t <= now)
+                    .filter(|(id, s)| {
+                        s.is_processable() && !queued.contains(*id) && !running.contains(*id)
                     })
-                    .map(|(ledger_id, _)| ledger_id.clone())
-                    .collect()
+                    .filter_map(|(_, s)| s.next_retry_at)
+                    .min()
+            };
+            let retry = async {
+                match retry_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
             };
 
-            debug!(
-                ledger_count = ledgers_to_process.len(),
-                has_retry_deadline = retry_deadline.is_some(),
-                "Background indexer worker tick"
-            );
-
-            // Process each ledger. Isolate each one in a panic boundary: a
-            // panic in one ledger's build (or its bookkeeping) must NOT unwind
-            // out of `run()` and kill the single worker task — that would stop
-            // ALL indexing permanently (the JoinHandle is detached, nothing
-            // restarts it) and eventually wedge commits everywhere via novelty
-            // backpressure. On a caught panic, reset that ledger to retry.
-            for ledger_id in ledgers_to_process {
-                debug!(ledger_id = %ledger_id, "Dispatching queued ledger to process_ledger");
-                let outcome = std::panic::AssertUnwindSafe(self.process_ledger(&ledger_id))
-                    .catch_unwind()
-                    .await;
-                if outcome.is_err() {
-                    error!(
-                        ledger_id = %ledger_id,
-                        "Indexer process_ledger PANICKED; isolating so the worker survives, \
-                         scheduling retry"
-                    );
-                    let mut states = self.states.lock().await;
-                    if let Some(state) = states.get_mut(&ledger_id) {
-                        state.last_error = Some("indexer task panicked".to_string());
-                        if state.cancelled {
-                            // Cancelled mid-build: resolve as cancelled and go
-                            // idle (mirror schedule_retry / the run-loop cancel
-                            // cleanup). Setting Pending here would strand it:
-                            // pending_min_t is already cleared, so it would
-                            // never be re-processed yet report busy forever.
-                            state.resolve_waiters_below(i64::MAX, IndexOutcome::Cancelled);
-                            state.pending_min_t = None;
-                            state.next_retry_at = None;
-                            state.phase = IndexPhase::Idle;
-                            state.cancelled = false;
-                        } else if state.has_pending_work() {
-                            // Retryable work remains: back off and retry.
-                            state.phase = IndexPhase::Pending;
-                            state.next_retry_at = Some(
-                                tokio::time::Instant::now() + retry_backoff(state.retry_count),
-                            );
-                            state.retry_count = state.retry_count.saturating_add(1);
-                        } else {
-                            // Nothing pending to retry — go idle rather than
-                            // leave it stuck Pending/busy.
-                            state.next_retry_at = None;
-                            state.phase = IndexPhase::Idle;
-                        }
-                    }
-                } else {
-                    // Safety net for the normal (non-panic) return: all return
-                    // paths funnel back through this single dispatch site, so
-                    // catch a missed InProgress→terminal transition here rather
-                    // than relying on every branch (see
-                    // `normalize_orphaned_inprogress`).
-                    let mut states = self.states.lock().await;
-                    if let Some(state) = states.get_mut(&ledger_id) {
-                        if let Some(demoted_to) = state.normalize_orphaned_inprogress() {
-                            warn!(
-                                ledger_id = %ledger_id,
-                                ?demoted_to,
-                                "process_ledger returned while still InProgress; normalizing \
-                                 (a terminal phase transition was missed — likely a bug)"
-                            );
-                        }
-                    }
+            // The shutdown signal is independent of `ticks.changed()` because
+            // the subscriber spawn keeps a `watch::Sender` alive (see
+            // `subscriber_trigger`). `biased` so a shutdown signal that landed
+            // concurrently with a tick (or retry deadline) wins the select and
+            // the worker starts no new `process_ledger` that would resolve
+            // waiters as `Failed` rather than `Cancelled`.
+            let ended = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                Some(ended) = builds.join_next() => Some(ended),
+                // Every Sender dropped (e.g. someone disabled the subscriber
+                // path): the watch channel signals shutdown too.
+                ticked = ticks.changed() => if ticked.is_err() { break } else { None },
+                () = retry => None,
+            };
+            match ended {
+                Some(Ok(id)) => {
+                    debug!(ledger_id = %id, "process_ledger returned");
+                    running.remove(&id);
                 }
-                debug!(ledger_id = %ledger_id, "process_ledger returned");
-            }
-
-            // Handle cancelled ledgers, then prune fully-idle entries so the
-            // states map stays sized to the active working set (it otherwise
-            // grows once per distinct ledger and never shrinks).
-            {
-                let mut states = self.states.lock().await;
-                for state in states.values_mut() {
-                    if !state.cancelled {
-                        continue;
-                    }
-                    // Cancelled with work still queued: resolve waiters as
-                    // cancelled and reset to idle.
-                    if state.has_pending_work() {
-                        state.resolve_waiters_below(i64::MAX, IndexOutcome::Cancelled);
-                        state.pending_min_t = None;
-                        state.next_retry_at = None;
-                        state.phase = IndexPhase::Idle;
-                    }
-                    // Clear the cancelled flag once the ledger has reached a
-                    // terminal idle state — either reset just above, or a
-                    // cancelled in-progress build has since completed and
-                    // `recalculate_pending_min_t()` set it Idle. A still-
-                    // InProgress build keeps the flag (cancel still suppresses
-                    // its retry). Without this, a cancelled-then-completed ledger
-                    // keeps cancelled=true forever, so `is_prunable()` never lets
-                    // the states map reclaim it.
-                    if state.phase == IndexPhase::Idle && !state.has_pending_work() {
-                        state.cancelled = false;
-                    }
-                }
-                let before = states.len();
-                states.retain(|_, state| !state.is_prunable());
-                let pruned = before - states.len();
-                if pruned > 0 {
-                    debug!(
-                        pruned,
-                        remaining = states.len(),
-                        "Pruned idle ledger states"
+                // A task's panics are caught in it, and none is aborted.
+                Some(Err(e)) => error!(error = %e, "an index build's task was lost"),
+                None => {
+                    let now = tokio::time::Instant::now();
+                    let states = worker.states.lock().await;
+                    queued.extend(
+                        states
+                            .iter()
+                            .filter(|(_, s)| {
+                                s.is_processable() && s.next_retry_at.is_none_or(|t| t <= now)
+                            })
+                            .map(|(id, _)| id.clone()),
                     );
                 }
             }
 
-            // Notify idle waiters
-            self.idle_notify.notify_waiters();
+            // Those waiting for a ledger to have no work left hear of it as
+            // it ends, whatever other ledgers' builds are under way.
+            worker.settle(&running).await;
+            worker.idle_notify.notify_waiters();
         }
+
+        // What was under way ends first.
+        while builds.join_next().await.is_some() {}
 
         // Loop exited (shutdown signal or all watch::Senders gone).
         // Drain every pending waiter as Cancelled so callers parked
         // on a `trigger()` future stop waiting; without this they'd
         // sit on their oneshot until the sender is finally dropped
         // when the state map is freed.
-        let mut states = self.states.lock().await;
+        let mut states = worker.states.lock().await;
         for state in states.values_mut() {
             state.resolve_waiters_below(i64::MAX, IndexOutcome::Cancelled);
         }
-        self.idle_notify.notify_waiters();
+        worker.idle_notify.notify_waiters();
+    }
+
+    /// [`process_ledger`](Self::process_ledger) in a panic boundary: a panic
+    /// in one ledger's build (or its bookkeeping) must not leave its state
+    /// `InProgress`, reported busy forever and never built again, and
+    /// eventually wedge its commits via novelty backpressure. On a caught
+    /// panic, reset that ledger to retry.
+    async fn process_isolated(&self, ledger_id: &LedgerId) {
+        let outcome = std::panic::AssertUnwindSafe(self.process_ledger(ledger_id))
+            .catch_unwind()
+            .await;
+        if outcome.is_err() {
+            error!(
+                ledger_id = %ledger_id,
+                "Indexer process_ledger PANICKED; isolating so the worker survives, \
+                 scheduling retry"
+            );
+            let mut states = self.states.lock().await;
+            if let Some(state) = states.get_mut(ledger_id) {
+                state.last_error = Some("indexer task panicked".to_string());
+                if state.cancelled {
+                    // Cancelled mid-build: resolve as cancelled and go
+                    // idle (mirror schedule_retry / the run-loop cancel
+                    // cleanup). Setting Pending here would strand it:
+                    // pending_min_t is already cleared, so it would
+                    // never be re-processed yet report busy forever.
+                    state.resolve_waiters_below(i64::MAX, IndexOutcome::Cancelled);
+                    state.pending_min_t = None;
+                    state.next_retry_at = None;
+                    state.phase = IndexPhase::Idle;
+                    state.cancelled = false;
+                } else if state.has_pending_work() {
+                    // Retryable work remains: back off and retry.
+                    state.phase = IndexPhase::Pending;
+                    state.next_retry_at =
+                        Some(tokio::time::Instant::now() + retry_backoff(state.retry_count));
+                    state.retry_count = state.retry_count.saturating_add(1);
+                } else {
+                    // Nothing pending to retry — go idle rather than
+                    // leave it stuck Pending/busy.
+                    state.next_retry_at = None;
+                    state.phase = IndexPhase::Idle;
+                }
+            }
+        } else {
+            // Safety net for the normal (non-panic) return: all return
+            // paths funnel back through this single dispatch site, so
+            // catch a missed InProgress→terminal transition here rather
+            // than relying on every branch (see
+            // `normalize_orphaned_inprogress`).
+            let mut states = self.states.lock().await;
+            if let Some(state) = states.get_mut(ledger_id) {
+                if let Some(demoted_to) = state.normalize_orphaned_inprogress() {
+                    warn!(
+                        ledger_id = %ledger_id,
+                        ?demoted_to,
+                        "process_ledger returned while still InProgress; normalizing \
+                         (a terminal phase transition was missed — likely a bug)"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Handle cancelled ledgers, then prune fully-idle entries so the states
+    /// map stays sized to the active working set (it otherwise grows once per
+    /// distinct ledger and never shrinks). One of `running` settles its own
+    /// state, and must still find that it was cancelled.
+    async fn settle(&self, running: &HashSet<LedgerId>) {
+        let mut states = self.states.lock().await;
+        for (ledger_id, state) in states.iter_mut() {
+            if !state.cancelled || running.contains(ledger_id) {
+                continue;
+            }
+            // Cancelled with work still queued: resolve waiters as
+            // cancelled and reset to idle.
+            if state.has_pending_work() {
+                state.resolve_waiters_below(i64::MAX, IndexOutcome::Cancelled);
+                state.pending_min_t = None;
+                state.next_retry_at = None;
+                state.phase = IndexPhase::Idle;
+            }
+            // Clear the cancelled flag once the ledger has reached a
+            // terminal idle state — either reset just above, or a
+            // cancelled in-progress build has since completed and
+            // `recalculate_pending_min_t()` set it Idle. A still-
+            // InProgress build keeps the flag (cancel still suppresses
+            // its retry). Without this, a cancelled-then-completed ledger
+            // keeps cancelled=true forever, so `is_prunable()` never lets
+            // the states map reclaim it.
+            if state.phase == IndexPhase::Idle && !state.has_pending_work() {
+                state.cancelled = false;
+            }
+        }
+        let before = states.len();
+        states.retain(|id, state| running.contains(id) || !state.is_prunable());
+        let pruned = before - states.len();
+        if pruned > 0 {
+            debug!(
+                pruned,
+                remaining = states.len(),
+                "Pruned idle ledger states"
+            );
+        }
     }
 
     /// Process a single ledger
@@ -3589,6 +3621,10 @@ mod tests {
     }
 
     async fn store_commit(storage: &MemoryStorage, commit: &Commit) -> ContentId {
+        store_commit_in(storage, "test:main", commit).await
+    }
+
+    async fn store_commit_in(storage: &MemoryStorage, ledger: &str, commit: &Commit) -> ContentId {
         use fluree_db_core::commit::codec::envelope::{encode_envelope_fields, CodecEnvelope};
         use fluree_db_core::commit::codec::format::{
             self, CommitFooter, CommitHeader, FOOTER_LEN, HEADER_LEN,
@@ -3680,7 +3716,7 @@ mod tests {
         storage
             .content_write_bytes(
                 ContentKind::Commit,
-                &fluree_db_core::StorageNamespace::parse_legacy("test:main").unwrap(),
+                &fluree_db_core::StorageNamespace::parse_legacy(ledger).unwrap(),
                 &blob,
             )
             .await
@@ -5379,6 +5415,99 @@ mod tests {
         assert_eq!(index_t().await, 1);
         // Idle and halt-free, the entry may already be pruned.
         assert!(handle.status(&ledger).await.is_none_or(|s| !s.halted));
+        run.abort();
+    }
+
+    /// Holds each build of one ledger until it is let go.
+    struct Held(&'static str, Semaphore);
+
+    #[async_trait::async_trait]
+    impl BuildObserver for Held {
+        async fn before_build(
+            &self,
+            record: &fluree_db_nameservice::NsRecord,
+        ) -> std::result::Result<BuildDirectives, String> {
+            if record.ledger_id == id(self.0) {
+                let _turn = self.1.acquire().await.map_err(|e| e.to_string())?;
+            }
+            Ok(BuildDirectives::default())
+        }
+
+        async fn before_publish(
+            &self,
+            _record: &fluree_db_nameservice::NsRecord,
+            _result: &IndexResult,
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// One ledger's long build holds back no other's: with a place left, the
+    /// other is built meanwhile, and those waiting for it to be idle hear so.
+    #[tokio::test]
+    async fn a_long_build_holds_back_no_other_ledger() {
+        let storage = MemoryStorage::new();
+        let ns = Arc::new(MemoryNameService::new());
+        for ledger in ["big:main", "small:main"] {
+            let commit = Commit {
+                id: None,
+                t: 1,
+                time: None,
+                flakes: vec![make_flake(1, "ex:alice", 1, "ex:age", 30, 1)],
+                parents: Vec::new(),
+                txn: None,
+                namespace_delta: HashMap::from([(1, "ex:".to_string())]),
+                txn_signature: None,
+                commit_signatures: Vec::new(),
+                redaction: None,
+                txn_meta: Vec::new(),
+                graph_delta: HashMap::new(),
+                ns_split_mode: None,
+                graph_drops: Vec::new(),
+                num_big_typing: fluree_db_core::NumBigTyping::Declared,
+            };
+            let cid = store_commit_in(&storage, ledger, &commit).await;
+            fluree_db_nameservice::testing::create_at_name_root(&ns, ledger)
+                .await
+                .unwrap();
+            ns.publish_commit(ledger, 1, &cid).await.unwrap();
+        }
+        let config = IndexerConfig::small()
+            .with_catchup_sweeps(false)
+            .with_concurrent_builds(2)
+            .with_data_dir(std::env::temp_dir().join("fluree-test-orch-side-by-side"));
+        let (worker, handle) = BackgroundIndexerWorker::new(
+            StorageBackend::Managed(Arc::new(storage)),
+            Arc::clone(&ns) as Arc<dyn IndexingNameService>,
+            config,
+        );
+        let held = Arc::new(Held("big:main", Semaphore::new(0)));
+        handle.set_build_observer(held.clone());
+        let run = tokio::spawn(worker.run());
+
+        let big = handle.trigger(&id("big:main"), 1).await;
+        while handle.status(&id("big:main")).await.map(|s| s.phase) != Some(IndexPhase::InProgress)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let small = handle.trigger(&id("small:main"), 1).await;
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            handle.wait_for_idle(&id("small:main")).await;
+            small.wait().await
+        });
+        let outcome = waited.await.expect("the small ledger waits for no other");
+        assert!(
+            matches!(outcome, IndexOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(handle.is_pending(&id("big:main")).await);
+
+        held.1.add_permits(1);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), big.wait()).await;
+        assert!(
+            matches!(outcome, Ok(IndexOutcome::Completed { .. })),
+            "{outcome:?}"
+        );
         run.abort();
     }
 

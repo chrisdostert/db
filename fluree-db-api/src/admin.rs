@@ -891,8 +891,8 @@ impl crate::Fluree {
             }
         }
 
-        // Stop indexing before the records go, so a build cannot publish
-        // into a ledger mid-drop.
+        // No build is waited for: one under way cannot publish into a branch
+        // the drop has frozen, and the purge waits for it to end.
         let branch_ids: Vec<LedgerId> = binding
             .branches
             .iter()
@@ -901,7 +901,6 @@ impl crate::Fluree {
         if let IndexingMode::Background(handle) = &self.indexing_mode {
             for id in &branch_ids {
                 handle.cancel(id).await;
-                handle.wait_for_idle(id).await;
             }
         }
 
@@ -965,6 +964,12 @@ impl crate::Fluree {
         let warnings_before = report.warnings.len();
         let mut branches = entry.branches.clone();
         sort_leaf_first(&mut branches);
+        // A build under way when the ledger was dropped still writes files.
+        if let IndexingMode::Background(handle) = &self.indexing_mode {
+            for record in &branches {
+                handle.wait_for_idle(&record.ledger_id).await;
+            }
+        }
         let purged_root = match self.admin_storage() {
             Some(storage) if entry.root.instance().is_some() => {
                 purge_instance_root(storage, &entry.root, &branches, report).await

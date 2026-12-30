@@ -533,7 +533,7 @@ async fn drop_branch_releases_dictionary_blobs_only_the_branch_referenced() {
 /// Test that drop cancels pending indexing before deletion (the flake fix).
 ///
 /// This test exercises the "drop while indexing is pending/in progress" scenario
-/// to ensure cancel + wait_for_idle prevents race conditions.
+/// to ensure the purge waits for the build, which then leaves nothing behind.
 #[tokio::test]
 async fn drop_ledger_cancels_pending_indexing() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -594,7 +594,7 @@ async fn drop_ledger_cancels_pending_indexing() {
                 .trigger(&fluree_db_api::LedgerId::parse(ledger_id).unwrap(), 3)
                 .await;
 
-            // Immediately call drop_ledger - should cancel + wait_for_idle internally
+            // Immediately call drop_ledger: its purge waits for the build
             // This is the key test: drop should handle the race gracefully
             let report = timeout(
                 Duration::from_secs(30),
@@ -632,6 +632,98 @@ async fn drop_ledger_cancels_pending_indexing() {
                 index_files.is_empty(),
                 "Index files should be deleted after hard drop"
             );
+        })
+        .await;
+}
+
+/// Holds every build until it is let go.
+struct Held(tokio::sync::Semaphore);
+
+#[async_trait::async_trait]
+impl fluree_db_indexer::BuildObserver for Held {
+    async fn before_build(
+        &self,
+        _record: &fluree_db_nameservice::NsRecord,
+    ) -> Result<fluree_db_indexer::BuildDirectives, String> {
+        let _turn = self.0.acquire().await.map_err(|e| e.to_string())?;
+        Ok(Default::default())
+    }
+
+    async fn before_publish(
+        &self,
+        _record: &fluree_db_nameservice::NsRecord,
+        _result: &fluree_db_indexer::IndexResult,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A soft drop waits for no build of the ledger: one under way publishes
+/// nothing of it, and what it wrote goes with the purge, which waits for it.
+#[tokio::test]
+async fn a_soft_drop_waits_for_no_index_build() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().to_string();
+    let mut fluree = FlureeBuilder::file(&path).build().expect("build");
+    let (local, handle) = start_background_indexer_local(
+        fluree.backend().clone(),
+        fluree
+            .nameservice_mode()
+            .publisher_arc()
+            .expect("test setup requires ReadWrite nameservice mode"),
+        fluree_db_indexer::IndexerConfig::small(),
+    );
+    fluree.set_indexing_mode(fluree_db_api::tx::IndexingMode::Background(handle.clone()));
+    let held = std::sync::Arc::new(Held(tokio::sync::Semaphore::new(0)));
+    handle.set_build_observer(held.clone());
+
+    local
+        .run_until(async move {
+            let ledger = fluree
+                .create_ledger("drop-building:main")
+                .await
+                .expect("create ledger");
+            let tx = json!({"@id": "http://example.org/a", "http://example.org/b": 1});
+            let ledger = fluree.insert(ledger, &tx).await.expect("insert").ledger;
+            let folder = tmp.path().join(ledger.storage_namespace().branch_prefix());
+            let id = fluree_db_api::LedgerId::parse("drop-building:main").unwrap();
+            let _build = handle.trigger(&id, 1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(handle.is_pending(&id).await, "its build is held");
+
+            let dropping = fluree.drop_ledger("drop-building", DropMode::Soft);
+            let report = timeout(Duration::from_secs(10), dropping)
+                .await
+                .expect("the drop waits for the build")
+                .expect("drop");
+            assert_eq!(report.status, DropStatus::Dropped);
+            assert!(folder.exists(), "a soft drop keeps its files");
+
+            let instance = report.instance.expect("its instance").to_string();
+            let purging = fluree.purge_dropped(&instance);
+            tokio::pin!(purging);
+            assert!(
+                timeout(Duration::from_millis(200), &mut purging)
+                    .await
+                    .is_err(),
+                "the purge waits for the build"
+            );
+            held.0.add_permits(1);
+            let purged = timeout(Duration::from_secs(30), purging)
+                .await
+                .expect("the purge ends once the build does")
+                .expect("purge");
+            assert!(purged.warnings.is_empty(), "{:?}", purged.warnings);
+            let files = fluree
+                .admin_storage()
+                .expect("managed backend")
+                .list_prefix(&format!(
+                    "fluree:file://{}/",
+                    folder.strip_prefix(tmp.path()).unwrap().display()
+                ))
+                .await
+                .expect("list");
+            assert!(files.is_empty(), "{files:?}");
         })
         .await;
 }
