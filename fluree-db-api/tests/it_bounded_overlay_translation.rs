@@ -511,16 +511,12 @@ async fn every_subject_reads_back_correctly_after_scattered_retractions() {
 
 use crate::support::span_capture;
 
-/// A bound-predicate scan whose predicate covers (essentially) the WHOLE
-/// novelty window must abandon the bounded product and take the whole-graph
-/// cached path — observable as `overlay_translate{bounded=true fallback=true}`
-/// — with results identical to what the bounded product would have produced.
-///
-/// `N` is sized so the matched set clears `BOUNDED_WALK_GUARD_MIN_MATCHED`
-/// (the retag commit produces 2N matched ops); below that floor the guard is
-/// skipped entirely — see `tiny_unselective_bracket_stays_bounded_below_floor`.
+/// A scan of a whole predicate, however much of the novelty window it is, is
+/// answered from the translation each segment keeps of the predicate —
+/// observable as `overlay_translate{bounded=true cache_hit=true}` with no
+/// `fallback` — and answers what the window holds.
 #[tokio::test(flavor = "current_thread")]
-async fn unselective_bound_predicate_falls_back_to_whole_graph_path() {
+async fn a_whole_predicate_is_read_from_its_kept_translation() {
     let (fluree, _dir) = new_fluree().await;
     let mut ledger = fluree.create_ledger(LEDGER).await.expect("create");
 
@@ -536,7 +532,7 @@ async fn unselective_bound_predicate_falls_back_to_whole_graph_path() {
         .expect("reindex");
 
     // One commit touching ONLY `ex:tag`, for every subject: the graph's
-    // novelty window becomes ~100% ex:tag ops, far above the guard threshold.
+    // novelty window becomes ~100% ex:tag ops, far of the window.
     let update = json!({
         "@context": ctx(),
         "where":  {"@id": "?s", "ex:tag": "?t"},
@@ -569,15 +565,15 @@ async fn unselective_bound_predicate_falls_back_to_whole_graph_path() {
         "stale or missing tag values after fallback: {rows:?}"
     );
 
-    // The guard must have tripped: a bracket was constructible (bounded=true)
-    // and the walk was discarded for the whole-graph path (fallback=true).
     let spans = store.find_spans("overlay_translate");
+    let field = |span: &span_capture::CapturedSpan, name: &str| span.fields.get(name).cloned();
     assert!(
         spans.iter().any(|s| {
-            s.fields.get("bounded").map(String::as_str) == Some("true")
-                && s.fields.get("fallback").map(String::as_str) == Some("true")
+            field(s, "bounded").as_deref() == Some("true")
+                && field(s, "cache_hit").as_deref() == Some("true")
+                && field(s, "fallback").is_none()
         }),
-        "no overlay_translate span took the selectivity-guard fallback: {:?}",
+        "no overlay_translate span read a kept translation: {:?}",
         spans.iter().map(|s| &s.fields).collect::<Vec<_>>()
     );
 }
