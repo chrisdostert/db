@@ -914,7 +914,7 @@ async fn run_operator_into<S: BatchSink>(
     // Use an async block with .instrument() so the span is NOT held
     // across .await via a thread-local guard (which would cause cross-request
     // trace contamination in tokio's multi-threaded runtime).
-    async move {
+    let run = async move {
         let span = tracing::Span::current();
 
         span.record("from_t", ctx.from_t);
@@ -977,9 +977,8 @@ async fn run_operator_into<S: BatchSink>(
         );
 
         Ok(())
-    }
-    .instrument(span)
-    .await
+    };
+    ctx.cancellation.measuring(run.instrument(span)).await
 }
 
 /// Execution context configuration

@@ -4,9 +4,11 @@
 
 // Global allocator (the default `mimalloc` feature). Kept in the binary, not
 // the library, so embedders of `fluree_db_server` keep their own allocator.
+// Counted, so that a query is charged what it takes.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: fluree_db_core::taken::Counted<mimalloc::MiMalloc> =
+    fluree_db_core::taken::Counted(mimalloc::MiMalloc);
 
 use clap::{CommandFactory, FromArgMatches};
 use fluree_db_server::{

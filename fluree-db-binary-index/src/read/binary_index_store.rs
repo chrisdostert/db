@@ -279,9 +279,11 @@ where
 ///
 /// Callers MUST peek first (non-blocking `get`) and only enter this region on
 /// a miss, so hits never pay the conversion cost (every scan and dictionary
-/// lookup flows through these waits).
+/// lookup flows through these waits). What it makes is the cache's, not the
+/// query's that came for it first ([`fluree_db_core::taken`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn in_blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    let f = || fluree_db_core::taken::for_others(f);
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),

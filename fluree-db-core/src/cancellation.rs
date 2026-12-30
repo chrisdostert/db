@@ -6,7 +6,8 @@
 use crate::clock::Instant;
 use crate::memory::memory;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const NOT_CANCELLED: u8 = 0;
@@ -78,6 +79,10 @@ struct QueryCancellationInner {
     /// may be paired with [`QueryCancellation::release`], so this is a high-water of
     /// *live* accounted memory, not a monotonic all-time sum.
     allocated: AtomicUsize,
+    /// Whether `allocated` is what the query was seen to take
+    /// ([`QueryCancellation::measuring`]), so that what its steps say they hold
+    /// is counted already.
+    measured: AtomicBool,
     /// Optional per-query memory ceiling in bytes (`NO_MEMORY_LIMIT` = unset), in
     /// place of what the process's memory allows it ([`crate::memory`]).
     memory_limit: AtomicUsize,
@@ -105,10 +110,29 @@ impl QueryCancellationInner {
         Self {
             reason: AtomicU8::new(NOT_CANCELLED),
             allocated: AtomicUsize::new(0),
+            measured: AtomicBool::new(false),
             memory_limit: AtomicUsize::new(NO_MEMORY_LIMIT),
             deadline,
             parent,
             unawaited,
+        }
+    }
+}
+
+impl QueryCancellationInner {
+    fn takes(&self, bytes: usize) {
+        let before = self.allocated.fetch_add(bytes, Ordering::Relaxed);
+        memory().charge(before, bytes);
+    }
+
+    /// No more than it holds.
+    fn gives_back(&self, bytes: usize) {
+        let less = |cur: usize| Some(cur.saturating_sub(bytes));
+        let before = self
+            .allocated
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
+        if let Ok(before) = before {
+            memory().uncharge(before, bytes);
         }
     }
 }
@@ -235,9 +259,8 @@ impl QueryCancellation {
     /// No-op on a disabled handle.
     #[inline]
     pub fn record_alloc(&self, bytes: usize) {
-        if let Some(inner) = &self.inner {
-            let before = inner.allocated.fetch_add(bytes, Ordering::Relaxed);
-            memory().charge(before, bytes);
+        if let Some(inner) = self.estimated() {
+            inner.takes(bytes);
         }
     }
 
@@ -252,14 +275,43 @@ impl QueryCancellation {
     /// under-count live memory. No-op on a disabled handle.
     #[inline]
     pub fn release(&self, bytes: usize) {
-        if let Some(inner) = &self.inner {
-            let less = |cur: usize| Some(cur.saturating_sub(bytes));
-            let before = inner
-                .allocated
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
-            if let Ok(before) = before {
-                memory().uncharge(before, bytes);
+        if let Some(inner) = self.estimated() {
+            inner.gives_back(bytes);
+        }
+    }
+
+    /// The handle, when what it holds is what the query's steps say.
+    fn estimated(&self) -> Option<&QueryCancellationInner> {
+        let inner = self.inner.as_deref()?;
+        (!inner.measured.load(Ordering::Relaxed)).then_some(inner)
+    }
+
+    /// Run `work`, this handle's query: where the process's allocator counts
+    /// ([`crate::taken`]), it is charged for what it is seen to take, up to
+    /// each check of its memory ([`over_memory`](Self::over_memory)), and
+    /// what its steps say they hold is not counted beside that.
+    pub async fn measuring<F: Future>(&self, work: F) -> F::Output {
+        let Some(inner) = &self.inner else {
+            return work.await;
+        };
+        // Its own work alone until it ends: measured from the first of it.
+        let id = Arc::as_ptr(inner) as usize;
+        match crate::taken::Measuring::new(self.clone(), id, work) {
+            Ok(measuring) => {
+                inner.measured.store(true, Ordering::Relaxed);
+                measuring.await
             }
+            Err(work) => work.await,
+        }
+    }
+
+    /// Charge what the query took on this thread since last charged.
+    pub(crate) fn settle(&self) {
+        let Some(inner) = &self.inner else { return };
+        match crate::taken::since(Arc::as_ptr(inner) as usize) {
+            Some(took) if took > 0 => inner.takes(took.unsigned_abs()),
+            Some(gave) if gave < 0 => inner.gives_back(gave.unsigned_abs()),
+            _ => {}
         }
     }
 
@@ -286,6 +338,7 @@ impl QueryCancellation {
     /// it now ([`crate::memory::Memory::over`]).
     #[inline]
     pub fn over_memory(&self, more: usize) -> Option<usize> {
+        self.settle();
         let inner = self.inner.as_ref()?;
         let held = inner.allocated.load(Ordering::Relaxed).saturating_add(more);
         match inner.memory_limit.load(Ordering::Relaxed) {

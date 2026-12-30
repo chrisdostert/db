@@ -1187,13 +1187,11 @@ impl<'a> ExecutionContext<'a> {
         self
     }
 
-    /// Return an error if query execution has been cancelled or timed out.
+    /// Return an error if query execution has been cancelled or timed out, or
+    /// holds more memory than it may.
     #[inline]
     pub fn check_cancelled(&self) -> Result<(), QueryError> {
-        match self.cancellation.reason() {
-            Some(reason) => Err(QueryError::Cancelled { reason }),
-            None => Ok(()),
-        }
+        checkpoint_handle(&self.cancellation)
     }
 
     /// Return the read failure recorded while building or comparing a
@@ -1267,8 +1265,7 @@ impl<'a> ExecutionContext<'a> {
     #[inline]
     pub fn checkpoint(&self) -> Result<(), QueryError> {
         self.check_cancelled()?;
-        self.check_key_reads()?;
-        check_memory_budget(&self.cancellation)
+        self.check_key_reads()
     }
 
     /// Enable strict bind error handling.

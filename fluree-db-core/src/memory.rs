@@ -4,9 +4,10 @@
 //! under its own, and the process past what its host gives it, which ends it.
 //! So there is one limit, and what counts against it is what the host counts:
 //! the memory the process holds and cannot give back, measured many times a
-//! second, with what queries say they took since. As it runs short:
+//! second, with what queries took since. As it runs short:
 //!
-//! 1. caches give back ([`GiveBack`]), down to what leaves room again;
+//! 1. what is free already goes back to the host ([`returns_free_by`]);
+//!    caches give back ([`GiveBack`]), down to what leaves room again;
 //! 2. work no one waits for waits ([`Memory::short`]);
 //! 3. the queries that hold more than an even share of what queries may hold
 //!    stop, with an error that says so ([`Memory::over`]); those of work no
@@ -86,7 +87,14 @@ pub fn memory() -> &'static Memory {
     #[cfg(not(target_arch = "wasm32"))]
     WATCH.call_once(|| {
         let watch = || loop {
-            memory.measured(crate::sysmem::held_bytes());
+            let mut held = crate::sysmem::held_bytes();
+            if let (Some(give), Some(h)) = (RETURNS_FREE.get(), held) {
+                if h >= memory.at(GIVE_BACK) {
+                    give();
+                    held = crate::sysmem::held_bytes();
+                }
+            }
+            memory.measured(held);
             std::thread::sleep(MEASURED_EVERY);
         };
         if let Err(e) = std::thread::Builder::new()
@@ -97,6 +105,16 @@ pub fn memory() -> &'static Memory {
         }
     });
     memory
+}
+
+static RETURNS_FREE: OnceLock<fn()> = OnceLock::new();
+
+/// Name what has the process's allocator return the pages it keeps free. One
+/// keeps them a while to hand them out again, and to the host they are held:
+/// with memory going through it fast, as much again as what is in use. Called
+/// often while memory is short, before caches are asked for theirs.
+pub fn returns_free_by(give: fn()) {
+    let _ = RETURNS_FREE.set(give);
 }
 
 /// The environment variable that says how many bytes the process may hold,
@@ -201,6 +219,10 @@ impl Memory {
             given_back_mb = wanted >> 20,
             "Caches give memory back"
         );
+        // What frees at once has freed it by the next look.
+        if held.is_some() && RETURNS_FREE.get().is_some() {
+            return;
+        }
         *given = Some(Given {
             bytes: on_its_way + wanted,
             at: Instant::now(),
@@ -320,6 +342,8 @@ where
     pub fn put(&self, key: K, value: V) {
         const PLACE: usize = 128;
         let weight = (self.weigh)(&key, &value) + PLACE;
+        // The query that made it holds it no more.
+        crate::taken::given_away(weight);
         // What goes is dropped once others may read again.
         let _gone = {
             let mut held = self.all();

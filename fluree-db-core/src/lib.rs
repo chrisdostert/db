@@ -94,6 +94,7 @@ pub mod stats_wire;
 pub mod storage;
 pub mod subject_id;
 pub mod sysmem;
+pub mod taken;
 #[cfg(feature = "native")]
 pub mod task;
 pub mod temporal;
