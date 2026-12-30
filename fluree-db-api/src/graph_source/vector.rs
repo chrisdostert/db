@@ -357,7 +357,7 @@ impl crate::Fluree {
         let store = self.graph_source_store(graph_source_id)?;
         let newest = self.vector_head(graph_source_id);
         self.vector_indexes
-            .at(graph_source_id, head, newest, &*store)
+            .at(graph_source_id, head, newest, &store)
             .await
     }
 

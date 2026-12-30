@@ -13,7 +13,7 @@ use crate::bm25::index::{GraphSourceWatermark, PropertyDeps};
 
 use super::super::DistanceMetric;
 use super::error::{Result, VectorError};
-use super::exact::ExactVectors;
+use super::exact::{ExactVectors, Fetched, Full, Rounded, Row, Vectors, Wanted};
 use super::stored::Saved;
 
 /// High bit mask for distinguishing collision overflow IDs from hash IDs.
@@ -451,8 +451,32 @@ impl VectorIndex {
         self.metadata.vector_count = self.id_assigner.len();
     }
 
+    /// Put a document's vector in the index by its codes, in full as it is in
+    /// a file.
+    pub(crate) fn add_away(
+        &mut self,
+        (ledger, iri): (&str, &str),
+        row: Row,
+        codes: &[i8],
+        rounded: Rounded,
+    ) {
+        let point_id = self.id_assigner.assign(ledger, iri);
+        self.inner.add_as(point_id, Full::Away(row), codes, rounded);
+    }
+
+    /// The vectors in full of the next block with any not read yet, from the
+    /// `from`th on.
+    pub(crate) fn wanted(&self, from: usize) -> Option<Wanted> {
+        self.inner.wanted(from)
+    }
+
+    /// Hold those `wanted`; the block to look at next.
+    pub(crate) fn read(&mut self, wanted: &Wanted, vectors: Vectors) -> usize {
+        self.inner.read(wanted, vectors)
+    }
+
     /// Every document (its ledger and IRI) and its vector, as compared.
-    pub(crate) fn documents(&self) -> impl Iterator<Item = ((&str, &str), &[f32])> {
+    pub(crate) fn documents(&self) -> impl Iterator<Item = ((&str, &str), Full<&[f32]>)> {
         self.inner
             .iter()
             .filter_map(|(key, vector)| Some((self.id_assigner.get(key)?, vector)))
@@ -463,11 +487,25 @@ impl VectorIndex {
         self.inner.bytes() + self.len() * 192
     }
 
-    /// Search for similar vectors.
+    /// Search for similar vectors, of an index whose vectors are all here: one
+    /// held ([`super::HeldVectors::search`]) reads those it needs.
     ///
     /// Returns results ordered by similarity (best first).
     /// Scores are normalized so that higher is always better.
     pub fn search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorSearchResult>> {
+        self.search_with(query, limit, &Fetched::new())?
+            .map_err(|rows| {
+                VectorError::Storage(format!("{} vectors in full are not read yet", rows.len()))
+            })
+    }
+
+    /// [`Self::search`], or the vectors in full it needs besides `fetched`.
+    pub(crate) fn search_with(
+        &self,
+        query: &[f32],
+        limit: usize,
+        fetched: &Fetched,
+    ) -> Result<std::result::Result<Vec<VectorSearchResult>, Vec<Row>>> {
         if query.len() != self.metadata.dimensions {
             return Err(VectorError::DimensionMismatch {
                 expected: self.metadata.dimensions,
@@ -475,7 +513,10 @@ impl VectorIndex {
             });
         }
 
-        let matches = self.inner.search(query, limit);
+        let matches = match self.inner.search(query, limit, fetched) {
+            Ok(matches) => matches,
+            Err(needed) => return Ok(Err(needed)),
+        };
         let mut results = Vec::with_capacity(matches.len());
 
         for (key, distance) in &matches {
@@ -494,7 +535,7 @@ impl VectorIndex {
             });
         }
 
-        Ok(results)
+        Ok(Ok(results))
     }
 
     /// Normalize distance to similarity score (higher is better).

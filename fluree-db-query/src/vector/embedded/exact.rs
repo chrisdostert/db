@@ -6,9 +6,17 @@
 //! full. So its results are those of scoring every vector in full, always; a
 //! graph over the vectors instead loses what lies apart from the rest once
 //! much of the index is near copies (a sender's mails).
+//!
+//! The codes are all a search needs to begin, so an index read from storage
+//! has them first: a vector in full is [`Row`] of a file until it is read,
+//! and a search says which ones it needs.
 
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use fluree_db_core::ContentId;
 use hashbrown::HashMap;
-use rayon::prelude::*;
+use rayon::{iter::Either, prelude::*};
 
 use super::super::DistanceMetric;
 use super::filed::{Filed, Read};
@@ -16,6 +24,44 @@ use super::filed::{Filed, Read};
 /// Vectors in a block: what a thread scans at a time, and the most that moves
 /// as the vectors grow.
 const BLOCK: usize = 4_096;
+
+/// A file's vectors in full: end to end, from `at`.
+#[derive(Debug)]
+pub(crate) struct File {
+    pub(crate) id: ContentId,
+    pub(crate) at: u64,
+}
+
+/// Where a vector in full is that is not read yet.
+#[derive(Debug, Clone)]
+pub(crate) struct Row {
+    pub(crate) file: Arc<File>,
+    pub(crate) row: u32,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row && Arc::ptr_eq(&self.file, &other.file)
+    }
+}
+
+impl Eq for Row {}
+
+impl Hash for Row {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.file), self.row).hash(state);
+    }
+}
+
+/// Vectors in full read for one search, by where they were.
+pub(crate) type Fetched = HashMap<Row, Vec<f32>>;
+
+/// A vector in full: here, or where it is.
+#[derive(Debug, Clone)]
+pub(crate) enum Full<V> {
+    Here(V),
+    Away(Row),
+}
 
 /// How many vectors a search reads in full before it looks whether it needs more.
 const READ_FIRST: usize = 512;
@@ -33,8 +79,11 @@ pub(crate) struct ExactVectors {
 
 #[derive(Default)]
 struct Block {
-    /// The vectors, end to end; unit vectors when the metric is cosine.
+    /// The vectors, end to end; unit vectors when the metric is cosine. In
+    /// the place of one away, anything; empty while every one is.
     full: Filed<f32>,
+    /// Where each is that is not read yet; empty once all are here.
+    away: Vec<Option<Row>>,
     /// A byte a dimension of each, end to end.
     codes: Filed<i8>,
     rounded: Vec<Rounded>,
@@ -42,17 +91,126 @@ struct Block {
 
 /// What a vector's codes leave out.
 #[derive(Clone, Copy)]
-struct Rounded {
+pub(crate) struct Rounded {
     /// A code's worth.
-    scale: f32,
+    pub(crate) scale: f32,
     /// The length of what rounding took from the vector.
-    error: f32,
+    pub(crate) error: f32,
     /// The vector's length.
-    length: f32,
+    pub(crate) length: f32,
+}
+
+impl Block {
+    fn where_away(&self, i: usize) -> Option<&Row> {
+        self.away.get(i).and_then(Option::as_ref)
+    }
+
+    /// Have a place for each vector in full, before one is put in its own.
+    fn hold_full(&mut self, d: usize) {
+        if self.full.is_empty() && !self.rounded.is_empty() {
+            self.full = Filed::Memory(vec![0.0; self.rounded.len() * d]);
+        }
+    }
+
+    fn push(&mut self, full: Full<&[f32]>, codes: &[i8], rounded: Rounded) {
+        let (d, before) = (codes.len(), self.rounded.len());
+        match full {
+            Full::Here(vector) => {
+                self.hold_full(d);
+                self.full.extend(vector);
+                if !self.away.is_empty() {
+                    self.away.push(None);
+                }
+            }
+            Full::Away(row) => {
+                if !self.full.is_empty() {
+                    self.full.extend(&vec![0.0; d]);
+                }
+                self.away.resize(before, None);
+                self.away.push(Some(row));
+            }
+        }
+        self.codes.extend(codes);
+        self.rounded.push(rounded);
+    }
+
+    /// Take the last one out.
+    fn pop(&mut self, d: usize) -> (Full<Vec<f32>>, Vec<i8>, Rounded) {
+        let rounded = self.rounded.pop().expect("it holds one");
+        let from = self.rounded.len() * d;
+        let codes = self.codes.split_off(from);
+        let row = self.away.pop().flatten();
+        let full = if self.full.is_empty() {
+            vec![]
+        } else {
+            self.full.split_off(from)
+        };
+        self.settle_away();
+        (row.map_or(Full::Here(full), Full::Away), codes, rounded)
+    }
+
+    /// Put one in the place of the `i`th.
+    fn put(&mut self, i: usize, (full, codes, rounded): (Full<Vec<f32>>, Vec<i8>, Rounded)) {
+        let d = codes.len();
+        match full {
+            Full::Here(vector) => self.put_full(i, &vector),
+            Full::Away(row) => {
+                self.away.resize(self.rounded.len(), None);
+                self.away[i] = Some(row);
+            }
+        }
+        self.codes.write(i * d, &codes);
+        self.rounded[i] = rounded;
+    }
+
+    /// Put the `i`th's vector in full in its place.
+    fn put_full(&mut self, i: usize, vector: &[f32]) {
+        self.hold_full(vector.len());
+        self.full.write(i * vector.len(), vector);
+        if let Some(row) = self.away.get_mut(i) {
+            *row = None;
+            self.settle_away();
+        }
+    }
+
+    fn settle_away(&mut self) {
+        if self.away.iter().all(Option::is_none) {
+            self.away = vec![];
+        }
+    }
+
+    /// Put on disk what will not grow.
+    fn settle(&mut self) {
+        if self.rounded.len() == BLOCK && self.away.is_empty() {
+            self.full.settle(Read::Apart);
+        }
+    }
+}
+
+/// Vectors in full, end to end.
+pub(crate) struct Vectors(Filed<f32>);
+
+impl Vectors {
+    /// On disk when they are a block's.
+    pub(crate) fn of(vectors: Vec<f32>, dimensions: usize) -> Self {
+        let whole = vectors.len() == BLOCK * dimensions;
+        let mut vectors = Filed::Memory(vectors);
+        if whole {
+            vectors.settle(Read::Apart);
+        }
+        Self(vectors)
+    }
+}
+
+/// A block's vectors that are away: each one's place in it, and where it is.
+pub(crate) struct Wanted {
+    block: usize,
+    places: Vec<usize>,
+    pub(crate) rows: Vec<Row>,
 }
 
 /// A vector as codes, written to `codes`.
-fn round(vector: &[f32], codes: &mut [i8]) -> Rounded {
+pub(crate) fn round(vector: &[f32], codes: &mut [i8]) -> Rounded {
     let most = vector.iter().fold(0.0f32, |m, x| m.max(x.abs()));
     let scale = if most > 0.0 { most / 127.0 } else { 1.0 };
     let mut error = 0.0;
@@ -166,17 +324,67 @@ impl ExactVectors {
         self.len() * 64 + self.len() % BLOCK * 5 * self.dimensions
     }
 
-    /// The vector at `place`.
-    fn at(&self, place: usize) -> &[f32] {
-        &self.blocks[place / BLOCK].full[place % BLOCK * self.dimensions..][..self.dimensions]
+    /// The vector in full at `place`.
+    fn at(&self, place: usize) -> Full<&[f32]> {
+        let (block, i, d) = (&self.blocks[place / BLOCK], place % BLOCK, self.dimensions);
+        match block.where_away(i) {
+            Some(row) => Full::Away(row.clone()),
+            None => Full::Here(&block.full[i * d..][..d]),
+        }
     }
 
     /// Every key and its vector, as compared.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &[f32])> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, Full<&[f32]>)> {
         self.keys
             .iter()
             .enumerate()
             .map(|(place, key)| (*key, self.at(place)))
+    }
+
+    /// The vectors away of the next block with any, from the `from`th on.
+    pub(crate) fn wanted(&self, from: usize) -> Option<Wanted> {
+        let of = |(block, its): (usize, &Block)| {
+            let away = its.away.iter().enumerate();
+            let (places, rows): (Vec<_>, Vec<_>) =
+                away.filter_map(|(i, row)| Some((i, row.clone()?))).unzip();
+            (!rows.is_empty()).then_some(Wanted {
+                block,
+                places,
+                rows,
+            })
+        };
+        self.blocks.iter().enumerate().skip(from).find_map(of)
+    }
+
+    /// Put what was `wanted` in its place, but for what has moved since, and
+    /// say the block to look at next.
+    pub(crate) fn read(&mut self, wanted: &Wanted, vectors: Vectors) -> usize {
+        let d = self.dimensions;
+        let Some(block) = self.blocks.get_mut(wanted.block) else {
+            return wanted.block;
+        };
+        let still = |i: usize, row: &Row| block.where_away(i) == Some(row);
+        let mut each = wanted.places.iter().zip(&wanted.rows);
+        if block.full.is_empty()
+            && block.rounded.len() == wanted.rows.len()
+            && each.all(|(i, row)| still(*i, row))
+        {
+            block.full = vectors.0;
+            block.away = vec![];
+        } else {
+            for ((i, row), vector) in wanted
+                .places
+                .iter()
+                .zip(&wanted.rows)
+                .zip(vectors.0.chunks_exact(d))
+            {
+                if block.where_away(*i) == Some(row) {
+                    block.put_full(*i, vector);
+                }
+            }
+            block.settle();
+        }
+        wanted.block + 1
     }
 
     /// `vector` as the metric compares it: at unit length when that is cosine.
@@ -191,18 +399,22 @@ impl ExactVectors {
 
     /// `key`'s vector, as compared, of the index's dimensions; one it holds is replaced.
     pub(crate) fn add(&mut self, key: u64, vector: &[f32]) {
+        let mut codes = vec![0; self.dimensions];
+        let rounded = round(vector, &mut codes);
+        self.add_as(key, Full::Here(vector), &codes, rounded);
+    }
+
+    /// [`Self::add`], its codes known, wherever it is in full.
+    pub(crate) fn add_as(&mut self, key: u64, full: Full<&[f32]>, codes: &[i8], rounded: Rounded) {
         self.remove(key);
         if self.keys.len().is_multiple_of(BLOCK) {
             self.blocks.push(Block::default());
         }
         let block = self.blocks.last_mut().expect("one was pushed");
-        let mut codes = vec![0; self.dimensions];
-        block.rounded.push(round(vector, &mut codes));
-        block.codes.extend(&codes);
-        block.full.extend(vector);
+        block.push(full, codes, rounded);
         if block.rounded.len() == BLOCK {
-            block.full.settle(Read::Apart);
             block.codes.settle(Read::Whole);
+            block.settle();
         }
         self.places.insert(key, self.keys.len());
         self.keys.push(key);
@@ -217,19 +429,12 @@ impl ExactVectors {
         let last = self.keys.len() - 1;
         self.keys.swap_remove(place);
         let block = self.blocks.last_mut().expect("it holds one");
-        let from = last % BLOCK * d;
-        let full = block.full.split_off(from);
-        let codes = block.codes.split_off(from);
-        let rounded = block.rounded.pop().expect("it holds one");
+        let moved = block.pop(d);
         if last.is_multiple_of(BLOCK) {
             self.blocks.pop();
         }
         if place != last {
-            let block = &mut self.blocks[place / BLOCK];
-            let to = place % BLOCK * d;
-            block.full.write(to, &full);
-            block.codes.write(to, &codes);
-            block.rounded[place % BLOCK] = rounded;
+            self.blocks[place / BLOCK].put(place % BLOCK, moved);
             self.places.insert(self.keys[place], place);
         }
     }
@@ -243,22 +448,38 @@ impl ExactVectors {
         }
     }
 
-    /// How near `query`, as compared, the vector at `place` is.
-    fn in_full(&self, query: &[f32], place: usize) -> Scored {
+    /// How near `query`, as compared, the vector at `place` is; where that
+    /// vector is, when it is neither here nor `fetched`.
+    fn in_full(
+        &self,
+        query: &[f32],
+        place: usize,
+        fetched: &Fetched,
+    ) -> std::result::Result<Scored, Row> {
+        let product = match self.at(place) {
+            Full::Here(vector) => dot(query, vector),
+            Full::Away(row) => match fetched.get(&row) {
+                Some(vector) => dot(query, vector),
+                None => return Err(row),
+            },
+        };
         let length = self.blocks[place / BLOCK].rounded[place % BLOCK].length;
-        (
-            self.scored(dot(query, self.at(place)), length),
-            self.keys[place],
-        )
+        Ok((self.scored(product, length), self.keys[place]))
     }
 
     /// The `k` nearest `query`, best first: each key and its distance, a
     /// cosine's one less the similarity, a dot product's negated, a Euclidean
-    /// one's squared.
-    pub(crate) fn search(&self, query: &[f32], k: usize) -> Vec<(u64, f32)> {
+    /// one's squared. Or the vectors it needs in full first, besides those
+    /// here and `fetched`.
+    pub(crate) fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        fetched: &Fetched,
+    ) -> std::result::Result<Vec<(u64, f32)>, Vec<Row>> {
         let k = k.min(self.len());
         if k == 0 {
-            return vec![];
+            return Ok(vec![]);
         }
         let d = self.dimensions;
         let query = self.as_compared(query);
@@ -306,11 +527,18 @@ impl ExactVectors {
                 near.select_nth_unstable_by(rest, |a, b| a.0.total_cmp(&b.0));
             }
             let read = near.split_off(rest);
-            found.par_extend(
-                read.par_iter()
-                    .with_min_len(256)
-                    .map(|&(_, place)| self.in_full(&query, place)),
-            );
+            let (scored, needed): (Vec<Scored>, Vec<Row>) = read
+                .par_iter()
+                .with_min_len(256)
+                .map(|&(_, place)| self.in_full(&query, place, fetched))
+                .partition_map(|scored| match scored {
+                    Ok(scored) => Either::Left(scored),
+                    Err(row) => Either::Right(row),
+                });
+            if !needed.is_empty() {
+                return Err(needed);
+            }
+            found.extend(scored);
             found = best(found, k);
             if found.len() == k {
                 let floor = found[k - 1].0;
@@ -318,17 +546,15 @@ impl ExactVectors {
             }
             next *= 2;
         }
-        found
-            .into_iter()
-            .map(|(score, key)| {
-                let distance = match self.metric {
-                    DistanceMetric::Cosine => 1.0 - score,
-                    DistanceMetric::Dot => -score,
-                    DistanceMetric::Euclidean => (q.length * q.length - score).max(0.0),
-                };
-                (key, distance)
-            })
-            .collect()
+        let nearest = found.into_iter().map(|(score, key)| {
+            let distance = match self.metric {
+                DistanceMetric::Cosine => 1.0 - score,
+                DistanceMetric::Dot => -score,
+                DistanceMetric::Euclidean => (q.length * q.length - score).max(0.0),
+            };
+            (key, distance)
+        });
+        Ok(nearest.collect())
     }
 }
 
@@ -337,10 +563,17 @@ mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
+    /// A search of an index with every vector here.
+    fn search(index: &ExactVectors, query: &[f32], k: usize) -> Vec<(u64, f32)> {
+        index.search(query, k, &Fetched::new()).unwrap()
+    }
+
     /// The nearest by scoring every vector in full, as the search scores them.
     fn by_all(index: &ExactVectors, query: &[f32], k: usize) -> Vec<u64> {
         let query = index.as_compared(query);
-        let all = (0..index.len()).map(|p| index.in_full(&query, p)).collect();
+        let all = (0..index.len())
+            .map(|p| index.in_full(&query, p, &Fetched::new()).unwrap())
+            .collect();
         best(all, k).into_iter().map(|(_, key)| key).collect()
     }
 
@@ -386,8 +619,10 @@ mod tests {
                 let (index, queries) = vectors(n, dimensions, metric);
                 for q in &queries {
                     for k in [1, 10, 50] {
-                        let found: Vec<u64> =
-                            index.search(q, k).into_iter().map(|(key, _)| key).collect();
+                        let found: Vec<u64> = search(&index, q, k)
+                            .into_iter()
+                            .map(|(key, _)| key)
+                            .collect();
                         assert_eq!(
                             found,
                             by_all(&index, q, k),
@@ -408,10 +643,9 @@ mod tests {
         }
         index.remove(1_000_000);
         index.add(7, &index.as_compared(&queries[0]));
-        assert_eq!(index.search(&queries[0], 1)[0].0, 7);
+        assert_eq!(search(&index, &queries[0], 1)[0].0, 7);
         for q in &queries {
-            let found: Vec<u64> = index
-                .search(q, 20)
+            let found: Vec<u64> = search(&index, q, 20)
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect();
@@ -421,18 +655,95 @@ mod tests {
         for key in 0..BLOCK as u64 + 500 {
             index.remove(key);
         }
-        assert!(index.search(&queries[0], 5).is_empty() && index.blocks.is_empty());
+        assert!(search(&index, &queries[0], 5).is_empty() && index.blocks.is_empty());
     }
 
     #[test]
     fn a_vector_of_no_length_and_none_at_all() {
         let mut index = ExactVectors::new(3, DistanceMetric::Cosine);
-        assert!(index.search(&[1.0, 0.0, 0.0], 5).is_empty());
+        assert!(search(&index, &[1.0, 0.0, 0.0], 5).is_empty());
         index.add(1, &[0.0, 0.0, 0.0]);
         index.add(2, &index.as_compared(&[2.0, 0.0, 0.0]));
-        let found = index.search(&[1.0, 0.0, 0.0], 5);
+        let found = search(&index, &[1.0, 0.0, 0.0], 5);
         assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [2, 1]);
         assert!(found[0].1.abs() < 1e-6);
+    }
+
+    /// Read by its codes, an index changed before its vectors in full are here
+    /// finds what one with all of them does, and is it once they are.
+    #[test]
+    fn vectors_away_are_found_as_those_here() {
+        let d = 16;
+        let (all, queries) = vectors(3 * BLOCK + 700, d, DistanceMetric::Cosine);
+        let file = Arc::new(File {
+            id: ContentId::new(fluree_db_core::ContentKind::GraphSourceSnapshot, b"f"),
+            at: 0,
+        });
+        let in_file: Vec<Vec<f32>> = all.iter().map(|(_, v)| here(v).to_vec()).collect();
+        let (mut away, mut same) = (all, vectors(0, d, DistanceMetric::Cosine).0);
+        away.blocks.clear();
+        away.places.clear();
+        for (key, v) in std::mem::take(&mut away.keys).into_iter().zip(&in_file) {
+            let mut codes = vec![0; d];
+            let rounded = round(v, &mut codes);
+            let row = Row {
+                file: file.clone(),
+                row: key as u32,
+            };
+            away.add_as(key, Full::Away(row), &codes, rounded);
+            same.add(key, v);
+        }
+        let read = |rows: &[Row]| -> Vec<Vec<f32>> {
+            let each = rows.iter().map(|r| in_file[r.row as usize].clone());
+            each.collect()
+        };
+        let check = |away: &ExactVectors, same: &ExactVectors| {
+            for q in &queries {
+                let mut fetched = Fetched::new();
+                let found = loop {
+                    match away.search(q, 20, &fetched) {
+                        Ok(found) => break found,
+                        Err(rows) => {
+                            let read = read(&rows);
+                            fetched.extend(rows.into_iter().zip(read));
+                        }
+                    }
+                };
+                assert_eq!(found, search(same, q, 20));
+            }
+        };
+        check(&away, &same);
+        // The first block is read as it changes: some moved out of the last
+        // into it, some gone, some new, some replaced.
+        let wanted = away.wanted(0).unwrap();
+        let change = |index: &mut ExactVectors| {
+            (0..500).step_by(3).for_each(|key| index.remove(key));
+            (0..300).for_each(|i| index.add(900_000 + i, &in_file[i as usize + 40]));
+            (1_000..1_040).for_each(|key| index.add(key, &in_file[key as usize + 7]));
+        };
+        change(&mut away);
+        change(&mut same);
+        check(&away, &same);
+        away.read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
+        check(&away, &same);
+        let mut from = 0;
+        while let Some(wanted) = away.wanted(from).or_else(|| away.wanted(0)) {
+            from = away.read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
+        }
+        check(&away, &same);
+        assert!(away.blocks.iter().all(|b| b.away.is_empty()));
+        let full = |index: &ExactVectors| -> Vec<(u64, Vec<f32>)> {
+            let each = index.iter().map(|(key, v)| (key, here(v).to_vec()));
+            each.collect()
+        };
+        assert_eq!(full(&away), full(&same));
+    }
+
+    fn here(vector: Full<&[f32]>) -> &[f32] {
+        match vector {
+            Full::Here(vector) => vector,
+            Full::Away(_) => panic!("it is read"),
+        }
     }
 
     /// `cargo test --release --features vector a_million -- --ignored --nocapture`
@@ -447,7 +758,7 @@ mod tests {
         let mut took = vec![];
         for q in &queries {
             let began = std::time::Instant::now();
-            let found = index.search(q, 50);
+            let found = search(&index, q, 50);
             took.push(began.elapsed());
             assert_eq!(
                 found.into_iter().map(|f| f.0).collect::<Vec<_>>(),

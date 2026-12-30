@@ -322,8 +322,10 @@ impl VectorIndexLoader for FileVectorIndexLoader {
             }
         })?;
         check_not_suspended(&self.nameservice, &record).await?;
-        let store =
-            fluree_db_core::content_store_for(self.storage.clone(), &record.storage_namespace());
+        let namespace = record.storage_namespace();
+        let store: Arc<dyn fluree_db_core::ContentStore> = Arc::new(
+            fluree_db_core::content_store_for(self.storage.clone(), &namespace),
+        );
         let head = record.index_id.ok_or_else(|| ServiceError::IndexNotBuilt {
             address: graph_source_id.to_string(),
         })?;

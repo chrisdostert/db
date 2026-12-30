@@ -9,6 +9,12 @@
 //! of what the segments hold has been replaced or is gone, it is written
 //! whole, a new line of files: one that only grows never is.
 //!
+//! A segment has its documents' names and their vectors' codes (`exact`)
+//! first, a quarter of it, and its vectors in full after them. An index is
+//! read by the first part: that is all a search needs to begin. The vectors
+//! in full are read behind it ([`rows`]), and by a search, a save too, those
+//! it needs before.
+//!
 //! An index held in memory ([`VectorIndex`]) reads only the segments newer
 //! than it ([`newer`]): each has the updates it covers, numbered along its
 //! line, and made in order, over any it has already, they leave what the last
@@ -25,23 +31,28 @@ use std::time::Duration;
 
 use fluree_db_core::clock::SystemTime;
 use fluree_db_core::{ContentId, ContentKind, ContentStore};
-use futures::{future::BoxFuture, stream, stream::BoxStream, StreamExt, TryStreamExt};
+use futures::{future::BoxFuture, stream, stream::BoxStream, FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 
 use super::error::{Result, VectorError};
+use super::exact::{round, File, Full, Rounded, Row, Vectors};
 use super::index::{
     ChangesOf, Document, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
 };
 use crate::bm25::index::GraphSourceWatermark;
 
 /// The files' format.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// The most documents in a segment.
 const SEGMENT: usize = if cfg!(test) { 256 } else { 4_096 };
 /// Segments read at a time. They are written one by one: a write costs the
 /// processor (it is hashed, and hashed again as it is sent), so several share
 /// what one would have, each holding its bytes for as long as they all take.
 const AT_ONCE: usize = 8;
+/// Runs of vectors in full read at a time: a search's are one vector each.
+const ROWS_AT_ONCE: usize = 32;
+/// Vectors in full this near each other in a file are read as one run.
+const NEAR: u32 = 8;
 /// How often a segment's write is tried: an index may be hundreds of them, and
 /// one that failed is not to cost the others.
 const TRIES: usize = 3;
@@ -77,6 +88,8 @@ struct Segment {
     from: u64,
     to: u64,
     documents: usize,
+    /// Where its vectors in full begin.
+    vectors_at: u64,
 }
 
 /// The files that hold an index as it is.
@@ -191,6 +204,7 @@ impl VectorIndex {
                 _ => {}
             }
         }
+        let d = self.dimensions();
         let holds = |s: &Saved| s.segments.iter().map(|s| s.documents).sum::<usize>();
         let (line, segments) = match &self.saved {
             Some(saved) if holds(saved) + changes.len() <= 2 * metadata.vector_count => {
@@ -208,11 +222,16 @@ impl VectorIndex {
                 }
                 let mut merged = BTreeMap::new();
                 for changes in before.iter().rev().chain([changes]) {
-                    merged.extend(changes.of.iter().map(|(d, v)| (named(d), v.as_deref())));
+                    merged.extend(
+                        changes
+                            .of
+                            .iter()
+                            .map(|(d, v)| (named(d), v.as_deref().map(Full::Here))),
+                    );
                 }
                 let merged: Vec<_> = merged.into_iter().collect();
                 let covers = |part| (if part == 0 { from } else { next + part }, next + part);
-                segments.extend(write_all(store, &merged, covers, written).await?);
+                segments.extend(write_all(store, &merged, d, covers, written).await?);
                 (saved.line.clone(), segments)
             }
             _ => {
@@ -224,9 +243,9 @@ impl VectorIndex {
                 });
                 let new = changed
                     .iter()
-                    .filter_map(|(d, v)| Some((named(d), v.as_deref()?)));
+                    .filter_map(|(d, v)| Some((named(d), Full::Here(v.as_deref()?))));
                 let all: Vec<_> = kept.chain(new).map(|(d, v)| (d, Some(v))).collect();
-                let segments = write_all(store, &all, |_| (0, 0), written).await?;
+                let segments = write_all(store, &all, d, |_| (0, 0), written).await?;
                 (uuid::Uuid::new_v4().to_string(), segments)
             }
         };
@@ -298,14 +317,33 @@ impl VectorIndex {
         self.saved = Some(newer.saved);
     }
 
-    /// The index `head` names.
+    /// The index `head` names, whole.
     pub async fn load(store: &dyn ContentStore, id: &ContentId) -> Result<Self> {
+        let mut index = Self::open(store, id).await?;
+        while let Some(wanted) = index.wanted(0) {
+            let read = rows(store, &wanted.rows, index.dimensions()).await?;
+            index.read(&wanted, Vectors::of(read, index.dimensions()));
+        }
+        Ok(index)
+    }
+
+    /// The index `head` names, as a search needs it to begin: where the store
+    /// reads parts of a file, its vectors in full are not here yet
+    /// ([`Self::wanted`]).
+    pub(crate) async fn open(store: &dyn ContentStore, id: &ContentId) -> Result<Self> {
         let head = read_head(store, id).await?;
         let dimensions = head.metadata.dimensions;
         let mut index = Self::new(dimensions, head.metadata.metric)?;
-        let mut parts = read_all(store, &head.segments, dimensions);
-        while let Some(part) = parts.next().await {
-            index.apply(part?);
+        if store.supports_ranged_reads() {
+            let mut parts = read_many(&head.segments, |s| read_front(store, s, dimensions));
+            while let Some(part) = parts.next().await {
+                part?.add_to(&mut index)?;
+            }
+        } else {
+            let mut parts = read_all(store, &head.segments, dimensions);
+            while let Some(part) = parts.next().await {
+                index.apply(part?);
+            }
         }
         if index.len() != head.metadata.vector_count {
             return Err(VectorError::InvalidFormat(format!(
@@ -395,6 +433,9 @@ async fn read_head(store: &dyn ContentStore, id: &ContentId) -> Result<Head> {
     Ok(head)
 }
 
+/// Rounded, as a segment has it: three numbers.
+const ROUNDED: usize = 12;
+
 /// A segment's documents: those with a vector, in its vectors' order, and those gone.
 #[derive(Default, Serialize, Deserialize)]
 struct Documents<'a> {
@@ -411,34 +452,59 @@ fn named((ledger, iri): &Document) -> (&str, &str) {
 }
 
 /// A document's names, and its vector unless it is gone.
-type Entry<'a> = ((&'a str, &'a str), Option<&'a [f32]>);
+type Entry<'a, V = Full<&'a [f32]>> = ((&'a str, &'a str), Option<V>);
 
 /// Write `documents` as segments, each in `written` once it is: the `n`th
 /// covers the updates `covers(n)` says.
 async fn write_all(
     store: &dyn ContentStore,
     documents: &[Entry<'_>],
+    dimensions: usize,
     covers: impl Fn(u64) -> (u64, u64),
     written: &mut Vec<ContentId>,
 ) -> Result<Vec<Segment>> {
     let mut segments = vec![];
     for (n, part) in documents.chunks(SEGMENT).enumerate() {
         let (from, to) = covers(n as u64);
-        let id = write(store, part).await?;
+        let away: Vec<Row> = part
+            .iter()
+            .filter_map(|(_, vector)| match vector {
+                Some(Full::Away(row)) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
+        let read = rows(store, &away, dimensions).await?;
+        let mut read = read.chunks_exact(dimensions);
+        let mut part_here = Vec::with_capacity(part.len());
+        for (document, vector) in part {
+            let vector = match vector {
+                Some(Full::Here(vector)) => Some(*vector),
+                Some(Full::Away(_)) => read.next(),
+                None => None,
+            };
+            part_here.push((*document, vector));
+        }
+        let (id, vectors_at) = write(store, &part_here, dimensions).await?;
         written.push(id.clone());
         segments.push(Segment {
             id,
             from,
             to,
             documents: part.len(),
+            vectors_at,
         });
     }
     Ok(segments)
 }
 
-/// Write a segment: its [`Documents`]' length (u32) and theirs, then every
-/// vector, little-endian.
-async fn write(store: &dyn ContentStore, documents: &[Entry<'_>]) -> Result<ContentId> {
+/// Write a segment: its [`Documents`]' length (u32) and theirs; what each
+/// vector's codes leave out ([`ROUNDED`]); every vector's codes; then every
+/// vector in full. Little-endian. And where these last begin.
+async fn write(
+    store: &dyn ContentStore,
+    documents: &[Entry<'_, &[f32]>],
+    dimensions: usize,
+) -> Result<(ContentId, u64)> {
     let vectors = || documents.iter().filter_map(|(_, v)| *v);
     let named = |held: bool| {
         let these = documents.iter().filter(move |(_, v)| v.is_some() == held);
@@ -451,10 +517,22 @@ async fn write(store: &dyn ContentStore, documents: &[Entry<'_>]) -> Result<Cont
     })?;
     let length =
         u32::try_from(all.len()).map_err(|e| VectorError::SerializeError(e.to_string()))?;
-    let numbers: usize = vectors().map(<[f32]>::len).sum();
-    let mut bytes = Vec::with_capacity(4 + all.len() + 4 * numbers);
+    let held = vectors().count();
+    let front = 4 + all.len() + held * (ROUNDED + dimensions);
+    let mut bytes = Vec::with_capacity(front + 4 * held * dimensions);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&all);
+    let mut codes = vec![0i8; held * dimensions];
+    for (vector, codes) in vectors().zip(codes.chunks_exact_mut(dimensions)) {
+        let its = round(vector, codes);
+        bytes.extend(
+            [its.scale, its.error, its.length]
+                .map(f32::to_le_bytes)
+                .concat(),
+        );
+    }
+    bytes.extend_from_slice(bytemuck::cast_slice(&codes));
+    debug_assert_eq!(bytes.len(), front);
     for vector in vectors() {
         bytes.extend(vector.iter().flat_map(|x| x.to_le_bytes()));
     }
@@ -465,22 +543,140 @@ async fn write(store: &dyn ContentStore, documents: &[Entry<'_>]) -> Result<Cont
                 tracing::warn!(tries, error = %e, "A vector index's file is written again");
                 tries += 1;
             }
-            written => return written.map_err(storage),
+            written => return Ok((written.map_err(storage)?, front as u64)),
         }
     }
 }
 
-/// Each of `segments`, in order, several read at a time.
+/// What `read` answers of each of `segments`, in order, several at a time.
+fn read_many<'a, T: Send + 'a>(
+    segments: &[Segment],
+    read: impl Fn(Segment) -> BoxFuture<'a, Result<T>>,
+) -> BoxStream<'a, Result<T>> {
+    let reads: Vec<_> = segments.iter().cloned().map(read).collect();
+    stream::iter(reads).buffered(AT_ONCE).boxed()
+}
+
+/// Each of `segments` whole.
 fn read_all<'a>(
     store: &'a dyn ContentStore,
     segments: &[Segment],
     dimensions: usize,
 ) -> BoxStream<'a, Result<VectorChanges>> {
-    let mut reads: Vec<BoxFuture<'a, Result<VectorChanges>>> = vec![];
-    for id in segments.iter().map(|s| s.id.clone()) {
-        reads.push(Box::pin(async move { read(store, &id, dimensions).await }));
+    read_many(segments, |s| {
+        async move { read(store, &s.id, dimensions).await }.boxed()
+    })
+}
+
+fn torn(id: &ContentId) -> VectorError {
+    VectorError::InvalidFormat(format!("segment {id} is torn"))
+}
+
+fn numbers(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    let each = bytes.chunks_exact(4);
+    each.map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+/// A segment's documents, and what follows them.
+fn documents_of<'a>(id: &ContentId, bytes: &'a [u8]) -> Result<(Documents<'a>, &'a [u8])> {
+    let (length, rest) = bytes.split_first_chunk::<4>().ok_or_else(|| torn(id))?;
+    let (documents, rest) = rest
+        .split_at_checked(u32::from_le_bytes(*length) as usize)
+        .ok_or_else(|| torn(id))?;
+    Ok((postcard::from_bytes(documents)?, rest))
+}
+
+/// A segment without its vectors in full: what `bytes` begins with.
+struct Front {
+    file: Arc<File>,
+    bytes: Vec<u8>,
+    dimensions: usize,
+}
+
+fn read_front(
+    store: &dyn ContentStore,
+    segment: Segment,
+    dimensions: usize,
+) -> BoxFuture<'_, Result<Front>> {
+    async move {
+        let front = store.get_range(&segment.id, 0..segment.vectors_at).await;
+        Ok(Front {
+            bytes: front.map_err(storage)?,
+            file: Arc::new(File {
+                id: segment.id,
+                at: segment.vectors_at,
+            }),
+            dimensions,
+        })
     }
-    stream::iter(reads).buffered(AT_ONCE).boxed()
+    .boxed()
+}
+
+impl Front {
+    /// Make `index` what this segment says, over those before it.
+    fn add_to(&self, index: &mut VectorIndex) -> Result<()> {
+        let (Documents { held, gone, .. }, rest) = documents_of(&self.file.id, &self.bytes)?;
+        if rest.len() != held.len() * (ROUNDED + self.dimensions) {
+            return Err(torn(&self.file.id));
+        }
+        for (ledger, iri) in gone {
+            index.remove(ledger, iri)?;
+        }
+        let (rounded, codes) = rest.split_at(held.len() * ROUNDED);
+        let codes: &[i8] = bytemuck::cast_slice(codes);
+        let its = numbers(rounded).collect::<Vec<_>>();
+        let each = its.chunks_exact(3).zip(codes.chunks_exact(self.dimensions));
+        for ((row, document), (its, codes)) in (0..).zip(held).zip(each) {
+            let file = self.file.clone();
+            let rounded = Rounded {
+                scale: its[0],
+                error: its[1],
+                length: its[2],
+            };
+            index.add_away(document, Row { file, row }, codes, rounded);
+        }
+        Ok(())
+    }
+}
+
+/// The vectors in full at `rows`, end to end: those near each other in a file
+/// in one read, several at a time.
+pub(crate) async fn rows(
+    store: &dyn ContentStore,
+    rows: &[Row],
+    dimensions: usize,
+) -> Result<Vec<f32>> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|i| (Arc::as_ptr(&rows[*i].file), rows[*i].row));
+    let near = |a: &usize, b: &usize| {
+        let (a, b) = (&rows[*a], &rows[*b]);
+        Arc::ptr_eq(&a.file, &b.file) && b.row - a.row <= NEAR
+    };
+    let size = dimensions * 4;
+    let mut reads: Vec<BoxFuture<'_, _>> = vec![];
+    for run in order.chunk_by(near) {
+        let (first, last) = (&rows[run[0]], &rows[run[run.len() - 1]]);
+        let from = first.file.at + u64::from(first.row) * size as u64;
+        let to = first.file.at + (u64::from(last.row) + 1) * size as u64;
+        reads.push(Box::pin(async move {
+            let read = store.get_range(&first.file.id, from..to).await;
+            read.map(|bytes| (run, bytes)).map_err(storage)
+        }));
+    }
+    let mut vectors = vec![0.0; rows.len() * dimensions];
+    let mut reads = stream::iter(reads).buffer_unordered(ROWS_AT_ONCE);
+    while let Some((run, bytes)) = reads.try_next().await? {
+        let first = &rows[run[0]];
+        for i in run {
+            let at = (rows[*i].row - first.row) as usize * size;
+            let its = bytes
+                .get(at..at + size)
+                .ok_or_else(|| torn(&first.file.id))?;
+            let to = &mut vectors[i * dimensions..][..dimensions];
+            to.iter_mut().zip(numbers(its)).for_each(|(to, x)| *to = x);
+        }
+    }
+    Ok(vectors)
 }
 
 async fn read(
@@ -489,15 +685,11 @@ async fn read(
     dimensions: usize,
 ) -> Result<VectorChanges> {
     let bytes = store.get(id).await.map_err(storage)?;
-    let torn = || VectorError::InvalidFormat(format!("segment {id} is torn"));
-    let (length, rest) = bytes.split_first_chunk::<4>().ok_or_else(torn)?;
-    let (documents, vectors) = rest
-        .split_at_checked(u32::from_le_bytes(*length) as usize)
-        .ok_or_else(torn)?;
-    let Documents { held, gone, .. } = postcard::from_bytes(documents)?;
-    if vectors.len() != held.len() * dimensions * 4 {
-        return Err(torn());
+    let (Documents { held, gone, .. }, rest) = documents_of(id, &bytes)?;
+    if rest.len() != held.len() * (ROUNDED + 5 * dimensions) {
+        return Err(torn(id));
     }
+    let vectors = &rest[held.len() * (ROUNDED + dimensions)..];
     // A segment's documents share their ledgers' names.
     let mut names: BTreeMap<&str, Arc<str>> = BTreeMap::new();
     let mut named = |(ledger, iri)| {
@@ -513,12 +705,7 @@ async fn read(
     of.extend(
         held.into_iter()
             .zip(vectors.chunks_exact(dimensions * 4))
-            .map(|(d, v)| {
-                let vector = v
-                    .chunks_exact(4)
-                    .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]));
-                (named(d), Some(vector.collect()))
-            }),
+            .map(|(d, v)| (named(d), Some(numbers(v).collect()))),
     );
     Ok(VectorChanges { of })
 }
@@ -535,7 +722,10 @@ mod tests {
     fn all(index: &VectorIndex) -> BTreeMap<(String, String), Vec<f32>> {
         index
             .documents()
-            .map(|((l, i), v)| ((l.to_string(), i.to_string()), v.to_vec()))
+            .map(|((l, i), v)| match v {
+                Full::Here(v) => ((l.to_string(), i.to_string()), v.to_vec()),
+                Full::Away(_) => panic!("{i} is not read yet"),
+            })
             .collect()
     }
 
@@ -809,5 +999,147 @@ mod tests {
         assert!(first.newer(&store, &ids[1]).await.unwrap().is_none());
         assert_eq!(VectorIndex::load(&store, &ids[1]).await.unwrap().len(), 1);
         assert_eq!(segments_of(&store, &ids[0]).await.unwrap().len(), 1);
+    }
+
+    /// A store that reads parts of files, and counts what is read.
+    #[derive(Debug, Default)]
+    struct InParts {
+        store: MemoryContentStore,
+        read: std::sync::atomic::AtomicUsize,
+        gone: std::sync::atomic::AtomicBool,
+    }
+
+    impl InParts {
+        fn read(&self) -> usize {
+            self.read.swap(0, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ContentStore for InParts {
+        async fn has(&self, id: &ContentId) -> fluree_db_core::Result<bool> {
+            self.store.has(id).await
+        }
+        async fn get(
+            &self,
+            id: &ContentId,
+        ) -> fluree_db_core::Result<fluree_db_core::ContentBytes> {
+            self.store.get(id).await
+        }
+        async fn get_range(
+            &self,
+            id: &ContentId,
+            range: std::ops::Range<u64>,
+        ) -> fluree_db_core::Result<Vec<u8>> {
+            use std::sync::atomic::Ordering::Relaxed;
+            if range.start > 0 && self.gone.load(Relaxed) {
+                return Err(fluree_db_core::Error::not_found("released"));
+            }
+            let read = self.store.get_range(id, range).await?;
+            self.read.fetch_add(read.len(), Relaxed);
+            Ok(read)
+        }
+        fn supports_ranged_reads(&self) -> bool {
+            true
+        }
+        async fn put(&self, kind: ContentKind, bytes: &[u8]) -> fluree_db_core::Result<ContentId> {
+            self.store.put(kind, bytes).await
+        }
+        async fn put_with_id(&self, id: &ContentId, bytes: &[u8]) -> fluree_db_core::Result<()> {
+            self.store.put_with_id(id, bytes).await
+        }
+        async fn release(&self, id: &ContentId) -> fluree_db_core::Result<()> {
+            self.store.release(id).await
+        }
+    }
+
+    /// An index is held by a quarter of it: searches find the same before the
+    /// rest is here, reading what they need of it, as do changes and a whole
+    /// save; then the rest comes, and one whose files went is read again.
+    #[tokio::test]
+    async fn an_index_is_searched_before_its_vectors_in_full_are_here() {
+        const WIDE: usize = 256;
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut vector = || -> Vec<f32> { (0..WIDE).map(|_| rng.gen_range(-1.0..1.0)).collect() };
+        let parts = Arc::new(InParts::default());
+        let store: Arc<dyn ContentStore> = parts.clone();
+        let mut index = VectorIndex::new(WIDE, DistanceMetric::Cosine).unwrap();
+        for i in 0..5_000 {
+            index.add("l:main", &format!("d{i}"), &vector()).unwrap();
+        }
+        let none = VectorChanges::default;
+        let stored = index.save(&none(), at(0), None, &*store).await.unwrap();
+        index.saved(stored, none());
+        let queries: Vec<Vec<f32>> = (0..5).map(|_| vector()).collect();
+        let found = |found: Vec<super::super::VectorSearchResult>| -> Vec<(String, f64)> {
+            let each = found.into_iter().map(|r| (r.iri.to_string(), r.score));
+            each.collect()
+        };
+        let whole = 5_000 * WIDE * 4;
+
+        // Nothing fills an index held where no runtime runs.
+        let still = std::thread::spawn(|| super::super::HeldVectorIndexes::with_max_mb(64))
+            .join()
+            .unwrap();
+        let newest = |head: &ContentId| std::future::ready(Ok::<_, VectorError>(head.clone()));
+        let head = index.head().unwrap().clone();
+        let held = still.at("i", &head, newest(&head), &store).await.unwrap();
+        let read = parts.read();
+        assert!(read < whole / 3, "{read} of {whole} to hold it");
+        for q in &queries {
+            let here = index.search(q, 10).unwrap();
+            assert_eq!(found(held.search(q, 10).await.unwrap()), found(here));
+        }
+        assert!(held.read().await.wanted(0).is_some());
+
+        // It takes up changes, and is written whole, without them too.
+        let of = (4_000..5_000).map(|i| {
+            let document = (Arc::from("l:main"), Arc::from(format!("d{i}")));
+            (
+                document,
+                (i % 4 == 0).then(|| index.as_compared(&vector()).unwrap()),
+            )
+        });
+        let changes = VectorChanges { of: of.collect() };
+        let stored = index.save(&changes, at(1), None, &*store).await.unwrap();
+        index.saved(stored, changes);
+        let head = index.head().unwrap().clone();
+        let held = still.at("i", &head, newest(&head), &store).await.unwrap();
+        let anew = {
+            let away = held.read().await;
+            let saved = away.saved.clone().unwrap();
+            assert!(away.wanted(0).is_some());
+            drop(away);
+            let mut again = VectorIndex::open(&*store, &saved.head).await.unwrap();
+            again.saved = None;
+            let stored = again.save(&none(), at(1), None, &*store).await.unwrap();
+            stored.head().clone()
+        };
+        let anew = VectorIndex::load(&parts.store, &anew).await.unwrap();
+        assert_eq!(all(&anew), all(&index));
+
+        // The rest comes behind it.
+        let filled = super::super::HeldVectorIndexes::with_max_mb(64);
+        let held = filled.at("i", &head, newest(&head), &store).await.unwrap();
+        while held.read().await.wanted(0).is_some() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(all(&*held.read().await), all(&index));
+
+        // Files gone, a search fails once, and the index is read again.
+        let held = still.at("j", &head, newest(&head), &store).await.unwrap();
+        parts.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        held.search(&queries[0], 10).await.unwrap_err();
+        parts
+            .gone
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        parts.read();
+        let held = still.at("j", &head, newest(&head), &store).await.unwrap();
+        assert!(parts.read() > 0);
+        let here = index.search(&queries[0], 10).unwrap();
+        assert_eq!(
+            found(held.search(&queries[0], 10).await.unwrap()),
+            found(here)
+        );
     }
 }

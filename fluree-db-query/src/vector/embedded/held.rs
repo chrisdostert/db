@@ -4,18 +4,24 @@
 //! takes up what a newer head has rather than being read again
 //! ([`VectorIndex::newer`]). What is held fits a budget: beyond it, those
 //! searched longest ago go, though never the one being searched.
+//!
+//! An index is held once it can be searched, by its vectors' codes. Its
+//! vectors in full are read behind that, and a search reads the few it needs
+//! before they come: it finds the same.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fluree_db_core::memory::GiveBack;
 use fluree_db_core::{ContentId, ContentStore};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, RwLock, RwLockReadGuard};
 
-use super::error::VectorError;
-use super::index::{VectorChanges, VectorIndex};
-use super::stored::Stored;
+use super::error::{Result, VectorError};
+use super::exact::{Fetched, Row, Vectors};
+use super::index::{VectorChanges, VectorIndex, VectorSearchResult};
+use super::stored::{rows, Stored};
 
 /// One index, searched under a read lock.
 #[derive(Default)]
@@ -24,14 +30,79 @@ pub struct HeldVectors {
     /// Held by whoever is moving it to another head, so that it is read once
     /// however many searches wait for it.
     moving: AsyncMutex<()>,
+    /// Held by whoever reads its vectors in full.
+    filling: AsyncMutex<()>,
+    /// A vector in full could not be read where it was: its file may be
+    /// gone, so the index is to be read again.
+    lost: AtomicBool,
+    /// Where it was read from, if it was.
+    store: OnceLock<Arc<dyn ContentStore>>,
 }
 
 impl HeldVectors {
+    /// Search the index.
+    pub async fn search(&self, query: &[f32], limit: usize) -> Result<Vec<VectorSearchResult>> {
+        let mut fetched = Fetched::new();
+        loop {
+            // Not held while storage is read: a writer would wait for it.
+            let needed = match self.read().await.search_with(query, limit, &fetched)? {
+                Ok(found) => return Ok(found),
+                Err(needed) => needed,
+            };
+            let read = self.rows(&needed, query.len()).await?;
+            let read = read.chunks_exact(query.len()).map(<[f32]>::to_vec);
+            fetched.extend(needed.into_iter().zip(read));
+        }
+    }
+
+    async fn rows(&self, away: &[Row], dimensions: usize) -> Result<Vec<f32>> {
+        let store = self
+            .store
+            .get()
+            .expect("only what was read from one is away");
+        let read = rows(&**store, away, dimensions).await;
+        if read.is_err() {
+            self.lost.store(true, Relaxed);
+        }
+        read
+    }
+
+    /// Read the vectors in full that are not here, a block at a time, while
+    /// anyone holds the index.
+    async fn fill(held: Weak<Self>) {
+        let mut from = 0;
+        while let Some(held) = held.upgrade() {
+            let Ok(_filling) = held.filling.try_lock() else {
+                return;
+            };
+            let (wanted, dimensions) = {
+                let index = held.index.read().await;
+                let Some(index) = &*index else { return };
+                // Some may have moved to a block already read.
+                let wanted = index.wanted(from).or_else(|| index.wanted(0));
+                (wanted, index.dimensions())
+            };
+            let Some(wanted) = wanted else { return };
+            match held.rows(&wanted.rows, dimensions).await {
+                Ok(read) => {
+                    let read = Vectors::of(read, dimensions);
+                    if let Some(index) = held.index.write().await.as_mut() {
+                        from = index.read(&wanted, read);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "A vector index's vectors in full are not read");
+                    return;
+                }
+            }
+        }
+    }
+
     /// The index, if it is as of `head`.
     async fn at(&self, head: &ContentId) -> Option<RwLockReadGuard<'_, VectorIndex>> {
         RwLockReadGuard::try_map(self.index.read().await, Option::as_ref)
             .ok()
-            .filter(|index| index.head() == Some(head))
+            .filter(|index| index.head() == Some(head) && !self.lost.load(Relaxed))
     }
 
     /// The index [`HeldVectorIndexes::at`] gave. A writer waits for it, and
@@ -73,6 +144,9 @@ struct Slots {
 
 /// The indexes an instance holds.
 pub struct HeldVectorIndexes {
+    /// Where vectors in full are read: where this was made, as an
+    /// instance's index builds run.
+    fills: Option<tokio::runtime::Handle>,
     budget: usize,
     slots: Mutex<Slots>,
 }
@@ -116,6 +190,7 @@ impl HeldVectorIndexes {
     /// Hold up to `mb` of them, or one that is larger.
     pub fn with_max_mb(mb: usize) -> Self {
         Self {
+            fills: tokio::runtime::Handle::try_current().ok(),
             budget: mb.saturating_mul(1 << 20),
             slots: Mutex::default(),
         }
@@ -175,7 +250,7 @@ impl HeldVectorIndexes {
         graph_source_id: &str,
         head: &ContentId,
         newest: impl Future<Output = std::result::Result<ContentId, E>>,
-        store: &dyn ContentStore,
+        store: &Arc<dyn ContentStore>,
     ) -> std::result::Result<Arc<HeldVectors>, E> {
         let held = self.held(graph_source_id);
         if held.at(head).await.is_some() {
@@ -186,8 +261,8 @@ impl HeldVectorIndexes {
         let head = newest.await?;
         if held.at(&head).await.is_none() {
             let newer = match &*held.index.read().await {
-                Some(index) => index.newer(store, &head).await?,
-                None => None,
+                Some(index) if !held.lost.load(Relaxed) => index.newer(&**store, &head).await?,
+                _ => None,
             };
             let bytes = match newer {
                 Some(newer) => {
@@ -199,9 +274,15 @@ impl HeldVectorIndexes {
                     index.bytes()
                 }
                 None => {
-                    let index = VectorIndex::load(store, &head).await?;
+                    let index = VectorIndex::open(&**store, &head).await?;
                     let bytes = index.bytes();
+                    let away = index.wanted(0).is_some();
+                    held.store.get_or_init(|| store.clone());
                     *held.index.write().await = Some(index);
+                    held.lost.store(false, Relaxed);
+                    if let Some(fills) = self.fills.as_ref().filter(|_| away) {
+                        fills.spawn(HeldVectors::fill(Arc::downgrade(&held)));
+                    }
                     bytes
                 }
             };
@@ -217,6 +298,7 @@ impl HeldVectorIndexes {
         let _moving = held.moving().await;
         let bytes = index.bytes();
         *held.index.write().await = Some(index);
+        held.lost.store(false, Relaxed);
         self.fit(graph_source_id, bytes);
     }
 

@@ -620,13 +620,13 @@ impl FlureeIndexProvider<'_> {
             .held_vectors(graph_source_id, &index_id)
             .await
             .map_err(|e| query_error("Vector index error", e))?;
-        let index = held.read().await;
+        let metric = held.read().await.metric();
 
         // Check metric compatibility
-        if index.metadata.metric != params.metric {
+        if metric != params.metric {
             return Err(QueryError::InvalidQuery(format!(
                 "Vector index '{}' uses {:?} metric, but query requested {:?}",
-                graph_source_id, index.metadata.metric, params.metric
+                graph_source_id, metric, params.metric
             )));
         }
 
@@ -637,8 +637,9 @@ impl FlureeIndexProvider<'_> {
             "Executing vector search (head-only)"
         );
 
-        let results = index
+        let results = held
             .search(params.query_vector, params.limit)
+            .await
             .map_err(|e| QueryError::Internal(format!("Vector search error: {e}")))?;
 
         Ok(results

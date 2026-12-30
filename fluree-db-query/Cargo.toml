@@ -67,7 +67,7 @@ indexmap = { workspace = true }
 geo = "0.29"
 fluree-db-spatial = { path = "../fluree-db-spatial" }
 # Locks of the vector indexes held in memory
-tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
 # Their vectors in full, on disk
 bytemuck = { version = "1", optional = true }
 

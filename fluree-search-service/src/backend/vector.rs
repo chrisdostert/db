@@ -133,8 +133,6 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
         let index_t = self.resolve_index_t(graph_source_id, sync, timeout).await?;
 
         let held = self.loader.index(graph_source_id).await?;
-        let index = held.read().await;
-
         // Validate metric if the client specified one
         if let Some(metric_str) = requested_metric {
             use fluree_db_query::vector::DistanceMetric;
@@ -142,7 +140,7 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
                 DistanceMetric::parse(metric_str).ok_or_else(|| ServiceError::InvalidRequest {
                     message: format!("Unknown distance metric: '{metric_str}'"),
                 })?;
-            let index_metric = index.metric();
+            let index_metric = held.read().await.metric();
             if requested != index_metric {
                 return Err(ServiceError::InvalidRequest {
                     message: format!(
@@ -153,11 +151,12 @@ impl<L: VectorIndexLoader> SearchBackend for VectorBackend<L> {
         }
 
         // Execute vector search
-        let results = index
-            .search(query_vector, limit)
-            .map_err(|e| ServiceError::Internal {
-                message: format!("Vector search error: {e}"),
-            })?;
+        let results =
+            held.search(query_vector, limit)
+                .await
+                .map_err(|e| ServiceError::Internal {
+                    message: format!("Vector search error: {e}"),
+                })?;
 
         // Convert to SearchHit
         let hits: Vec<SearchHit> = results
