@@ -61,6 +61,7 @@ fn narrows(query: &JsonValue) -> std::result::Result<(), &'static str> {
 
 /// The query for the documents alone, each its IRI, of an indexing `query`
 /// that narrows to them; none of one that does not.
+#[cfg(feature = "vector")]
 pub(crate) fn subjects_query(query: &JsonValue) -> Option<JsonValue> {
     narrows(query).ok()?;
     let subject_var = query.get("select")?.as_object()?.keys().next()?;
