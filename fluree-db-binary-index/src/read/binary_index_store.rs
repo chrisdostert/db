@@ -4251,8 +4251,9 @@ impl BinaryIndexStore {
     }
 
     /// Bring what queries read of this index to this machine, `at_once` files
-    /// at a time: the names, the full-text postings, then the facts, so that
-    /// no query waits for storage. What is here already is not fetched again,
+    /// at a time: the names, the full-text postings, the facts, then what finds
+    /// an id by its name (a subject's, then a string's), so that no query
+    /// waits for storage. What is here already is not fetched again,
     /// so after a new index only what it replaced is. It stops at three
     /// quarters of what the store's local tier keeps; the rest is read from
     /// storage as it is asked for. How many bytes of them are here.
@@ -4275,11 +4276,17 @@ impl BinaryIndexStore {
         let facts = orders
             .chain(pooled)
             .flat_map(|branch| branch.leaves.iter().map(|leaf| &leaf.leaf_cid));
+        let by_name = [
+            &self.dicts.subject_reverse_tree,
+            &self.dicts.string_reverse_tree,
+        ];
+        let ids = by_name.into_iter().flatten().flat_map(|t| t.leaf_cids());
         let mut seen = std::collections::HashSet::new();
         let wanted: Vec<ContentId> = names()
             .flat_map(crate::dict::pack_reader::ForwardPackReader::cids)
             .chain(postings)
             .chain(facts)
+            .chain(ids)
             .filter(|cid| seen.insert(*cid))
             .cloned()
             .collect();

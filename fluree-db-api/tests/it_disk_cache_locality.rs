@@ -216,6 +216,33 @@ async fn remote_storage_builds_seed_the_disk_cache() {
     );
 }
 
+/// An index brought here holds what finds an id by its name as well: a query
+/// about things it names (`VALUES ?s`) looks each up there, and a lookup that
+/// waits for storage holds its thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_brought_here_finds_ids_by_name_without_storage() {
+    let built = build_twice_and_query(MemoryStorage::new().simulating_remote()).await;
+    let namespace = built.fluree.storage_namespace(built.ledger_id).await;
+    let store = built.fluree.content_store(&namespace.unwrap());
+    let root = store.get(&built.root_id).await.expect("root bytes");
+    let refs = IndexRoot::decode(&root).expect("decode root").dict_refs;
+    let leaves = [refs.subject_reverse.leaves, refs.string_reverse.leaves].concat();
+    assert!(!leaves.is_empty());
+
+    for file in files_under(&built.cache_dir) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let db = built.fluree.db(built.ledger_id).await.expect("db");
+    let brought = db.binary_store().expect("an index").bring_here(4).await;
+    assert!(brought > 0);
+    for leaf in leaves {
+        assert!(
+            built.cache_dir.join(leaf.to_string()).exists(),
+            "{leaf} is still in storage alone"
+        );
+    }
+}
+
 /// Encrypted remote storage reads back plaintext, so nothing of it may land in
 /// the cache — not what the indexer wrote, nor what readers fetched. The
 /// remote test above is the same flow without the key. Remote objects are

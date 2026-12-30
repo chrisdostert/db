@@ -624,6 +624,13 @@ impl DictTreeReader {
         }
     }
 
+    /// The CID of every leaf this reader reads from a content store, in key
+    /// order.
+    pub(crate) fn leaf_cids(&self) -> impl Iterator<Item = &ContentId> {
+        let leaves = self.branch.leaves.iter();
+        leaves.filter_map(|leaf| self.leaf_cid(&leaf.address))
+    }
+
     /// Batched reverse lookup: find the IDs of `values` while loading each
     /// touched leaf at most once for each of the (at most two) keys a value
     /// may be held under.
