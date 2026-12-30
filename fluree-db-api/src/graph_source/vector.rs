@@ -22,6 +22,8 @@ use crate::graph_source::source_instance::{
     check_source_instance, instance_of, is_suspended, SOURCE_INSTANCE,
 };
 #[cfg(feature = "vector")]
+use crate::view::GraphDb;
+#[cfg(feature = "vector")]
 use crate::Result;
 #[cfg(feature = "vector")]
 use fluree_db_core::{ledger_id::split_ledger_id, ContentId};
@@ -30,14 +32,10 @@ use fluree_db_ledger::LedgerState;
 #[cfg(feature = "vector")]
 use fluree_db_nameservice::GraphSourceType;
 #[cfg(feature = "vector")]
-use fluree_db_query::parse::parse_query;
-#[cfg(feature = "vector")]
 use fluree_db_query::vector::embedded::{
     HeldVectors, IncrementalVectorUpdateResult, IncrementalVectorUpdater, Stored, VectorChanges,
     VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
 };
-#[cfg(feature = "vector")]
-use fluree_db_query::{execute, ContextConfig, ExecutableQuery, QueryOutput, VarRegistry};
 #[cfg(feature = "vector")]
 use serde_json::Value as JsonValue;
 #[cfg(feature = "vector")]
@@ -116,7 +114,7 @@ impl crate::Fluree {
         }
 
         // 1. Load source ledger
-        let ledger = self.ledger(&config.ledger).await?;
+        let ledger = self.ledger_held(&config.ledger).await?;
         let source_t = ledger.t();
 
         info!(
@@ -245,61 +243,23 @@ impl crate::Fluree {
             .with_embedding_property(embedding_property)
             .with_watermark(ledger.t());
 
+        let db = GraphDb::from_ledger_state(ledger);
         let mut subjects: HashSet<Arc<str>> = HashSet::new();
         if let Some(query) = subjects_query(query) {
-            let found = self.execute_vector_indexing_query(ledger, &query).await?;
-            subjects.extend(found.iter().filter_map(JsonValue::as_str).map(|iri| {
-                expand_prefixed_iri(iri, &prefix_map).map_or_else(|| iri.into(), Arc::from)
-            }));
+            self.each_indexing_answer(&db, &query, |found| {
+                subjects.extend(found.iter().filter_map(JsonValue::as_str).map(|iri| {
+                    expand_prefixed_iri(iri, &prefix_map).map_or_else(|| iri.into(), Arc::from)
+                }));
+            })
+            .await?;
         }
         for (query, _) in scoped_to_subjects(query, &subjects, ledger_alias) {
-            let results = self.execute_vector_indexing_query(ledger, &query).await?;
+            let results = self.indexing_answers(&db, &query).await?;
             let results = expand_ids_in_results(results, &prefix_map);
             let results = expand_properties_in_results(results, &prefix_map);
             builder.add_results(&results)?;
         }
         Ok(builder)
-    }
-
-    /// Execute the indexing query and return JSON-LD results.
-    ///
-    /// Executes the query and formats results as JSON-LD objects suitable for indexing.
-    /// Each result object will have an `@id` field identifying the document.
-    pub(crate) async fn execute_vector_indexing_query(
-        &self,
-        ledger: &LedgerState,
-        query_json: &JsonValue,
-    ) -> Result<Vec<JsonValue>> {
-        // Parse the query
-        let mut vars = VarRegistry::new();
-        let parsed = parse_query(query_json, ledger.snapshot.as_ref(), &mut vars, None)?;
-
-        // Execute with a wildcard select so the operator pipeline does not project away
-        // bindings we need for indexing (Wildcard naturally drops any hydration).
-        let mut parsed_for_exec = parsed.clone();
-        parsed_for_exec.output = QueryOutput::wildcard();
-
-        let executable = ExecutableQuery::simple(parsed_for_exec);
-
-        let db = ledger.as_graph_db_ref(0);
-        let batches = execute(db, &vars, &executable, ContextConfig::default()).await?;
-
-        // Format using the standard JSON-LD formatter
-        let result = crate::query::helpers::build_query_result(
-            vars,
-            parsed,
-            batches,
-            Some(ledger.t()),
-            Some(ledger.novelty.clone()),
-            None,
-        );
-
-        let json = result.to_jsonld_async(ledger.as_graph_db_ref(0)).await?;
-        match json {
-            JsonValue::Array(arr) => Ok(arr),
-            JsonValue::Object(_) => Ok(vec![json]),
-            _ => Ok(Vec::new()),
-        }
     }
 }
 
@@ -743,8 +703,9 @@ impl crate::Fluree {
         let prefix_map = extract_prefix_map(&context);
         let mut changes = VectorChanges::default();
         let mut update_result = IncrementalVectorUpdateResult::default();
+        let db = GraphDb::from_ledger_state(&ledger);
         for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
-            let results = self.execute_vector_indexing_query(&ledger, &query).await?;
+            let results = self.indexing_answers(&db, &query).await?;
             // Full IRIs, as the index and the affected subjects have them.
             let results = expand_ids_in_results(results, &prefix_map);
             let results = expand_properties_in_results(results, &prefix_map);
@@ -893,7 +854,7 @@ impl crate::Fluree {
             .clone();
 
         // 2. Load source ledger
-        let ledger = self.ledger(&source_ledger_alias).await?;
+        let ledger = self.ledger_held(&source_ledger_alias).await?;
         check_source_instance(
             &record,
             &source_ledger_alias,

@@ -13,15 +13,11 @@ use crate::graph_source::scope::scoped_to_subjects;
 use crate::graph_source::source_instance::{
     check_source_instance, instance_of, is_suspended, SOURCE_INSTANCE,
 };
+use crate::view::GraphDb;
 use crate::Result;
-use fluree_db_core::{
-    ledger_id::split_ledger_id, ContentBytes, ContentId, ContentStore, OverlayProvider, Storage,
-};
-use fluree_db_ledger::LedgerState;
+use fluree_db_core::{ledger_id::split_ledger_id, ContentBytes, ContentId, ContentStore, Storage};
 use fluree_db_nameservice::{GraphSourceRecord, GraphSourceType};
 use fluree_db_query::bm25::{Bm25IndexBuilder, Bm25Manifest, Bm25SnapshotEntry, PropertyDeps};
-use fluree_db_query::parse::parse_query;
-use fluree_db_query::{execute, ContextConfig, ExecutableQuery, QueryOutput, VarRegistry};
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -135,7 +131,7 @@ impl crate::Fluree {
 
         // 2. Execute indexing query
         let results = self
-            .execute_bm25_indexing_query(&ledger, &config.query)
+            .indexing_answers(&GraphDb::from_ledger_state(&ledger), &config.query)
             .await?;
 
         info!(result_count = results.len(), "Executed indexing query");
@@ -230,91 +226,6 @@ impl crate::Fluree {
             index_t: source_t,
             index_id: Some(index_id),
         })
-    }
-
-    /// Execute the indexing query and return JSON-LD results.
-    ///
-    /// Executes the query and formats results as JSON-LD objects suitable for indexing.
-    /// Each result object will have an `@id` field identifying the document.
-    pub(crate) async fn execute_bm25_indexing_query(
-        &self,
-        ledger: &LedgerState,
-        query_json: &JsonValue,
-    ) -> Result<Vec<JsonValue>> {
-        // Parse the query
-        let mut vars = VarRegistry::new();
-        let parsed = parse_query(query_json, ledger.snapshot.as_ref(), &mut vars, None)?;
-
-        // Execute with a wildcard select so the operator pipeline does not project away
-        // bindings we need for indexing
-        let mut parsed_for_exec = parsed.clone();
-        parsed_for_exec.output = QueryOutput::wildcard();
-
-        let executable = ExecutableQuery::simple(parsed_for_exec);
-
-        let db = ledger.as_graph_db_ref(0);
-        let batches = execute(db, &vars, &executable, ContextConfig::default()).await?;
-
-        // Format using the standard JSON-LD formatter
-        let result = crate::query::helpers::build_query_result(
-            vars,
-            parsed,
-            batches,
-            Some(ledger.t()),
-            Some(ledger.novelty.clone()),
-            None,
-        );
-
-        let json = result.to_jsonld_async(ledger.as_graph_db_ref(0)).await?;
-        match json {
-            JsonValue::Array(arr) => Ok(arr),
-            JsonValue::Object(_) => Ok(vec![json]),
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    /// Execute an indexing query against a historical `GraphDb`.
-    ///
-    /// This is used for building BM25 indexes at historical points in time.
-    /// Callers must pass a `GraphDb` loaded via [`Fluree::load_graph_db_at_t`]
-    /// so the binary index store and range provider are attached — a raw
-    /// `HistoricalLedgerView` wrapped via `GraphDb::from_historical` is not
-    /// sufficient because it has no `range_provider` when `snapshot.t > 0`.
-    pub(crate) async fn execute_bm25_indexing_query_historical(
-        &self,
-        view: &crate::view::GraphDb,
-        query_json: &JsonValue,
-    ) -> Result<Vec<JsonValue>> {
-        let mut vars = VarRegistry::new();
-        let parsed = parse_query(query_json, view.snapshot.as_ref(), &mut vars, None)?;
-
-        let mut parsed_for_exec = parsed.clone();
-        parsed_for_exec.output = QueryOutput::wildcard();
-
-        let executable = ExecutableQuery::simple(parsed_for_exec);
-
-        let db = view.as_graph_db_ref();
-        let batches = execute(db, &vars, &executable, ContextConfig::default()).await?;
-
-        let novelty = view
-            .novelty()
-            .cloned()
-            .map(|n| n as Arc<dyn OverlayProvider>);
-        let result = crate::query::helpers::build_query_result(
-            vars,
-            parsed,
-            batches,
-            Some(view.t),
-            novelty,
-            None,
-        );
-
-        let json = result.to_jsonld_async(view.as_graph_db_ref()).await?;
-        match json {
-            JsonValue::Array(arr) => Ok(arr),
-            JsonValue::Object(_) => Ok(vec![json]),
-            _ => Ok(Vec::new()),
-        }
     }
 
     /// Write a BM25 index snapshot to CAS, choosing v3 (single blob) or v4
@@ -529,7 +440,9 @@ impl crate::Fluree {
 
         let ledger = self.ledger(&ledger_alias).await?;
         let source_t = ledger.t();
-        let results = self.execute_bm25_indexing_query(&ledger, &query).await?;
+        let results = self
+            .indexing_answers(&GraphDb::from_ledger_state(&ledger), &query)
+            .await?;
         let context = query
             .get("@context")
             .cloned()
@@ -1279,8 +1192,9 @@ impl crate::Fluree {
             new_watermark: ledger_t,
             ..Default::default()
         };
+        let db = GraphDb::from_ledger_state(&ledger);
         for (query, subjects) in scoped_to_subjects(&query, &affected_iris, graph_source_id) {
-            let results = self.execute_bm25_indexing_query(&ledger, &query).await?;
+            let results = self.indexing_answers(&db, &query).await?;
 
             // Canonicalise `@id` to full IRIs before touching the index.
             //
@@ -1398,7 +1312,9 @@ impl crate::Fluree {
         let ledger_t = ledger.t();
 
         // 4. Re-run indexing query
-        let results = self.execute_bm25_indexing_query(&ledger, &query).await?;
+        let results = self
+            .indexing_answers(&GraphDb::from_ledger_state(&ledger), &query)
+            .await?;
 
         // Canonicalise `@id` to full IRIs, exactly as `create_full_text_index`
         // does. Without this a resync rewrites every document key from the full
@@ -1621,9 +1537,7 @@ impl crate::Fluree {
         let view = self.load_graph_db_at_t(&source_ledger, target_t).await?;
 
         // 4. Execute indexing query at target_t
-        let results = self
-            .execute_bm25_indexing_query_historical(&view, &query)
-            .await?;
+        let results = self.indexing_answers(&view, &query).await?;
 
         info!(
             graph_source_id = %graph_source_id,

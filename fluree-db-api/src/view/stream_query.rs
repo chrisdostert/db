@@ -268,7 +268,7 @@ impl Fluree {
     /// single-ledger execution context (via the shared `view_context_config!`
     /// macro), but drives `execute_prepared_streaming` with `sink` instead of
     /// collecting batches.
-    async fn execute_view_streaming<S: BatchSink>(
+    pub(crate) async fn execute_view_streaming<S: BatchSink>(
         &self,
         db: &GraphDb,
         vars: &VarRegistry,
