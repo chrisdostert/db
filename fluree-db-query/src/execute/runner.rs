@@ -1254,8 +1254,12 @@ async fn execute_prepared_into<'a, S: BatchSink>(
         ctx = ctx.with_tracker(tracker.clone());
     }
     // Every query has a handle: what it holds counts whether or not its caller
-    // means to cancel it.
-    ctx = ctx.with_cancellation(config.cancellation.unwrap_or_else(QueryCancellation::new));
+    // means to cancel it. (The default handle is a disabled one.)
+    let handle = config.cancellation.filter(QueryCancellation::is_enabled);
+    ctx = ctx.with_cancellation(match handle {
+        Some(handle) => handle,
+        None => QueryCancellation::new(),
+    });
     if let Some(enforcer) = config.policy_enforcer {
         // Class statistics describe asserted data; with derived facts a
         // class policy must be selected by the subject's reasoned classes.

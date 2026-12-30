@@ -94,7 +94,7 @@ impl ResultCache {
 
     /// The answers held, counted one by one: the pool's own count lags.
     #[cfg(all(test, feature = "native"))]
-    pub(crate) fn held(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.pool.get().map_or(0, |pool| pool.iter().count())
     }
 
@@ -103,6 +103,27 @@ impl ResultCache {
         self.pool
             .get()
             .map(|pool| (pool.entry_count(), pool.weighted_size()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fluree_db_core::memory::GiveBack for ResultCache {
+    fn held(&self) -> usize {
+        self.usage().map_or(0, |(_, bytes)| bytes as usize)
+    }
+
+    fn give_back(&self, bytes: usize) {
+        if let Some(pool) = self.pool.get() {
+            fluree_db_core::memory::let_go(
+                pool.iter(),
+                bytes,
+                |b| b.len(),
+                |key| {
+                    pool.invalidate(key);
+                },
+            );
+            pool.run_pending_tasks();
+        }
     }
 }
 

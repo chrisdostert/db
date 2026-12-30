@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use fluree_db_binary_index::analyzer::Language;
 use fluree_db_binary_index::format::column_block::ColumnId;
@@ -22,18 +22,12 @@ use fluree_db_binary_index::format::run_record::{RunSortOrder, LIST_INDEX_NONE};
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
 use fluree_db_binary_index::read::types::{resolve_overlay_ops, sort_overlay_ops, OverlayOp};
 use fluree_db_binary_index::{BinaryFilter, BinaryIndexStore, ColumnProjection, ColumnSet};
+use fluree_db_core::memory;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{Flake, FlakeValue, GraphId, Sid};
 use indexmap::IndexSet;
-use once_cell::sync::Lazy;
 use rustc_hash::FxHashMap;
-
-// moka's clock aborts on wasm32-unknown-unknown; core's stand-in has none.
-#[cfg(target_arch = "wasm32")]
-use fluree_db_core::wasm_cache::Cache as SyncCache;
-#[cfg(not(target_arch = "wasm32"))]
-use moka::sync::Cache as SyncCache;
 
 use crate::binary_scan::{resolve_string_v3, resolve_subject_v3};
 use crate::context::ExecutionContext;
@@ -341,19 +335,13 @@ struct Kept {
     words: Arc<NovelWords>,
 }
 
-/// The most [`WORDS`] keeps, in bytes. What it drops is read again from
-/// every text by the next search, so it holds more than novelty is let grow.
-const WORDS_BYTES: u64 = 256 << 20;
-
-static WORDS: Lazy<SyncCache<Key, Kept>> = Lazy::new(|| {
-    SyncCache::builder()
-        .max_capacity(WORDS_BYTES)
-        .weigher(|_, Kept { words, .. }: &Kept| {
-            let ops = std::mem::size_of_val(&**words.ops());
-            let bytes = ops + words.of.values().map(Words::bytes).sum::<usize>();
-            u32::try_from(bytes + 256).unwrap_or(u32::MAX)
-        })
-        .build()
+/// What it drops is read again from every text by the next search, so it may
+/// hold more than novelty is let grow.
+static WORDS: LazyLock<Arc<memory::Kept<Key, Kept>>> = LazyLock::new(|| {
+    memory::Kept::one_in(16, |_, Kept { words, .. }| {
+        let ops = std::mem::size_of_val(&**words.ops());
+        ops + words.of.values().map(Words::bytes).sum::<usize>()
+    })
 });
 
 /// Searches at once read what a commit wrote once: each holds its
@@ -362,8 +350,7 @@ static READING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
 
 /// Drop every word kept across queries.
 pub(crate) fn clear_novel_words() {
-    WORDS.invalidate_all();
-    WORDS.run_pending_tasks();
+    WORDS.clear();
 }
 
 /// What novelty holds of `pred_sid`, and the words of it. None when the
@@ -420,7 +407,7 @@ pub(crate) fn novel_words(
     };
     if newest {
         let words = Arc::clone(&words);
-        WORDS.insert(key, Kept { at, words });
+        WORDS.put(key, Kept { at, words });
     }
     Ok(Some(words))
 }

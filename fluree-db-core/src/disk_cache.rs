@@ -1065,7 +1065,9 @@ pub struct CachedContentStore {
     inner: Arc<dyn ContentStore>,
     disk: Option<Arc<DiskArtifactCache>>,
     flights: Arc<StoreFlights>,
-    /// The namespace `inner` reads, which scopes its flights in `flights`.
+    recent: Arc<RecentCommits>,
+    /// The namespace `inner` reads, which scopes its own in `flights` and
+    /// `recent`.
     scope: Arc<str>,
 }
 
@@ -1073,7 +1075,8 @@ pub struct CachedContentStore {
 /// queries and the indexer read again and again. Commits, transactions and
 /// the other objects a load or fold reads once are fetched (and coalesced)
 /// but not written: caching them would push hot leaves out of a cache that
-/// evicts in write order, and would put transaction data on local disk.
+/// evicts in write order, and would put transaction data on local disk. The
+/// newest commits stay in memory instead ([`RecentCommits`]).
 fn is_cached_kind(kind: &ContentKind) -> bool {
     match kind {
         ContentKind::IndexRoot
@@ -1102,31 +1105,52 @@ fn is_cached_kind(kind: &ContentKind) -> bool {
 /// and object; see [`CachedContentStore`].
 pub type StoreFlights = Flights<(Arc<str>, ContentId)>;
 
+/// The commits one backend's stores wrote or read last, keyed as its flights
+/// are: what a commit changed is asked for as soon as it is made, by the
+/// process that made it and by each that follows it, and would else be
+/// fetched back each time.
+pub type RecentCommits = crate::memory::Kept<(Arc<str>, ContentId), Arc<[u8]>>;
+
+/// The part of the process's memory they may take.
+const RECENT_COMMITS: usize = 64;
+
+pub(crate) fn recent_commits() -> Arc<RecentCommits> {
+    RecentCommits::one_in(RECENT_COMMITS, |_, bytes| bytes.len())
+}
+
 impl CachedContentStore {
     /// Front `inner` with the cache directory `cache` serves.
     pub fn new(inner: Arc<dyn ContentStore>, cache: Arc<DiskArtifactCache>) -> Self {
-        Self::in_backend(inner, Some(cache), Arc::default(), "")
+        Self::in_backend(inner, Some(cache), Arc::default(), recent_commits(), "")
     }
 
     /// Coalesce `inner`'s fetches without touching disk.
     pub fn uncached(inner: Arc<dyn ContentStore>) -> Self {
-        Self::in_backend(inner, None, Arc::default(), "")
+        Self::in_backend(inner, None, Arc::default(), recent_commits(), "")
     }
 
-    /// The store a backend hands out for `namespace`: `flights` belongs to
-    /// the backend and is shared by every store it hands out.
+    /// The store a backend hands out for `namespace`: `flights` and `recent`
+    /// belong to the backend and are shared by every store it hands out.
     pub(crate) fn in_backend(
         inner: Arc<dyn ContentStore>,
         disk: Option<Arc<DiskArtifactCache>>,
         flights: Arc<StoreFlights>,
+        recent: Arc<RecentCommits>,
         namespace: &str,
     ) -> Self {
         Self {
             inner,
             disk,
             flights,
+            recent,
             scope: Arc::from(namespace),
         }
+    }
+
+    /// `id`'s key among the recent commits, when it is one.
+    fn commit(&self, id: &ContentId) -> Option<(Arc<str>, ContentId)> {
+        (id.content_kind() == Some(ContentKind::Commit))
+            .then(|| (Arc::clone(&self.scope), id.clone()))
     }
 
     /// Where `id`'s cache entry lives, when this store caches it at all.
@@ -1163,6 +1187,9 @@ impl CachedContentStore {
     /// already in flight may still write the entry after this; consumers
     /// that must not act on a released object tolerate one.
     fn evict(&self, id: &ContentId) {
+        if let Some(commit) = self.commit(id) {
+            self.recent.remove(&commit);
+        }
         if let (Some(cache), Some(path)) = (&self.disk, self.entry(id)) {
             cache.evict_entry(&path);
         }
@@ -1240,6 +1267,15 @@ impl ContentStore for CachedContentStore {
     async fn get(&self, id: &ContentId) -> crate::error::Result<ContentBytes> {
         if let Some(bytes) = self.inner.get_local(id)? {
             return Ok(bytes);
+        }
+        if let Some(commit) = self.commit(id) {
+            if let Some(bytes) = self.recent.get(&commit) {
+                crate::storage::record_read(id, "memory", &bytes);
+                return Ok(bytes.into());
+            }
+            let bytes: Arc<[u8]> = self.fetch(id, None).await?.into();
+            self.recent.put(commit, Arc::clone(&bytes));
+            return Ok(bytes.into());
         }
         let Some(path) = self.entry(id) else {
             return self.fetch(id, None).await.map(Into::into);
@@ -1339,6 +1375,9 @@ impl ContentStore for CachedContentStore {
     }
 
     fn keep_local(&self, id: &ContentId, bytes: &[u8]) {
+        if let Some(commit) = self.commit(id) {
+            return self.recent.put(commit, Arc::from(bytes));
+        }
         let (Some(cache), Some(path)) = (&self.disk, self.entry(id)) else {
             return;
         };
@@ -2330,9 +2369,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Only index artifacts get an entry. A commit is fetched through every
-    /// time and never written, so a fold over a long history leaves the
-    /// cache's leaves alone and keeps transaction data off local disk.
+    /// Only index artifacts get an entry: a fold over a long history leaves
+    /// the cache's leaves alone and keeps transaction data off local disk.
+    /// A commit just written or read is in memory, until it is released.
     #[tokio::test]
     async fn only_index_artifacts_are_written_to_the_cache() {
         let dir = temp_cache_dir("wrapper-kinds");
@@ -2341,13 +2380,23 @@ mod tests {
         let inner = Arc::new(CountingStore::remote(&data));
         let store = cached(Arc::clone(&inner), &dir);
 
-        store.get(&commit).await.unwrap();
         store.keep_local(&commit, &data);
-        store.prefetch(&commit).await.unwrap();
-        assert!(store.get_local(&commit).unwrap().is_none());
-        assert!(regular_files_under(&dir).is_empty(), "no commit entry");
+        assert_eq!(store.get(&commit).await.unwrap(), data);
+        assert_eq!(inner.gets(), 0, "one just written is not fetched back");
+        store.release(&commit).await.unwrap();
         store.get(&commit).await.unwrap();
-        assert_eq!(inner.gets(), 2, "each read fetches");
+        store.get(&commit).await.unwrap();
+        assert_eq!(inner.gets(), 1, "one released is, and then once");
+        let other = CachedContentStore::in_backend(
+            Arc::clone(&inner) as _,
+            None,
+            Arc::default(),
+            Arc::clone(&store.recent),
+            "other",
+        );
+        other.get(&commit).await.unwrap();
+        assert_eq!(inner.gets(), 2, "another namespace's store reads its own");
+        assert!(regular_files_under(&dir).is_empty(), "no commit entry");
 
         let leaf = ContentId::new(crate::ContentKind::IndexLeaf, &data);
         store.get(&leaf).await.unwrap();

@@ -10,7 +10,7 @@
 
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use fluree_db_binary_index::format::column_block::ColumnId;
@@ -20,6 +20,7 @@ use fluree_db_binary_index::{
     BinaryGraphView, BinaryIndexStore, CachedOverlaySegment, ColumnBatch, ColumnProjection,
     LeafletCache, OverlayOp,
 };
+use fluree_db_core::memory::Kept;
 use fluree_db_core::o_type::{DecodeKind, OType};
 use fluree_db_core::range::range_with_overlay_tracked;
 use fluree_db_core::range::resolve_current_flakes;
@@ -3648,7 +3649,7 @@ impl Operator for BinaryScanOperator {
                     ephemeral_preds,
                 });
                 if let Some(global_key) = global_key {
-                    global_translation_cache().insert(global_key, Arc::clone(&entry));
+                    global_translation_cache().put(global_key, Arc::clone(&entry));
                 }
                 ctx.translated_overlay_cache
                     .lock()
@@ -4111,59 +4112,11 @@ pub struct GlobalTranslationKey {
 /// Reasoning materializations are cached across queries (see
 /// `global_reasoning_cache`), but their translation to V3 ops was rebuilt per
 /// execution — O(overlay × dict lookups), a flat multi-second floor per query
-/// once the overlay holds millions of derived facts. Entries are large
-/// (~50 B/op), so the capacity is deliberately small: one or two database
-/// states are typically hot.
-pub fn global_translation_cache() -> &'static TranslationCache {
-    use once_cell::sync::Lazy;
-    static CACHE: Lazy<TranslationCache> = Lazy::new(|| TranslationCache::new(4));
+/// once the overlay holds millions of derived facts.
+fn global_translation_cache() -> &'static Kept<GlobalTranslationKey, Arc<TranslatedOverlayOps>> {
+    static CACHE: LazyLock<Arc<Kept<GlobalTranslationKey, Arc<TranslatedOverlayOps>>>> =
+        LazyLock::new(|| Kept::one_in(32, |_, ops| ops.bytes()));
     &CACHE
-}
-
-/// Thread-safe LRU for [`GlobalTranslationKey`] → [`TranslatedOverlayOps`].
-pub struct TranslationCache {
-    inner: std::sync::Mutex<lru::LruCache<GlobalTranslationKey, Arc<TranslatedOverlayOps>>>,
-}
-
-impl TranslationCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            inner: std::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(capacity).expect("capacity must be > 0"),
-            )),
-        }
-    }
-
-    fn get(&self, key: &GlobalTranslationKey) -> Option<Arc<TranslatedOverlayOps>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
-    }
-
-    fn insert(&self, key: GlobalTranslationKey, value: Arc<TranslatedOverlayOps>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(key, value);
-    }
-
-    fn clear(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
-    fn held_for(&self, ledger_id: &str) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
-            .count()
-    }
 }
 
 /// Drop every overlay translation this process keeps across executions.
@@ -4178,7 +4131,7 @@ pub fn clear_translated_overlay_ops() {
 /// Overlay translations kept across executions for `ledger_id`.
 #[doc(hidden)]
 pub fn translated_overlay_ops_held(ledger_id: &str) -> usize {
-    global_translation_cache().held_for(ledger_id)
+    global_translation_cache().count(|key| key.ledger_id.as_ref() == ledger_id)
         + crate::fast_path_common::shared_ops_held_for(ledger_id)
 }
 
@@ -4196,6 +4149,22 @@ pub struct TranslatedOverlayOps {
     pub untranslated: Vec<Flake>,
     /// Novelty-only predicate IRI → ephemeral p_id.
     pub ephemeral_preds: EphemeralPredicateMap,
+}
+
+impl TranslatedOverlayOps {
+    /// The memory it holds, about.
+    fn bytes(&self) -> usize {
+        translated_bytes(&self.ops, &self.untranslated, self.ephemeral_preds.len())
+    }
+}
+
+/// The memory a translation holds, about: its ops, the flakes that are none
+/// with what their values own, and its novelty-only predicates.
+pub(crate) fn translated_bytes(ops: &[OverlayOp], raw: &[Flake], preds: usize) -> usize {
+    std::mem::size_of_val(ops)
+        + std::mem::size_of_val(raw)
+        + raw.iter().map(Flake::size_bytes).sum::<usize>()
+        + preds * 128
 }
 
 /// Which slice of a graph's novelty a translated product covers.

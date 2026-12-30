@@ -2818,7 +2818,6 @@ impl WellKnownDatatypes {
 mod budget_tests {
     use super::*;
     use crate::binding::Binding;
-    use crate::var_registry::VarRegistry;
 
     /// F-AUD-3 site D: the per-binding estimate must never be below the true stack
     /// size of a `Binding` (the 64→88 fix). Deriving it from `size_of` makes the

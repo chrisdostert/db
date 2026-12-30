@@ -305,9 +305,9 @@ async fn cleanup_drops_the_answers_kept_across_queries() {
     };
     assert_eq!(run().await, ResultCacheStatus::Miss);
     assert_eq!(run().await, ResultCacheStatus::Hit);
-    assert_eq!(fluree.result_cache.held(), 1);
+    assert_eq!(fluree.result_cache.count(), 1);
     fluree.clean_after_purge(&[id.to_string()]).await.unwrap();
-    assert_eq!(fluree.result_cache.held(), 0);
+    assert_eq!(fluree.result_cache.count(), 0);
 }
 
 /// On a cluster a purge plans only the jobs every member has installed: a

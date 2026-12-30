@@ -58,10 +58,15 @@ pub(crate) fn overlay_dirty_ids(
     predicates: Option<&[Sid]>,
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<DirtyIds>> {
-    use std::sync::OnceLock;
-    type Cache =
-        parking_lot::Mutex<lru::LruCache<(u64, fluree_db_core::GraphId, u64), Arc<DirtyIds>>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+    use std::sync::{LazyLock, OnceLock};
+    type Key = (u64, fluree_db_core::GraphId, u64);
+    static CACHE: LazyLock<Arc<fluree_db_core::memory::Kept<Key, Arc<DirtyIds>>>> =
+        LazyLock::new(|| {
+            fluree_db_core::memory::Kept::one_in(64, |_, dirty: &Arc<DirtyIds>| {
+                // A set's place is a value and a byte of control, up to half empty.
+                (dirty.subjects.capacity() + dirty.objects.capacity()) * 10
+            })
+        });
 
     if overlay.is_effectively_empty() {
         static EMPTY: OnceLock<Arc<DirtyIds>> = OnceLock::new();
@@ -80,16 +85,11 @@ pub(crate) fn overlay_dirty_ids(
     // reallocated at the same address, so a pointer-keyed cache is subject to
     // an ABA misread (ABA on the store, not just a coinciding version/g_id).
     let key = (version, g_id, store.store_id());
-    let cache = CACHE.get_or_init(|| {
-        parking_lot::Mutex::new(lru::LruCache::new(
-            std::num::NonZeroUsize::new(8).expect("nonzero"),
-        ))
-    });
-    if let Some(hit) = cache.lock().get(&key) {
-        return Some(Arc::clone(hit));
+    if let Some(hit) = CACHE.get(&key) {
+        return Some(hit);
     }
     let dirty = Arc::new(dirty_ids(overlay, g_id, &[], store));
-    cache.lock().put(key, Arc::clone(&dirty));
+    CACHE.put(key, Arc::clone(&dirty));
     Some(dirty)
 }
 

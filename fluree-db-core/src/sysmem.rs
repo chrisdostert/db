@@ -59,21 +59,9 @@ pub fn memory_limit_bytes() -> Option<u64> {
 }
 
 /// The memory this process holds that the system cannot take back (anonymous
-/// memory: file pages go when there is need), counted as its limit is: its
-/// container's, or its own. `None` off Linux.
+/// memory: file pages go when there is need). `None` off Linux.
 pub fn held_bytes() -> Option<usize> {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    if cgroup_memory_limit_bytes().is_some() {
-        let stat = |text: &str, name: &str| {
-            let of = |l: &str| l.strip_prefix(name)?.trim().parse().ok();
-            text.lines().find_map(of)
-        };
-        return match read("/sys/fs/cgroup/memory.stat") {
-            Some(v2) => stat(&v2, "anon "),
-            None => stat(&read("/sys/fs/cgroup/memory/memory.stat")?, "total_rss "),
-        };
-    }
-    let status = read("/proc/self/status")?;
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
     usize::try_from(kib_of(&status, "RssAnon:")? << 10).ok()
 }
 

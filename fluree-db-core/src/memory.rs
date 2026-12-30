@@ -15,6 +15,7 @@
 //! What is small, or needed to free the rest (a commit, an index build), is
 //! never refused.
 
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -98,8 +99,15 @@ pub fn memory() -> &'static Memory {
     memory
 }
 
+/// The environment variable that says how many bytes the process may hold,
+/// where that is less than its container or machine gives it.
+pub const LIMIT: &str = "FLUREE_MEMORY_LIMIT_BYTES";
+
 fn limit() -> Option<usize> {
-    crate::sysmem::memory_limit_bytes().and_then(|l| usize::try_from(l).ok())
+    let given = std::env::var(LIMIT)
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
+    given.or_else(|| usize::try_from(crate::sysmem::memory_limit_bytes()?).ok())
 }
 
 impl Memory {
@@ -233,22 +241,138 @@ impl Memory {
     }
 }
 
-/// Remove about `bytes` of `cache`'s entries, each as heavy as `weigh` says.
-#[cfg(feature = "native")]
-pub fn evict<K, V>(cache: &moka::sync::Cache<K, V>, bytes: usize, weigh: impl Fn(&K, &V) -> usize)
-where
-    K: std::hash::Hash + Eq + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+/// Of a cache's `entries`, let about `bytes` go by `drop`, each as heavy as
+/// `weigh` says: any of them, for a cache that cannot tell which it needs least.
+pub fn let_go<K, V>(
+    entries: impl Iterator<Item = (Arc<K>, V)>,
+    bytes: usize,
+    weigh: impl Fn(&V) -> usize,
+    drop: impl Fn(&K),
+) {
     let mut left = bytes;
-    for (key, value) in cache {
+    for (key, value) in entries {
         if left == 0 {
             break;
         }
-        left = left.saturating_sub(weigh(&key, &value));
-        cache.invalidate(key.as_ref());
+        left = left.saturating_sub(weigh(&value));
+        drop(&key);
     }
-    cache.run_pending_tasks();
+}
+
+/// What is kept to save making it again: up to so many bytes, the least
+/// recently read going first, and less when memory is short.
+pub struct Kept<K, V> {
+    most: usize,
+    weigh: fn(&K, &V) -> usize,
+    held: Mutex<Held<K, V>>,
+}
+
+struct Held<K, V> {
+    of: lru::LruCache<K, (V, usize)>,
+    bytes: usize,
+}
+
+impl<K: Hash + Eq, V> Held<K, V> {
+    /// Let go of the least recently read until no more than `bytes` are
+    /// held, or `least` entries.
+    fn down_to(&mut self, bytes: usize, least: usize) -> Vec<(V, usize)> {
+        let mut gone = vec![];
+        while self.bytes > bytes && self.of.len() > least {
+            let Some((_, entry)) = self.of.pop_lru() else {
+                break;
+            };
+            self.bytes -= entry.1;
+            gone.push(entry);
+        }
+        gone
+    }
+}
+
+impl<K, V> Kept<K, V>
+where
+    K: Hash + Eq + Send + 'static,
+    V: Clone + Send + 'static,
+{
+    /// Keep up to one `part`th of the process's memory, each entry as heavy
+    /// as `weigh` says beside its place. The newest is kept however heavy.
+    pub fn one_in(part: usize, weigh: fn(&K, &V) -> usize) -> Arc<Self> {
+        let kept = Arc::new(Self::up_to(memory().limit() / part, weigh));
+        memory().may_ask(&kept);
+        kept
+    }
+
+    fn up_to(most: usize, weigh: fn(&K, &V) -> usize) -> Self {
+        let held = Mutex::new(Held {
+            of: lru::LruCache::unbounded(),
+            bytes: 0,
+        });
+        Self { most, weigh, held }
+    }
+
+    fn all(&self) -> std::sync::MutexGuard<'_, Held<K, V>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        self.all().of.get(key).map(|(value, _)| value.clone())
+    }
+
+    pub fn put(&self, key: K, value: V) {
+        const PLACE: usize = 128;
+        let weight = (self.weigh)(&key, &value) + PLACE;
+        // What goes is dropped once others may read again.
+        let _gone = {
+            let mut held = self.all();
+            let replaced = held.of.put(key, (value, weight));
+            held.bytes += weight;
+            held.bytes -= replaced.as_ref().map_or(0, |(_, weight)| *weight);
+            let mut gone = held.down_to(self.most, 1);
+            gone.extend(replaced);
+            gone
+        };
+    }
+
+    pub fn remove(&self, key: &K) {
+        let _gone = {
+            let mut held = self.all();
+            let gone = held.of.pop(key);
+            held.bytes -= gone.as_ref().map_or(0, |(_, weight)| *weight);
+            gone
+        };
+    }
+
+    /// How many are kept under keys that are `like`.
+    pub fn count(&self, like: impl Fn(&K) -> bool) -> usize {
+        self.all().of.iter().filter(|(key, _)| like(key)).count()
+    }
+
+    pub fn clear(&self) {
+        let _gone = self.all().down_to(0, 0);
+    }
+}
+
+impl<K, V> std::fmt::Debug for Kept<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept").field("most", &self.most).finish()
+    }
+}
+
+impl<K, V> GiveBack for Kept<K, V>
+where
+    K: Hash + Eq + Send + 'static,
+    V: Clone + Send + 'static,
+{
+    fn held(&self) -> usize {
+        self.all().bytes
+    }
+
+    fn give_back(&self, bytes: usize) {
+        let _gone = {
+            let mut held = self.all();
+            let left = held.bytes.saturating_sub(bytes);
+            held.down_to(left, 0)
+        };
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +435,29 @@ mod tests {
         memory.uncharge(460 * MB, 460 * MB);
         assert_eq!(memory.over(300 * MB, true), None);
         assert_eq!(memory.held(), 450 * MB);
+    }
+
+    #[test]
+    fn what_was_read_longest_ago_goes_first() {
+        let kept = Kept::up_to(3 * MB, |_: &u8, v: &Arc<[u8]>| v.len());
+        let of = |bytes: usize| Arc::<[u8]>::from(vec![0; bytes]);
+        for key in 0..3 {
+            kept.put(key, of(MB / 2));
+        }
+        kept.get(&0);
+        kept.put(3, of(2 * MB));
+        assert_eq!(kept.count(|_| true), 2);
+        assert!(kept.get(&0).is_some() && kept.get(&3).is_some());
+        // One heavier than all it may keep is kept, alone.
+        kept.put(4, of(9 * MB));
+        assert_eq!(kept.count(|_| true), 1);
+        kept.put(4, of(MB));
+        assert!(kept.held() < 2 * MB);
+        kept.put(5, of(MB));
+        kept.give_back(MB / 2);
+        assert_eq!(kept.count(|key| *key == 4), 0);
+        kept.give_back(MB);
+        assert_eq!(kept.held(), 0);
     }
 
     #[test]

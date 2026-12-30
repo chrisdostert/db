@@ -1537,6 +1537,8 @@ pub struct CachedBackend {
     disk: Option<Arc<crate::disk_cache::DiskArtifactCache>>,
     /// This backend's in-flight fetches, never shared with another backend.
     flights: Arc<crate::disk_cache::StoreFlights>,
+    /// The commits it wrote or read last, as they are.
+    recent: Arc<crate::disk_cache::RecentCommits>,
 }
 
 #[cfg(any(feature = "native", target_arch = "wasm32"))]
@@ -1617,6 +1619,7 @@ impl StorageBackend {
                     cached.inner.content_store(namespace),
                     cached.disk.clone(),
                     Arc::clone(&cached.flights),
+                    Arc::clone(&cached.recent),
                     namespace.branch_prefix(),
                 ))
             }
@@ -1649,12 +1652,14 @@ impl StorageBackend {
                     inner: StorageBackend::Managed(storage),
                     disk,
                     flights: Arc::default(),
+                    recent: crate::disk_cache::recent_commits(),
                 }))
             }
             StorageBackend::Permanent(store) => StorageBackend::Cached(Arc::new(CachedBackend {
                 inner: StorageBackend::Permanent(store),
                 disk: None,
                 flights: Arc::default(),
+                recent: crate::disk_cache::recent_commits(),
             })),
             StorageBackend::Routed(routed) => StorageBackend::Routed(Arc::new(RoutedBackend {
                 default: routed.default.clone().with_disk_cache(cache_dir),
@@ -1679,6 +1684,7 @@ impl StorageBackend {
             inner: StorageBackend::Permanent(store),
             disk: Some(crate::disk_cache::DiskArtifactCache::for_dir(cache_dir)),
             flights: Arc::default(),
+            recent: crate::disk_cache::recent_commits(),
         }))
     }
 

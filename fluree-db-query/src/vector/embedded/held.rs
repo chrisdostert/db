@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use fluree_db_core::memory::GiveBack;
 use fluree_db_core::{ContentId, ContentStore};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, RwLock, RwLockReadGuard};
 
@@ -82,6 +83,32 @@ impl std::fmt::Debug for HeldVectorIndexes {
             .field("budget", &self.budget)
             .field("held", &self.slots().of.len())
             .finish()
+    }
+}
+
+/// It gives back whole indexes, those searched longest ago first, and never
+/// the last one searched: it would be read again at once.
+impl GiveBack for HeldVectorIndexes {
+    fn held(&self) -> usize {
+        self.slots().of.values().map(|s| s.bytes).sum()
+    }
+
+    fn give_back(&self, bytes: usize) {
+        let mut slots = self.slots();
+        let mut by_use: Vec<_> = slots
+            .of
+            .iter()
+            .map(|(id, s)| (s.used, id.clone()))
+            .collect();
+        by_use.sort_unstable();
+        by_use.pop();
+        let mut left = bytes;
+        for (_, id) in by_use {
+            if left == 0 {
+                break;
+            }
+            left = left.saturating_sub(slots.of.remove(&id).map_or(0, |s| s.bytes));
+        }
     }
 }
 
@@ -240,5 +267,11 @@ mod tests {
         assert_eq!(ids(&small), "a");
         small.hold("b", index()).await;
         assert_eq!(ids(&small), "b");
+        // Asked for memory, it lets the longest unused go, and keeps the last.
+        held.held("a");
+        held.give_back(1);
+        assert_eq!(ids(&held), "ad");
+        held.give_back(usize::MAX);
+        assert_eq!(ids(&held), "a");
     }
 }

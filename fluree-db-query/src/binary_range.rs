@@ -5,7 +5,7 @@
 
 use fluree_db_binary_index::format::run_record::LIST_INDEX_NONE;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use fluree_db_binary_index::format::run_record_v2::cmp_v2_for_order;
 use fluree_db_binary_index::format::run_record_v2::RunRecordV2;
@@ -14,6 +14,7 @@ use fluree_db_binary_index::{
     BranchManifest, ColumnProjection, RunSortOrder,
 };
 use fluree_db_core::dict_novelty::DictNovelty;
+use fluree_db_core::memory::Kept;
 use fluree_db_core::same_t::supersedes;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{
@@ -184,26 +185,21 @@ struct CachedRangeTranslation {
 /// (dict probes), and re-sorted the op set — so per-flake lookup loops
 /// (staging list-meta hydration, policy class lookups, upsert deletions,
 /// annotation cascades) cost O(calls × novelty log novelty) on
-/// novelty-heavy ledgers. Entries are large (~50 B/op), so capacity stays
-/// small: one or two hot database states × a few index orders.
-type RangeTranslationLru = lru::LruCache<RangeTranslationKey, Arc<CachedRangeTranslation>>;
-
-fn range_translation_cache() -> &'static std::sync::Mutex<RangeTranslationLru> {
-    use once_cell::sync::Lazy;
-    static CACHE: Lazy<std::sync::Mutex<RangeTranslationLru>> = Lazy::new(|| {
-        std::sync::Mutex::new(lru::LruCache::new(
-            std::num::NonZeroUsize::new(8).expect("capacity must be > 0"),
-        ))
-    });
+/// novelty-heavy ledgers.
+fn range_translation_cache() -> &'static Kept<RangeTranslationKey, Arc<CachedRangeTranslation>> {
+    static CACHE: LazyLock<Arc<Kept<RangeTranslationKey, Arc<CachedRangeTranslation>>>> =
+        LazyLock::new(|| {
+            Kept::one_in(32, |_, t| {
+                let preds = t.ephemeral_p_id_to_sid.len();
+                crate::binary_scan::translated_bytes(&t.ops, &t.raw, preds)
+            })
+        });
     &CACHE
 }
 
 /// Drop every range-provider overlay translation kept across calls.
 pub(crate) fn clear_range_translations() {
-    range_translation_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    range_translation_cache().clear();
 }
 
 /// Every `store_id` that has put an entry in [`range_translation_cache`]. A
@@ -243,12 +239,8 @@ fn cached_overlay_translation(
         index,
     };
 
-    if let Some(hit) = range_translation_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return Some(Arc::clone(hit));
+    if let Some(hit) = range_translation_cache().get(&key) {
+        return Some(hit);
     }
 
     let OverlayTranslateV3Result {
@@ -289,10 +281,7 @@ fn cached_overlay_translation(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(key.store_id);
-    range_translation_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .put(key, Arc::clone(&entry));
+    range_translation_cache().put(key, Arc::clone(&entry));
     Some(entry)
 }
 

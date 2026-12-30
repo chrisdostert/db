@@ -25,12 +25,13 @@ use fluree_db_binary_index::{
     BinaryCursor, BinaryFilter, BinaryIndexStore, BranchManifest, ColumnBatch, ColumnProjection,
     ColumnSet,
 };
+use fluree_db_core::memory::Kept;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::{FlakeValue, GraphId, Sid};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // ---------------------------------------------------------------------------
 // 0. Declining on a failure
@@ -3044,7 +3045,7 @@ pub(crate) fn cached_ops_entry(
     // last write wins with an identical value) but never holds the lock
     // across the walk.
     let shared_key = SharedOpsKey::of(ctx, store, g_id, order, pred_sid);
-    let computed = match shared_key.as_ref().and_then(shared_ops_get) {
+    let computed = match shared_key.as_ref().and_then(|key| SHARED_OPS.get(key)) {
         Some(shared) => {
             tracing::debug!(
                 ?order,
@@ -3064,7 +3065,7 @@ pub(crate) fn cached_ops_entry(
                 compute,
             )?;
             if let (Some(shared_key), Some(ops)) = (shared_key, &computed) {
-                shared_ops_put(shared_key, ops);
+                SHARED_OPS.put(shared_key, Arc::clone(ops));
             }
             computed
         }
@@ -3076,13 +3077,6 @@ pub(crate) fn cached_ops_entry(
         .insert(key, computed.clone());
     Ok(computed)
 }
-
-/// Bytes an entry is charged beyond its ops, for its key and its place in
-/// the LRU: a predicate with no novelty is kept too, and must still count.
-const SHARED_OPS_ENTRY_BYTES: usize = 160;
-/// Estimated bytes the translations kept across executions may hold; past
-/// it the least recently read are dropped.
-const SHARED_OPS_MAX_BYTES: usize = 32 << 20;
 
 /// Identity of one predicate's translated ops across executions: every input
 /// [`crate::binary_scan::GlobalTranslationKey`] names for a graph's, and the
@@ -3134,61 +3128,18 @@ impl SharedOpsKey {
 /// Between two commits every query reads the same novelty, and each lane
 /// would otherwise translate its predicate's whole extent again: a dictionary
 /// lookup per flake, per query.
-struct SharedOps {
-    entries: lru::LruCache<SharedOpsKey, SharedOverlayOps>,
-    bytes: usize,
-}
-
-fn shared_ops() -> &'static parking_lot::Mutex<SharedOps> {
-    static CACHE: std::sync::OnceLock<parking_lot::Mutex<SharedOps>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        parking_lot::Mutex::new(SharedOps {
-            entries: lru::LruCache::unbounded(),
-            bytes: 0,
-        })
+static SHARED_OPS: LazyLock<Arc<Kept<SharedOpsKey, SharedOverlayOps>>> = LazyLock::new(|| {
+    Kept::one_in(64, |_, ops| {
+        std::mem::size_of_val::<[fluree_db_binary_index::read::types::OverlayOp]>(ops)
     })
-}
-
-fn shared_ops_bytes(ops: &SharedOverlayOps) -> usize {
-    std::mem::size_of_val::<[fluree_db_binary_index::read::types::OverlayOp]>(ops)
-        + SHARED_OPS_ENTRY_BYTES
-}
-
-fn shared_ops_get(key: &SharedOpsKey) -> Option<SharedOverlayOps> {
-    shared_ops().lock().entries.get(key).cloned()
-}
-
-fn shared_ops_put(key: SharedOpsKey, ops: &SharedOverlayOps) {
-    let bytes = shared_ops_bytes(ops);
-    if bytes > SHARED_OPS_MAX_BYTES / 4 {
-        return;
-    }
-    let mut shared = shared_ops().lock();
-    if let Some(replaced) = shared.entries.put(key, Arc::clone(ops)) {
-        shared.bytes -= shared_ops_bytes(&replaced);
-    }
-    shared.bytes += bytes;
-    while shared.bytes > SHARED_OPS_MAX_BYTES {
-        let Some((_, dropped)) = shared.entries.pop_lru() else {
-            break;
-        };
-        shared.bytes -= shared_ops_bytes(&dropped);
-    }
-}
+});
 
 pub(crate) fn shared_ops_clear() {
-    let mut shared = shared_ops().lock();
-    shared.entries.clear();
-    shared.bytes = 0;
+    SHARED_OPS.clear();
 }
 
 pub(crate) fn shared_ops_held_for(ledger_id: &str) -> usize {
-    shared_ops()
-        .lock()
-        .entries
-        .iter()
-        .filter(|(key, _)| key.ledger_id.as_ref() == ledger_id)
-        .count()
+    SHARED_OPS.count(|key| key.ledger_id.as_ref() == ledger_id)
 }
 
 /// Fate of a base row checked against a predicate's overlay ops.

@@ -18,7 +18,7 @@
 //!   (e.g., novelty-only data not yet indexed, or Binding::Lit without p_id).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use once_cell::sync::Lazy;
 
@@ -42,6 +42,7 @@ use fluree_db_binary_index::analyzer::{Analyzer, Language};
 use fluree_db_binary_index::arena::fulltext::{tf_norm, Term};
 use fluree_db_binary_index::FulltextArena;
 use fluree_db_core::ids::DatatypeDictId;
+use fluree_db_core::memory::Kept;
 use fluree_db_core::value_id::ObjKind;
 use fluree_db_core::FlakeValue;
 use fluree_vocab::namespaces::FLUREE_DB;
@@ -61,33 +62,30 @@ pub(crate) struct AnalyzedText {
     pub(crate) doc_len: u32,
 }
 
-/// The most texts [`analyzed`] keeps, by the bytes of their text and terms.
-const ANALYZED_BYTES: u64 = 32 << 20;
-
 /// Each text's analysis, by its language and itself.
-type AnalyzedCache = SyncCache<(Language, Arc<str>), Arc<AnalyzedText>>;
+type Analyzed = Kept<(Language, Arc<str>), Arc<AnalyzedText>>;
 
-static ANALYZED: Lazy<AnalyzedCache> = Lazy::new(|| {
-    SyncCache::builder()
-        .max_capacity(ANALYZED_BYTES)
-        .weigher(|(_, text): &(Language, Arc<str>), a: &Arc<AnalyzedText>| {
-            let terms: usize = a.term_freqs.keys().map(|t| t.len() + 48).sum();
-            u32::try_from(text.len() + terms + 128).unwrap_or(u32::MAX)
-        })
-        .build()
+static ANALYZED: LazyLock<Arc<Analyzed>> = LazyLock::new(|| {
+    Kept::one_in(64, |(_, text), a| {
+        let terms: usize = a.term_freqs.keys().map(|t| t.len() + 48).sum();
+        text.len() + terms
+    })
 });
 
 /// `text` as `language` analyzes it, kept across queries: a value novelty
 /// holds is scored by every search, and counted again after every commit,
 /// until an index holds it.
 pub(crate) fn analyzed(language: Language, text: &str) -> Arc<AnalyzedText> {
-    ANALYZED.get_with((language, Arc::from(text)), || {
+    let key = (language, Arc::from(text));
+    ANALYZED.get(&key).unwrap_or_else(|| {
         let term_freqs = Analyzer::shared(language).analyze_to_term_freqs(text);
         let doc_len = term_freqs.values().sum();
-        Arc::new(AnalyzedText {
+        let analyzed = Arc::new(AnalyzedText {
             term_freqs,
             doc_len,
-        })
+        });
+        ANALYZED.put(key, Arc::clone(&analyzed));
+        analyzed
     })
 }
 
@@ -102,8 +100,7 @@ enum LangKey {
 /// Drop every text analyzed and word of novelty's kept across queries.
 pub(crate) fn clear_novelty_texts() {
     crate::novel_words::clear_novel_words();
-    ANALYZED.invalidate_all();
-    ANALYZED.run_pending_tasks();
+    ANALYZED.clear();
 }
 
 /// Resolve string text → string_id using persisted dict then novelty dict.

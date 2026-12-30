@@ -1234,6 +1234,8 @@ where
             content_store
                 .put_with_id(&commit_cid, &commit_bytes)
                 .await?;
+            // What it changed is asked for next.
+            content_store.keep_local(&commit_cid, &commit_bytes);
             tracing::info!(commit_bytes = commit_bytes.len(), "commit blob stored");
         }
         let blob_us = phase.elapsed().as_micros() as u64;

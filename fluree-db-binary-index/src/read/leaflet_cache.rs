@@ -653,6 +653,48 @@ fn pool_segments(max_bytes: u64, cores: usize) -> usize {
     cores.max(1).next_power_of_two().min(by_budget)
 }
 
+/// It gives back leaflets and translated segments, in proportion to what it
+/// holds of each; they are read again when needed.
+#[cfg(not(target_arch = "wasm32"))]
+impl fluree_db_core::memory::GiveBack for LeafletCache {
+    fn held(&self) -> usize {
+        (self.pool().weighted_size() + self.segments.weighted_size()) as usize
+    }
+
+    fn give_back(&self, bytes: usize) {
+        use fluree_db_core::memory::let_go;
+        let (pool, segments) = (self.pool(), &self.segments);
+        let translated = segments.weighted_size() as usize;
+        let of_segments =
+            (bytes as u128 * translated as u128 / self.held().max(1) as u128) as usize;
+        let_go(
+            segments.iter(),
+            of_segments,
+            |s| s.byte_size(),
+            |key| {
+                segments.invalidate(key);
+            },
+        );
+        let_go(
+            pool.iter(),
+            bytes - of_segments,
+            CachedEntry::byte_size,
+            |key| {
+                pool.invalidate(key);
+            },
+        );
+        // One pass applies only a batch of removals.
+        let (held, wanted) = (pool.weighted_size(), (bytes - of_segments) as u64);
+        for _ in 0..64 {
+            pool.run_pending_tasks();
+            if pool.weighted_size() + wanted <= held {
+                break;
+            }
+        }
+        segments.run_pending_tasks();
+    }
+}
+
 impl LeafletCache {
     /// Create a new cache with the given maximum byte budget, reserving
     /// none of it: it holds no dictionary pack whole and no fenced reverse

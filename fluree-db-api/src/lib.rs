@@ -1877,7 +1877,7 @@ fn make_leaflet_cache(
     let encrypted = backend
         .admin_storage()
         .is_some_and(|storage| storage.encryption_admin().is_some());
-    std::sync::Arc::new(if encrypted {
+    let cache = std::sync::Arc::new(if encrypted {
         fluree_db_binary_index::LeafletCache::with_reservable_budget(
             budget,
             config
@@ -1887,7 +1887,10 @@ fn make_leaflet_cache(
         )
     } else {
         fluree_db_binary_index::LeafletCache::with_max_bytes(budget)
-    })
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    fluree_db_core::memory::memory().may_ask(&cache);
+    cache
 }
 
 /// Build a `RemoteServiceExecutor` from the connection registry, if any connections are registered.
@@ -3896,12 +3899,16 @@ impl FlureeBuilder {
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
+        #[cfg(not(target_arch = "wasm32"))]
+        fluree_db_core::memory::memory().may_ask(&result_cache);
         #[cfg(feature = "vector")]
         let vector_indexes = std::sync::Arc::new(
             fluree_db_query::vector::embedded::HeldVectorIndexes::with_max_mb(
                 config.cache.max_mb / 2,
             ),
         );
+        #[cfg(feature = "vector")]
+        fluree_db_core::memory::memory().may_ask(&vector_indexes);
         let governance_cache = std::sync::Arc::new(cross_ledger::GovernanceCache::new());
 
         // Register SPARQL lowering hooks for f:sparql policy queries and
@@ -4466,12 +4473,16 @@ impl Fluree {
         let result_cache = std::sync::Arc::new(query::result_cache::ResultCache::with_max_mb(
             config.cache.query_result_mb(),
         ));
+        #[cfg(not(target_arch = "wasm32"))]
+        fluree_db_core::memory::memory().may_ask(&result_cache);
         #[cfg(feature = "vector")]
         let vector_indexes = std::sync::Arc::new(
             fluree_db_query::vector::embedded::HeldVectorIndexes::with_max_mb(
                 config.cache.max_mb / 2,
             ),
         );
+        #[cfg(feature = "vector")]
+        fluree_db_core::memory::memory().may_ask(&vector_indexes);
         Self {
             config,
             backend: with_artifact_cache(backend, None),
