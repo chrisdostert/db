@@ -696,3 +696,52 @@ async fn a_computed_term_is_the_term_the_check_compares() {
         BIND(IRI(CONCAT(\"http://example.org/ns/state\", ?said)) AS ?s) ?c ex:state ?s }";
     assert_eq!(count(iri).await, 286);
 }
+
+/// A name in a language no indexed fact is in is looked for among the facts
+/// not indexed yet only: left unnarrowed, the scan read the whole property, so
+/// a name asked in every language there is read it hundreds of times.
+#[tokio::test]
+async fn a_name_in_a_language_not_indexed_reads_no_index() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_names(&fluree, true).await;
+    let written = |tag: &str| format!("SELECT ?c WHERE {{ ?c ex:name \"Town 3\"@{tag} }}");
+    let reads = |tag: &'static str| {
+        let (fluree, q) = (&fluree, sparql(&written(tag)));
+        async move {
+            let view = fluree.db(LEDGER_ID).await.expect("view");
+            let ran = fluree
+                .explain_analyze(&view, q.as_str(), Default::default())
+                .await
+                .expect("explain analyze");
+            let novelty_only = ran.to_string().contains("novelty_only_scan");
+            (ran["analyze"]["rows"].as_u64().unwrap(), novelty_only)
+        }
+    };
+    assert_eq!(reads("en").await, (2, false), "its rows are in the index");
+    assert_eq!(reads("de").await, (0, true), "no index is read for it");
+
+    // One said since the index was built, in a language of its own.
+    let ledger = fluree.ledger(LEDGER_ID).await.expect("the ledger");
+    fluree
+        .insert(
+            ledger,
+            &json!({"@context": {"ex": "http://example.org/ns/"}, "@id": "ex:new",
+                "ex:name": {"@value": "Town 3", "@language": "de"}}),
+        )
+        .await
+        .expect("a newer name");
+    for tag in ["de", "DE"] {
+        let computed = format!(
+            "SELECT ?c WHERE {{ VALUES ?said {{ \"Town 3\" }}
+               BIND(STRLANG(?said, \"{tag}\") AS ?name) ?c ex:name ?name }}"
+        );
+        for q in [written(tag), computed] {
+            let (new, _) = rows_and_fuel(&fluree, &q, &["c"]).await;
+            assert_eq!(
+                new,
+                vec![vec![Some("http://example.org/ns/new".to_string())]],
+                "{q}"
+            );
+        }
+    }
+}

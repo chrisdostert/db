@@ -2312,6 +2312,7 @@ impl BinaryScanOperator {
         s_sid: &Option<Sid>,
         p_sid: &Option<Sid>,
     ) -> Result<()> {
+        stamp_novelty_only();
         let Some(overlay) = ctx.overlay else {
             self.range_iter = Some(Vec::<Flake>::new().into_iter());
             self.cursor = None;
@@ -2922,8 +2923,12 @@ impl Operator for BinaryScanOperator {
                         filter.o_type = Some(ot.as_u16());
                         filter.o_key = Some(key);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        // Value absent from base dict; overlay-only still checks novelty.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            || lang.is_some_and(|tag| store_ref.resolve_lang_id(tag).is_none()) =>
+                    {
+                        // No indexed row holds the value, or any text in its
+                        // language; overlay-only still checks novelty.
                         return self.open_overlay_only_fallback(ctx, &s_sid, &p_sid).await;
                     }
                     Err(_) => {
@@ -5330,6 +5335,14 @@ const TYPED_STRING_BOUND_SEEK_SITE: &str = "typed_string_bound_seek";
 fn stamp_typed_string_bound_seek() {
     use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
     stamp_fast_path(TYPED_STRING_BOUND_SEEK_SITE, FastPathOutcome::Proceed);
+}
+
+/// Routing stamp: a scan of a term no indexed row holds reads novelty only.
+const NOVELTY_ONLY_SITE: &str = "novelty_only_scan";
+
+fn stamp_novelty_only() {
+    use crate::fast_path_outcome::{stamp_fast_path, FastPathOutcome};
+    stamp_fast_path(NOVELTY_ONLY_SITE, FastPathOutcome::Proceed);
 }
 
 /// The `o_type` a string of datatype `dt_sid` is keyed under in `store`
