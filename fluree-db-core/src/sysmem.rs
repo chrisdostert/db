@@ -109,6 +109,7 @@ fn held_by_status() -> Option<usize> {
 }
 
 /// `name`'s value in a `/proc` file that counts in KiB.
+#[cfg(any(not(target_os = "macos"), test))]
 fn kib_of(text: &str, name: &str) -> Option<u64> {
     let of = |l: &str| {
         l.strip_prefix(name)?
