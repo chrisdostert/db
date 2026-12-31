@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use fluree_db_core::{ContentBytes, ContentId, ContentStore};
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::stream::StreamExt;
 
 use super::forward_pack::{
     find_page_in_dir, page_dir_range, PackHeader, PageDirEntry, ParsedPackMeta, PAGE_DIR_ENTRY_SIZE,
@@ -218,7 +218,8 @@ impl RemotePack {
             }
         }
         if !missing.is_empty() {
-            for (_, at, bytes) in fetch(vec![(self, missing)])? {
+            for read in fetch(vec![(self, missing)])? {
+                let (_, at, bytes) = read?;
                 units.0.extend(self.keep(at, bytes)?);
             }
         }
@@ -277,9 +278,12 @@ fn first_of(page: &PageDirEntry, id: u64) -> Range<u64> {
     at..at + 8
 }
 
-/// Read `wanted`, units of packs, side by side, neighbors as one: which of
-/// the packs, from which unit on, and the bytes.
-fn fetch(wanted: Vec<(&RemotePack, BTreeSet<u64>)>) -> io::Result<Vec<(usize, u64, Vec<u8>)>> {
+/// A read of units side by side: which of the packs asked of, from which unit
+/// on, and the bytes.
+type Fetched = io::Result<(usize, u64, Vec<u8>)>;
+
+/// Read `wanted`, units of packs, side by side, neighbors as one.
+fn fetch(wanted: Vec<(&RemotePack, BTreeSet<u64>)>) -> io::Result<Vec<Fetched>> {
     let mut reads = Vec::new();
     for (of, (pack, units)) in wanted.iter().enumerate() {
         let mut runs: Vec<Range<u64>> = Vec::new();
@@ -296,15 +300,16 @@ fn fetch(wanted: Vec<(&RemotePack, BTreeSet<u64>)>) -> io::Result<Vec<(usize, u6
         }));
     }
     run_sync_on_runtime(async move {
-        futures::stream::iter(reads)
+        Ok(futures::stream::iter(reads)
             .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await
+            .collect()
+            .await)
     })
 }
 
 /// Read what looking up each of `asked` reads, side by side: their pages, or
-/// of long ones first where their values are, then the values.
+/// of long ones first where their values are, then the values. One that could
+/// not be read is left to its own lookup, and holds up no other.
 pub(super) fn fetch_ahead(asked: &[(&RemotePack, &ParsedPackMeta, u64)]) -> io::Result<()> {
     let asked: Vec<_> = asked
         .iter()
@@ -323,13 +328,16 @@ pub(super) fn fetch_ahead(asked: &[(&RemotePack, &ParsedPackMeta, u64)]) -> io::
             Some((at, fetched.or_else(|| pack.kept(at))?))
         });
         let units = Units(units.collect());
-        values.push((pack, value_range(&units, page, id, &mut scratch)?));
+        if let Ok(value) = value_range(&units, page, id, &mut scratch) {
+            values.push((pack, value));
+        }
     }
     keep_missing(values)?;
     Ok(())
 }
 
-/// Read the units `ranges` lie in that are not kept, and keep them.
+/// Read the units `ranges` lie in that are not kept, and keep those that
+/// could be read.
 fn keep_missing<'p>(
     ranges: impl IntoIterator<Item = (&'p RemotePack, Range<u64>)>,
 ) -> io::Result<OfPacks> {
@@ -351,8 +359,15 @@ fn keep_missing<'p>(
     }
     let packs: Vec<&RemotePack> = wanted.iter().map(|(pack, _)| *pack).collect();
     let mut kept = BTreeMap::new();
-    for (of, at, bytes) in fetch(wanted)? {
-        let units = packs[of].keep(at, bytes)?;
+    for read in fetch(wanted)? {
+        let units = read.and_then(|(of, at, bytes)| Ok((of, packs[of].keep(at, bytes)?)));
+        let (of, units) = match units {
+            Ok(units) => units,
+            Err(error) => {
+                tracing::debug!(%error, "names not read ahead");
+                continue;
+            }
+        };
         kept.extend(
             units
                 .into_iter()
@@ -403,6 +418,8 @@ mod tests {
         local: Mutex<BTreeMap<String, ContentBytes>>,
         /// Reads give this many bytes at most.
         most: AtomicU64,
+        /// A file no read of answers.
+        silent: Mutex<Option<ContentId>>,
     }
 
     #[async_trait::async_trait]
@@ -425,6 +442,9 @@ mod tests {
         }
         async fn get_range(&self, id: &ContentId, range: Range<u64>) -> Result<Vec<u8>> {
             tokio::time::sleep(WAITED).await;
+            if self.silent.lock().unwrap().as_ref() == Some(id) {
+                return Err(fluree_db_core::Error::storage("no answer"));
+            }
             let mut bytes = self.inner.get_range(id, range).await?;
             bytes.truncate(self.most.load(Ordering::Relaxed) as usize);
             self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -463,6 +483,7 @@ mod tests {
             whole: AtomicUsize::new(0),
             local: Mutex::default(),
             most: AtomicU64::new(u64::MAX),
+            silent: Mutex::default(),
         });
         let (mut refs, mut len) = (Vec::new(), 0);
         for pack in 0..packs {
@@ -522,6 +543,30 @@ mod tests {
             assert_eq!(read.as_deref(), Some(&*name(id)));
         }
         assert_eq!(store.reads.load(Ordering::Relaxed), reads, "read ahead");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pack_that_cannot_be_read_holds_up_no_other() {
+        const PACKS: u64 = 12;
+        let (store, reader, _) = stored(PACKS).await;
+        let asked = |of: u64| (1..PACKS).map(move |p| p * NAMES + of);
+        // Its opening fails, then a read of its names once it is open.
+        for of in [31, 20_000] {
+            *store.silent.lock().unwrap() = reader.cids().next().cloned();
+            ForwardPackReader::fetch_ahead(
+                std::iter::once(of).chain(asked(of)).map(|id| (&reader, id)),
+            );
+            let reads = store.reads.load(Ordering::Relaxed);
+            for id in asked(of) {
+                let read = reader.forward_lookup_str(id).unwrap();
+                assert_eq!(read.as_deref(), Some(&*name(id)));
+            }
+            assert_eq!(store.reads.load(Ordering::Relaxed), reads, "read ahead");
+            assert!(reader.forward_lookup_str(of).is_err());
+            *store.silent.lock().unwrap() = None;
+            let read = reader.forward_lookup_str(of).unwrap();
+            assert_eq!(read.as_deref(), Some(&*name(of)));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

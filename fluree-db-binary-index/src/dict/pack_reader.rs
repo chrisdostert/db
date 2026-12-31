@@ -729,9 +729,14 @@ impl ForwardPackReader {
             if !ranged.is_empty() {
                 let opened = remote_pack::open_side_by_side(packs)?;
                 for ((handle, ctx, cid, loaded), opened) in ranged.iter().zip(opened) {
-                    let pack = loaded_remote(opened?, handle.first_id, handle.last_id, cid, ctx)?;
-                    // Another reader may have opened it meanwhile.
-                    let _ = loaded.set(pack);
+                    let pack = opened.and_then(|opened| {
+                        loaded_remote(opened, handle.first_id, handle.last_id, cid, ctx)
+                    });
+                    match pack {
+                        // Another reader may have opened it meanwhile.
+                        Ok(pack) => drop(loaded.set(pack)),
+                        Err(error) => tracing::debug!(%cid, %error, "names not read ahead"),
+                    }
                 }
             }
             let remote: Vec<(&RemotePack, &ParsedPackMeta, u64)> = asked
