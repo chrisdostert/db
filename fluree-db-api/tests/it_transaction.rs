@@ -838,3 +838,79 @@ async fn touched_names_what_the_staged_operations_change() {
     committed.sort();
     assert_eq!(touched, committed);
 }
+
+/// A read of a transaction is planned from what the transaction staged: a
+/// predicate only it writes isn't taken for one without facts, which would be
+/// joined first, before anything connects it.
+#[tokio::test]
+async fn a_large_write_is_planned_from_its_own_facts() {
+    const ADDRESSES: usize = 1000;
+    const CODES: usize = 100;
+    const COUNTRIES: usize = 50;
+    fn most_rows(v: &JsonValue) -> u64 {
+        let own = v["actual"]["rows"].as_u64().unwrap_or(0);
+        let within = match v {
+            JsonValue::Object(o) => o.values().map(most_rows).max(),
+            JsonValue::Array(a) => a.iter().map(most_rows).max(),
+            _ => None,
+        };
+        own.max(within.unwrap_or(0))
+    }
+
+    let fluree = fluree().await;
+    let mut txn = begin(&fluree).await;
+    txn.stage(insert("alice", "Alice", 41)).await.unwrap();
+    let _ = txn.commit(CommitOpts::default()).await.unwrap();
+
+    let mut txn = begin(&fluree).await;
+    let addresses: Vec<JsonValue> = (0..ADDRESSES)
+        .map(|n| {
+            json!({
+                "@id": format!("ex:address{n}"), "@type": "ex:Address",
+                "ex:street": format!("{n} Long Street"), "ex:in": { "@id": format!("ex:country{}", n % COUNTRIES) },
+                "ex:code": { "@id": format!("ex:code{}", n % CODES) },
+            })
+        })
+        .collect();
+    txn.stage(TxnOperation::Insert(json!({
+        "@context": { "ex": "http://example.org/" }, "@graph": addresses,
+    })))
+    .await
+    .unwrap();
+    let formats: Vec<JsonValue> = (0..COUNTRIES)
+        .map(|n| {
+            json!({
+                "@id": format!("ex:format{n}"), "ex:as": format!("{n}"),
+                "ex:of": { "@id": format!("ex:country{n}") },
+            })
+        })
+        .collect();
+    txn.stage(TxnOperation::Insert(json!({
+        "@context": { "ex": "http://example.org/" }, "@graph": formats,
+    })))
+    .await
+    .unwrap();
+    // A small operation after it shares what was counted.
+    txn.stage(insert("bob", "Bob", 7)).await.unwrap();
+
+    // Neither every address is read for what changed, nor every country's
+    // format paired with it: asked alone, or with a list each one leads to.
+    let changed: String = (0..CODES).map(|n| format!("ex:unused{n} ")).collect();
+    for formats in [
+        "",
+        "{ SELECT DISTINCT ?in ?as WHERE { ?format ex:of ?in ; ex:as ?as } }",
+    ] {
+        let sparql = format!(
+            "{PREFIX}SELECT ?a ?name WHERE {{ VALUES ?code {{ {changed} }} \
+             ?a a ex:Address . ?a ex:street ?street . ?a ex:in ?in . {formats} \
+             ?a ex:code ?code . ?code ex:name ?name }}"
+        );
+        let db = txn.db().await.unwrap();
+        let report = fluree
+            .explain_analyze(&db, sparql.as_str(), Default::default())
+            .await
+            .unwrap();
+        let most = most_rows(&report);
+        assert!(most <= ADDRESSES as u64, "{most} rows at once: {report}");
+    }
+}

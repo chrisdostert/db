@@ -1015,8 +1015,8 @@ impl Novelty {
     /// Plan this overlay's queries from `stats` rather than from stats
     /// assembled over its own content, until its content next changes. For
     /// the virtual states of one sequential write, which differ from the
-    /// state it began on by its own few flakes: assembling the stats walks
-    /// the whole novelty window, once per operation otherwise. `stats` must
+    /// state `stats` describes by few of its flakes: they are assembled once
+    /// per operation otherwise. `stats` must
     /// carry no soundness licence ([`fluree_db_core::StatsView::estimates_only`]),
     /// since it doesn't describe this overlay exactly.
     pub fn pin_planner_stats(&mut self, stats: Arc<fluree_db_core::StatsView>) {

@@ -60,9 +60,8 @@ fn stats_view_for_db_in(
     binary_store: Option<&Arc<BinaryIndexStore>>,
     allow_semantic_elision: bool,
 ) -> Option<Arc<StatsView>> {
-    // A sequential write's virtual state plans from the stats of the state
-    // the write began on (estimates only), rather than walking the whole
-    // novelty window again for each of its operations.
+    // A sequential write's virtual states share the stats of one of them
+    // (estimates only), rather than each assembling its own.
     if let Some(pinned) = db
         .overlay
         .as_any()

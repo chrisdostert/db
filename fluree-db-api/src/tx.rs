@@ -142,10 +142,10 @@ pub(crate) struct SequentialStager {
     /// Staged as one operation of an enclosing request, which shares this
     /// governance and runs the config guard over its own merged result.
     nested: bool,
-    /// The planner stats every virtual state plans from: those of the state
-    /// the request began on, estimates only. Built at the first operation
-    /// that advances the state (`None` until then).
-    planner_stats: std::sync::OnceLock<Option<Arc<fluree_db_core::StatsView>>>,
+    /// The planner stats virtual states plan from, estimates only, and how
+    /// many facts of this request they count: none, until it staged
+    /// [`Self::UNCOUNTED_FACTS`] ([`Self::planner_stats`]).
+    planner_stats: std::sync::Mutex<Option<(usize, Arc<fluree_db_core::StatsView>)>>,
 }
 
 /// An operation's facts, and the state it staged them against, which has
@@ -188,7 +188,7 @@ impl SequentialStager {
             deferred: None,
             deferred_read: std::sync::OnceLock::new(),
             scope: WriteScope::Subjects(FxHashSet::default()),
-            planner_stats: std::sync::OnceLock::new(),
+            planner_stats: std::sync::Mutex::default(),
         }
     }
 
@@ -476,24 +476,48 @@ impl SequentialStager {
         if let Some(store) = store {
             fluree_db_transact::attach_binary_provider(&mut state_i, store);
         }
-        // The next operation, and any probe of this state, plans from the
-        // base state's stats rather than assembling them over the whole
-        // novelty window again: the state differs from the base only by
-        // this request's own flakes. Estimates only, so a licence the
-        // stats grant the base (a property's objects all refs) can't be
-        // read for this state.
         if staged_count > 0 {
-            let original = &self.original;
-            let pinned = self.planner_stats.get_or_init(|| {
-                let base = crate::view::GraphDb::from_ledger_state(original);
-                fluree_db_query::planner_stats_view(base.as_graph_db_ref())
-                    .map(|view| Arc::new((*view).clone().estimates_only()))
-            });
-            if let Some(stats) = pinned {
-                state_i.pin_planner_stats(Arc::clone(stats));
+            if let Some(stats) = self.planner_stats(&state_i) {
+                state_i.pin_planner_stats(stats);
             }
         }
         Ok(state_i)
+    }
+
+    /// Facts a request may stage before its virtual states' stats count them.
+    const UNCOUNTED_FACTS: usize = 256;
+
+    /// What the next operation, and any probe of `state`, plans from.
+    ///
+    /// Assembling stats for every virtual state costs a request of many small
+    /// operations more than its operations do, so they share a view: the base
+    /// state's while the request has staged little, and `state`'s own once
+    /// the facts the shared one leaves out outnumber those it counts. A
+    /// request is counted a logarithmic number of times, and never planned as
+    /// if most of it weren't there: a predicate only it writes, in thousands
+    /// of facts, would read as absent, and be joined first for its no rows.
+    ///
+    /// Estimates only, so a licence the stats grant the state they describe
+    /// (a property's objects all refs) can't be read for a later one.
+    fn planner_stats(&self, state: &LedgerState) -> Option<Arc<fluree_db_core::StatsView>> {
+        let staged = self.folded.len();
+        let mut shared = self
+            .planner_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counted = shared.as_ref().map_or(0, |(counted, _)| *counted);
+        let outgrown = staged > 2 * counted + Self::UNCOUNTED_FACTS;
+        if shared.is_none() || outgrown {
+            let (counted, described) = if outgrown {
+                (staged, state)
+            } else {
+                (0, &self.original)
+            };
+            let view = crate::view::GraphDb::from_ledger_state(described);
+            *shared = fluree_db_query::planner_stats_view(view.as_graph_db_ref())
+                .map(|view| (counted, Arc::new((*view).clone().estimates_only())));
+        }
+        shared.as_ref().map(|(_, view)| Arc::clone(view))
     }
 
     /// An operation dropped `g_ids`: what earlier operations wrote to them is
