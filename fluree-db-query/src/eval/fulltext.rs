@@ -17,7 +17,7 @@
 //! - Falls back to per-document TF-saturation when no arena is available
 //!   (e.g., novelty-only data not yet indexed, or Binding::Lit without p_id).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
 use once_cell::sync::Lazy;
@@ -181,7 +181,7 @@ const PREFIX_TERMS: usize = 128;
 
 /// A query's words and its prefixes: a word ending in `*` (`aus*`) stands
 /// for every term that begins with it, tokenized and lowercased (a word
-/// being typed is no word to stem; [`query_stems`] also tries it as the
+/// being typed is no word to stem; [`query_terms`] also tries it as the
 /// language analyzes it, which folds what its stemmer folds, `ö` to `o`).
 fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
     let mut words = String::new();
@@ -209,7 +209,7 @@ fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
 }
 
 /// What `query_text` has looked up in an arena of `language`: its words
-/// analyzed, and each prefix, as [`query_stems`] does.
+/// analyzed, and each prefix, as [`query_terms`] does.
 pub(crate) fn looked_up(language: Language, query_text: &str) -> Vec<String> {
     let analyzer = Analyzer::shared(language);
     let (words, prefixes) = words_and_prefixes(query_text);
@@ -229,35 +229,44 @@ fn forms_of(analyzer: &Analyzer, prefix: String) -> Vec<String> {
 }
 
 /// The query's terms: its words analyzed, and each prefix's terms, those of
-/// the arena and those only novelty holds, the most frequent first.
-fn query_stems(
+/// the arena and those only novelty holds, the most frequent first; in order,
+/// each with the arena's postings of it.
+fn query_terms(
     analyzer: &Analyzer,
     arena: &FulltextArena,
     novel: &Novel<'_>,
     query_text: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, Term)>> {
     let (words, prefixes) = words_and_prefixes(query_text);
-    let mut stems = analyze_and_dedup_query_with(analyzer, &words);
+    let mut all = BTreeMap::new();
+    for word in analyze_and_dedup_query_with(analyzer, &words) {
+        let indexed = arena.term(&word).map_err(unread)?;
+        all.insert(word, indexed);
+    }
     for prefix in prefixes {
         let forms = forms_of(analyzer, prefix);
-        let mut terms: HashMap<String, i64> = HashMap::new();
+        let mut terms: HashMap<String, (i64, Term)> = HashMap::new();
         for form in &forms {
-            terms.extend(arena.with_prefix(form).map_err(unread)?);
+            let begun = arena.begun(form, PREFIX_TERMS).map_err(unread)?;
+            terms.extend(begun.into_iter().map(|(t, term)| (t, (term.df, term))));
         }
         for form in &forms {
             for (term, df) in novel.with_prefix(form) {
-                if df > 0 && !terms.contains_key(term) {
-                    terms.insert(term.to_string(), df);
+                if df <= 0 || terms.contains_key(term) {
+                    continue;
+                }
+                let indexed = arena.term(term).map_err(unread)?;
+                if indexed.df <= 0 {
+                    terms.insert(term.to_string(), (df, indexed));
                 }
             }
         }
-        let mut terms: Vec<(String, i64)> = terms.into_iter().collect();
-        terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        stems.extend(terms.into_iter().take(PREFIX_TERMS).map(|(t, _)| t));
+        let mut terms: Vec<(String, (i64, Term))> = terms.into_iter().collect();
+        terms.sort_by(|(a, (x, _)), (b, (y, _))| y.cmp(x).then_with(|| a.cmp(b)));
+        let kept = terms.into_iter().take(PREFIX_TERMS);
+        all.extend(kept.map(|(term, (_, indexed))| (term, indexed)));
     }
-    stems.sort();
-    stems.dedup();
-    Ok(stems)
+    Ok(all.into_iter().collect())
 }
 
 /// A read of an arena that failed.
@@ -300,7 +309,7 @@ pub(crate) struct PreparedFulltextQuery {
 }
 
 impl PreparedFulltextQuery {
-    /// Compute prepared state for `stems` against one arena bucket.
+    /// Compute prepared state for `terms`, each with `arena`'s postings of it.
     ///
     /// Pure function of its inputs — the caching / context plumbing lives in
     /// [`get_or_prepare`].
@@ -308,23 +317,22 @@ impl PreparedFulltextQuery {
         arena: &FulltextArena,
         novel: &Novel<'_>,
         language: Language,
-        stems: Vec<String>,
-    ) -> Result<Self> {
+        terms: Vec<(String, Term)>,
+    ) -> Self {
         let stats = compute_effective_stats(arena, novel);
-        let terms = stems
+        let terms = terms
             .into_iter()
-            .map(|stem| {
-                let indexed = arena.term(&stem).map_err(unread)?;
+            .map(|(stem, indexed)| {
                 let df = effective_df(&stem, indexed.df, novel, stats.n);
                 let idf = ((stats.n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                Ok(PreparedTerm { stem, indexed, idf })
+                PreparedTerm { stem, indexed, idf }
             })
-            .collect::<Result<_>>()?;
-        Ok(Self {
+            .collect();
+        Self {
             language,
             terms,
             avgdl: stats.avgdl,
-        })
+        }
     }
 
     /// BM25 TF-saturation component for one term occurrence count.
@@ -516,8 +524,8 @@ fn prepare_bucket(
     };
     let novel = words.or(read.as_deref()).map(|w| w.of_arena(bucket_tag));
     let novel = novel.unwrap_or_default();
-    let stems = query_stems(Analyzer::shared(language), arena, &novel, query_str)?;
-    let prepared = PreparedFulltextQuery::compute(arena, &novel, language, stems)?;
+    let terms = query_terms(Analyzer::shared(language), arena, &novel, query_str)?;
+    let prepared = PreparedFulltextQuery::compute(arena, &novel, language, terms);
     Ok(Arc::new(prepared))
 }
 
@@ -917,8 +925,8 @@ mod tests {
 
     /// Prepared English-bucket scoring state for `query` against `arena`.
     fn prepare(arena: &FulltextArena, novel: &Novel<'_>, query: &str) -> PreparedFulltextQuery {
-        let stems = analyze_and_dedup_query_with(Analyzer::shared(Language::English), query);
-        PreparedFulltextQuery::compute(arena, novel, Language::English, stems).unwrap()
+        let terms = query_terms(Analyzer::shared(Language::English), arena, novel, query);
+        PreparedFulltextQuery::compute(arena, novel, Language::English, terms.unwrap())
     }
 
     /// An arena of these texts.

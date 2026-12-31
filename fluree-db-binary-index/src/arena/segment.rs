@@ -326,13 +326,13 @@ pub fn merge(segments: &[Segment]) -> io::Result<Option<Vec<u8>>> {
     }
     while let Some(term) = terms
         .iter()
-        .filter_map(|(_, next)| next.as_ref().map(|e| &e.term))
+        .filter_map(|(of, next)| next.as_ref().map(|_| &of.term))
         .min()
         .cloned()
     {
         let (mut df, mut postings) = (0, Vec::new());
         for (of, next) in &mut terms {
-            if let Some(entry) = next.take_if(|e| e.term == term) {
+            if let Some(entry) = next.take_if(|_| of.term == term) {
                 df += entry.df;
                 let list = List::of(&of.segment, &entry);
                 for block in 0..list.blocks()?.len() {
@@ -345,7 +345,7 @@ pub fn merge(segments: &[Segment]) -> io::Result<Option<Vec<u8>>> {
         postings.dedup_by_key(|p| p.id);
         postings.retain(|p| gone.binary_search(&p.id).is_err());
         if !postings.is_empty() {
-            out.term(&term, df, &postings);
+            out.term(utf8(&term)?, df, &postings);
         }
     }
     Ok(Some(out.finish(&texts)))
@@ -642,26 +642,21 @@ impl Segment {
         let Some(block) = after.checked_sub(1) else {
             return Ok(None);
         };
-        let found = Terms::from(self, block).seek(term)?;
-        let found = found.filter(|entry| *entry.term == *term);
+        let mut terms = Terms::from(self, block);
+        let found = terms.seek(term)?.filter(|_| terms.term == term.as_bytes());
         Ok(found.map(|entry| (entry.df, List::of(self, &entry))))
     }
 
-    /// Each term that begins with `prefix`, in order, with how many more
-    /// facts hold it.
-    pub(crate) fn each_with_prefix(
-        &self,
-        prefix: &str,
-        mut each: impl FnMut(&str, i64),
-    ) -> io::Result<()> {
+    /// Its terms from `prefix` on, at the first of them.
+    pub(crate) fn from(self: &Arc<Self>, prefix: &str) -> io::Result<At<'_>> {
         let after = self.dictionary.partition_point(|b| &*b.first <= prefix);
         let mut terms = Terms::from(self, after.saturating_sub(1));
-        let mut next = terms.seek(prefix)?;
-        while let Some(entry) = next.filter(|entry| entry.term.starts_with(prefix)) {
-            each(&entry.term, entry.df);
-            next = terms.next()?;
-        }
-        Ok(())
+        let entry = terms.seek(prefix)?;
+        Ok(At {
+            segment: self,
+            terms,
+            entry,
+        })
     }
 
     /// Whether it holds the text `id`.
@@ -712,13 +707,42 @@ fn parts_of(head: &[u8]) -> io::Result<([u64; 4], [i64; 3])> {
     ))
 }
 
-fn utf8(bytes: &[u8]) -> io::Result<&str> {
+pub(crate) fn utf8(bytes: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// A term of the dictionary.
+/// A term of a segment, and those after it.
+pub(crate) struct At<'a> {
+    segment: &'a Arc<Segment>,
+    terms: Terms<'a>,
+    entry: Option<Entry>,
+}
+
+impl At<'_> {
+    /// The term it is at: none past the last.
+    pub(crate) fn term(&self) -> Option<&[u8]> {
+        self.entry.as_ref().map(|_| &*self.terms.term)
+    }
+
+    /// The term's postings.
+    pub(crate) fn list(&self) -> Option<List> {
+        let entry = self.entry.as_ref()?;
+        Some(List::of(self.segment, entry))
+    }
+
+    /// How many more facts hold the term.
+    pub(crate) fn df(&self) -> i64 {
+        self.entry.as_ref().map_or(0, |entry| entry.df)
+    }
+
+    pub(crate) fn step(&mut self) -> io::Result<()> {
+        self.entry = self.terms.next()?;
+        Ok(())
+    }
+}
+
+/// What the dictionary says of a term.
 struct Entry {
-    term: Box<str>,
     df: i64,
     count: u32,
     /// Its postings, from the start of the segment's.
@@ -727,7 +751,7 @@ struct Entry {
     bounds: u64,
 }
 
-/// A segment's terms in order, from a block on.
+/// A segment's terms in order, from a block on: `term` is the one it is at.
 struct Terms<'a> {
     segment: &'a Segment,
     next_block: usize,
@@ -800,7 +824,6 @@ impl<'a> Terms<'a> {
                 self.term.truncate(shared);
                 self.term.extend_from_slice(rest);
                 return Ok(Some(Entry {
-                    term: utf8(&self.term)?.into(),
                     df,
                     count,
                     at,
@@ -1038,9 +1061,11 @@ mod tests {
             }
             if n % 7 == 0 {
                 let mut begun = Vec::new();
-                segment
-                    .each_with_prefix(term, |t, _| begun.push(t.to_string()))
-                    .unwrap();
+                let mut at = segment.from(term).unwrap();
+                while let Some(t) = at.term().filter(|t| t.starts_with(term.as_bytes())) {
+                    begun.push(utf8(t).unwrap().to_string());
+                    at.step().unwrap();
+                }
                 let all = terms.keys().filter(|t| t.starts_with(term.as_str()));
                 assert!(begun.iter().eq(all), "{term}");
             }
