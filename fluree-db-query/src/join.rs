@@ -4,6 +4,7 @@
 //! where left results drive right scans. It enforces var unification - shared
 //! vars between left and right must match exactly.
 
+mod by_subject;
 mod replay;
 mod wildcard;
 
@@ -1149,6 +1150,11 @@ pub struct NestedLoopJoinOperator {
     object_bounds: Option<ObjectBounds>,
     wildcard_direction: Option<WildcardDirection>,
     wildcard_stream: Option<wildcard::WildcardJoin>,
+    /// The left columns of the subject and the predicate, when the rows that
+    /// ask one subject may share a scan of it ([`by_subject`]).
+    by_subject: Option<(usize, usize)>,
+    /// The rows of a stored left batch that ask one subject, still to read.
+    subject_groups: VecDeque<(usize, Vec<usize>)>,
     /// Scan only the right pattern's rows that are not list members (see
     /// [`crate::binary_scan::BinaryScanOperator::hiding_list_members`]); the
     /// batched lanes, which read leaflets directly, are off.
@@ -1394,6 +1400,7 @@ impl NestedLoopJoinOperator {
         let has_bounds = object_bounds.is_some();
 
         let wildcard_direction = wildcard::eligible(&bind_instructions, &right_pattern, has_bounds);
+        let by_subject = by_subject::eligible(&bind_instructions, &right_pattern, has_bounds);
         let batched_eligible = is_batched_eligible(&bind_instructions, &right_pattern)
             || wildcard_direction == Some(WildcardDirection::Outgoing);
         let batched_object_eligible = !batched_eligible
@@ -1461,6 +1468,8 @@ impl NestedLoopJoinOperator {
             object_bounds,
             wildcard_direction,
             wildcard_stream: None,
+            by_subject,
+            subject_groups: VecDeque::new(),
             batched_eligible,
             batched_object_eligible,
             batched_exists_eligible,
@@ -1810,6 +1819,7 @@ impl Operator for NestedLoopJoinOperator {
         self.batched_overlay_deferred = false;
         self.batched_keys_unresolved = false;
         self.per_row_backlog.clear();
+        self.subject_groups.clear();
         self.pending_object_emit = None;
 
         tracing::trace!(
@@ -2053,6 +2063,13 @@ impl Operator for NestedLoopJoinOperator {
                 continue;
             }
 
+            // 3c. Left rows that ask one subject for several predicates.
+            if let Some((batch_idx, rows)) = self.subject_groups.pop_front() {
+                self.read_by_subject(ctx, batch_idx, rows, cached_view.as_ref())
+                    .await?;
+                continue;
+            }
+
             // Nothing reads the rows of the last wildcard flush any more.
             if self.wildcard_direction.is_some() && self.batched_accumulator.is_empty() {
                 self.stored_left_batches.clear();
@@ -2069,6 +2086,10 @@ impl Operator for NestedLoopJoinOperator {
                         self.current_left_row = 0;
                         // New batch loaded: reset stored index cache.
                         self.current_left_batch_stored_idx = None;
+                        if self.shares_subjects(ctx) {
+                            self.group_by_subject(cached_view.as_ref())?;
+                            continue;
+                        }
                     }
                     None => {
                         // Left exhausted — flush any remaining accumulator
@@ -2353,6 +2374,7 @@ impl Operator for NestedLoopJoinOperator {
         self.active_right_left_row = 0;
         self.batched_accumulator.clear();
         self.per_row_backlog.clear();
+        self.subject_groups.clear();
         self.stored_left_batches.clear();
         self.batched_output.clear();
         self.pending_object_emit = None;
