@@ -758,8 +758,6 @@ fn facts_between(
 ) -> Result<Vec<(u64, u64)>> {
     let (o_type, string_id) = (least.o_type, least.o_key);
     let mut output = ColumnSet::single(ColumnId::SId);
-    output.insert(ColumnId::OKey);
-    output.insert(ColumnId::OType);
     output.insert(ColumnId::OI);
     let projection = ColumnProjection {
         output,
@@ -768,6 +766,8 @@ fn facts_between(
     let filter = BinaryFilter {
         p_id: Some(least.p_id),
         o_type: Some(o_type),
+        // The rows of one string lie together: found, not looked for.
+        o_key: Some(string_id),
         ..Default::default()
     };
     let Some(cursor) = build_range_cursor(
@@ -788,11 +788,10 @@ fn facts_between(
         .next_batch()
         .map_err(|e| QueryError::from_io("binary cursor", e))?
     {
-        for row in 0..batch.row_count {
-            if batch.o_key.get_or(row, 0) == string_id && batch.o_type.get_or(row, 0) == o_type {
-                rows.push((batch.s_id.get(row), batch.o_i.get_or(row, LIST_INDEX_NONE)));
-            }
-        }
+        rows.extend(
+            (0..batch.row_count)
+                .map(|row| (batch.s_id.get(row), batch.o_i.get_or(row, LIST_INDEX_NONE))),
+        );
     }
     Ok(rows)
 }

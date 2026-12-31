@@ -642,14 +642,9 @@ impl Segment {
         let Some(block) = after.checked_sub(1) else {
             return Ok(None);
         };
-        let mut terms = Terms::from(self, block);
-        while let Some(entry) = terms.next()? {
-            if *entry.term >= *term {
-                let found = *entry.term == *term;
-                return Ok(found.then(|| (entry.df, List::of(self, &entry))));
-            }
-        }
-        Ok(None)
+        let found = Terms::from(self, block).seek(term)?;
+        let found = found.filter(|entry| *entry.term == *term);
+        Ok(found.map(|entry| (entry.df, List::of(self, &entry))))
     }
 
     /// Each term that begins with `prefix`, in order, with how many more
@@ -661,12 +656,10 @@ impl Segment {
     ) -> io::Result<()> {
         let after = self.dictionary.partition_point(|b| &*b.first <= prefix);
         let mut terms = Terms::from(self, after.saturating_sub(1));
-        while let Some(entry) = terms.next()? {
-            if entry.term.starts_with(prefix) {
-                each(&entry.term, entry.df);
-            } else if *entry.term > *prefix {
-                break;
-            }
+        let mut next = terms.seek(prefix)?;
+        while let Some(entry) = next.filter(|entry| entry.term.starts_with(prefix)) {
+            each(&entry.term, entry.df);
+            next = terms.next()?;
         }
         Ok(())
     }
@@ -757,32 +750,65 @@ impl<'a> Terms<'a> {
     }
 
     fn next(&mut self) -> io::Result<Option<Entry>> {
-        if self.pos >= self.bytes.len() {
-            let (from, blocks) = (self.segment.parts[0], &self.segment.dictionary);
-            let Some(block) = blocks.get(self.next_block) else {
-                return Ok(None);
-            };
-            let end = blocks.get(self.next_block + 1);
-            let end = end.map_or(self.segment.parts[1], |b| from + b.at);
-            self.bytes = self.segment.source.read(from + block.at..end)?;
-            (self.pos, self.postings) = (0, block.postings);
-            self.next_block += 1;
+        self.first(|_, _| true)
+    }
+
+    /// The next term that is `target` or after it. Terms before it are passed
+    /// by what they share with the one before, none put together: one that
+    /// shares more with it than it with `target` is before `target` as it is,
+    /// one that shares less is after.
+    fn seek(&mut self, target: &str) -> io::Result<Option<Entry>> {
+        let target = target.as_bytes();
+        // How much of `target` the last term passed begins with.
+        let mut same = 0;
+        self.term = target.to_vec();
+        self.first(|shared, rest| {
+            // Each block begins anew.
+            same = if shared == 0 { 0 } else { same };
+            if shared != same {
+                return shared < same;
+            }
+            let wanted = &target[same..];
+            same += rest.iter().zip(wanted).take_while(|(a, b)| a == b).count();
+            rest >= wanted
+        })
+    }
+
+    /// The next term `wanted` of how much it shares with the term before, and
+    /// the rest of it; `term` then begins with what it shares.
+    fn first(&mut self, mut wanted: impl FnMut(usize, &[u8]) -> bool) -> io::Result<Option<Entry>> {
+        loop {
+            if self.pos >= self.bytes.len() {
+                let (from, blocks) = (self.segment.parts[0], &self.segment.dictionary);
+                let Some(block) = blocks.get(self.next_block) else {
+                    return Ok(None);
+                };
+                let end = blocks.get(self.next_block + 1);
+                let end = end.map_or(self.segment.parts[1], |b| from + b.at);
+                self.bytes = self.segment.source.read(from + block.at..end)?;
+                (self.pos, self.postings) = (0, block.postings);
+                self.next_block += 1;
+            }
+            let mut numbers = Numbers(&self.bytes, self.pos);
+            let (shared, rest) = (numbers.u64()? as usize, numbers.u64()? as usize);
+            let rest = numbers.bytes(rest)?;
+            let (df, count) = (unzigzag(numbers.u64()?), numbers.u32()?);
+            let (at, len, bounds) = (self.postings, numbers.u64()?, numbers.u64()?);
+            self.pos = numbers.1;
+            self.postings += len;
+            if wanted(shared, rest) {
+                self.term.truncate(shared);
+                self.term.extend_from_slice(rest);
+                return Ok(Some(Entry {
+                    term: utf8(&self.term)?.into(),
+                    df,
+                    count,
+                    at,
+                    len,
+                    bounds,
+                }));
+            }
         }
-        let mut numbers = Numbers(&self.bytes, self.pos);
-        let (shared, rest) = (numbers.u64()? as usize, numbers.u64()? as usize);
-        self.term.truncate(shared);
-        self.term.extend_from_slice(numbers.bytes(rest)?);
-        let entry = Entry {
-            term: utf8(&self.term)?.into(),
-            df: unzigzag(numbers.u64()?),
-            count: numbers.u32()?,
-            at: self.postings,
-            len: numbers.u64()?,
-            bounds: numbers.u64()?,
-        };
-        self.pos = numbers.1;
-        self.postings += entry.len;
-        Ok(Some(entry))
     }
 }
 
@@ -977,6 +1003,48 @@ mod tests {
             reads as u64 <= 3 + pages / 8,
             "{reads} reads of {pages} pages"
         );
+    }
+
+    /// Terms over many blocks that begin alike, each and what is just before
+    /// or after it sought: what is found is what reading them all finds.
+    #[test]
+    fn a_term_is_sought_as_reading_them_all_finds_it() {
+        let parts = &["", "a", "ab", "é", "ö", "street", "strasse", "z"];
+        let terms: BTreeMap<String, i64> = (0..parts.len().pow(4))
+            .map(|n| (0..4).map(move |at| parts[n / parts.len().pow(at) % parts.len()]))
+            .map(|parts| (parts.collect::<String>(), 1))
+            .collect();
+        let mut out = Writer::default();
+        for (n, term) in terms.keys().enumerate() {
+            let posting = Posting {
+                id: n as u32,
+                tf: 1,
+                len: 1,
+            };
+            out.term(term, 1, &[posting]);
+        }
+        let segment = Arc::new(Segment::held(out.finish(&[])).unwrap());
+        assert!(segment.dictionary.len() > 3);
+        for (n, term) in terms.keys().enumerate() {
+            let (_, list) = segment.find(term).unwrap().unwrap();
+            assert_eq!(list.block(0).unwrap()[0].id, n as u32, "{term}");
+            for near in [
+                format!("{term}b"),
+                format!("{term}\u{1}"),
+                format!("{term}zz"),
+            ] {
+                let found = segment.find(&near).unwrap().is_some();
+                assert_eq!(found, terms.contains_key(&near), "{near}");
+            }
+            if n % 7 == 0 {
+                let mut begun = Vec::new();
+                segment
+                    .each_with_prefix(term, |t, _| begun.push(t.to_string()))
+                    .unwrap();
+                let all = terms.keys().filter(|t| t.starts_with(term.as_str()));
+                assert!(begun.iter().eq(all), "{term}");
+            }
+        }
     }
 
     #[test]
