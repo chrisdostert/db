@@ -504,10 +504,13 @@ mod tests {
         );
         assert_eq!((added.facts(), added.words()), (once.facts(), once.words()));
         assert_eq!(added.facts(), 600);
-        assert_eq!(
-            added.with_prefix("").unwrap(),
-            once.with_prefix("").unwrap()
-        );
+        let words = |arena: &fluree_db_binary_index::FulltextArena| -> Vec<(String, i64)> {
+            let all = arena.begun("", usize::MAX).unwrap();
+            all.into_iter()
+                .map(|(word, term)| (word, term.df))
+                .collect()
+        };
+        assert_eq!(words(&added), words(&once));
         for text in ["place3", "harbor41", "town"] {
             let (a, b) = (added.term(text).unwrap(), once.term(text).unwrap());
             assert_eq!(a.df, b.df, "{text}");
