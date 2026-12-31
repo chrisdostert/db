@@ -17,9 +17,9 @@
 //!   (snapshot isolation under concurrent readers / `Arc::make_mut` on the
 //!   commit path) copies only pointers — never the flakes.
 //! - **Batch commit**: Epoch bumps once per commit, not per flake.
-//! - **Set-semantics dedup**: `O(log novelty)` per flake via [`fact_state`]'s
-//!   persistent current-state map (which itself clones in `O(1)`) — not the old
-//!   `O(total novelty)` re-merge.
+//! - **Set-semantics dedup**: whether a fact is asserted already is read from
+//!   the segments themselves ([`Asserted`]): their filters pass over those that
+//!   hold nothing of its subject, and SPOT order keeps one fact's ops together.
 //!
 //! # Example
 //!
@@ -38,7 +38,6 @@ mod commit;
 mod commit_flakes;
 pub mod delta;
 mod error;
-mod fact_state;
 mod links;
 mod runtime_stats;
 mod stats;
@@ -70,9 +69,7 @@ pub use runtime_stats::{
 };
 pub use stats::current_stats;
 
-#[cfg(test)]
-use fact_state::fact_state_key;
-use fact_state::NoveltyFactState;
+use fluree_db_core::same_t::supersedes;
 use fluree_db_core::{Flake, GraphId, IndexType, Sid, CONFIG_GRAPH_ID};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -238,16 +235,6 @@ impl GraphSlots {
     }
 }
 
-/// Stale fact-state entries a commit sweeps per flake it records, and at
-/// least: enough to clear a trim's leftovers well before the next one.
-const FACT_SWEEP_PER_FLAKE: usize = 4;
-const FACT_SWEEP_MIN: usize = 4096;
-
-/// Surviving flakes, across graphs, a trim re-records into the fact state
-/// rather than leaving its stale entries for commits to sweep. The trim runs
-/// at index publish, under the ledger write lock queries wait on.
-const FACT_REBUILD_MAX: usize = 1024;
-
 /// Default tier width for [`Novelty::tier_compact`]: merge a size class once it
 /// holds this many segments. Bounds read fan-out to ~`tier_width · log` of the
 /// novelty size with only bounded per-merge work (no full-novelty rewrite).
@@ -318,7 +305,12 @@ impl TermFilter {
 
     /// False only when no flake has `term` as its subject or reference object.
     fn may_hold(&self, term: &Sid) -> bool {
-        Self::bits(Self::key(term), self.mask)
+        self.may_hold_key(Self::key(term))
+    }
+
+    /// [`Self::may_hold`], for a term asked of many segments.
+    fn may_hold_key(&self, key: u64) -> bool {
+        Self::bits(key, self.mask)
             .all(|bit| self.words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
     }
 }
@@ -361,6 +353,58 @@ struct Segment {
     min_t: i64,
     max_t: i64,
     size: usize,
+}
+
+/// Which facts one graph's novelty holds asserted, asked of a commit's facts
+/// in turn. Facts about one subject come together in a commit, so what the
+/// segments hold of the last one asked about is kept.
+struct Asserted<'a> {
+    segments: &'a [Arc<Segment>],
+    subject: Option<Sid>,
+    /// Each segment with flakes of `subject`, and those, in SPOT order.
+    about: Vec<(&'a Segment, &'a [u32])>,
+}
+
+impl Asserted<'_> {
+    /// Whether `fact`'s latest op here is an assertion
+    /// ([`fluree_db_core::same_t`]).
+    fn holds(&mut self, fact: &Flake) -> bool {
+        if self.subject.as_ref() != Some(&fact.s) {
+            let key = TermFilter::key(&fact.s);
+            self.about.clear();
+            self.about.extend(self.segments.iter().filter_map(|seg| {
+                if !seg.terms.may_hold_key(key) {
+                    return None;
+                }
+                let of = |id: &u32| &seg.flakes[*id as usize].s;
+                let from = seg.spot.partition_point(|id| of(id) < &fact.s);
+                let len = seg.spot[from..].partition_point(|id| of(id) == &fact.s);
+                (len > 0).then(|| (&**seg, &seg.spot[from..from + len]))
+            }));
+            self.subject = Some(fact.s.clone());
+        }
+        let order = |held: &Flake| held.p.cmp(&fact.p).then_with(|| cmp_object(held, fact));
+        let mut latest = None;
+        for (seg, ids) in &self.about {
+            let flake = |id: &u32| &seg.flakes[*id as usize];
+            let end = ids.partition_point(|id| order(flake(id)).is_le());
+            // One value's ops end on the latest, under each language or list
+            // position it has.
+            let op = ids[..end]
+                .iter()
+                .rev()
+                .map(flake)
+                .take_while(|held| order(held).is_eq())
+                .find(|held| cmp_meta(held, fact).is_eq())
+                .map(|held| (held.t, held.op));
+            if let Some(op) = op {
+                if latest.is_none_or(|current| supersedes(op, current)) {
+                    latest = Some(op);
+                }
+            }
+        }
+        latest.is_some_and(|(_, op)| op)
+    }
 }
 
 /// How many flakes a batch holds for its four orders to be sorted side by side.
@@ -869,11 +913,6 @@ pub struct Novelty {
     /// cached config is current. Stays 0 for ledgers that never write config.
     pub config_write_t: i64,
 
-    /// Current-state fact index for RDF set-semantics dedup (latest op per
-    /// identity, per graph, within this novelty window). Persistent map, so it
-    /// clones in O(1). The dedup oracle behind the seam; see [`fact_state`].
-    fact_state: NoveltyFactState,
-
     /// The index's attachments, which reification links are derived against
     /// (see [`links`]); `None` until the ledger installs it.
     link_base: Option<LinkBase>,
@@ -959,7 +998,6 @@ impl Novelty {
             list_predicates: Default::default(),
             has_lossy_index_terms: false,
             config_write_t: 0,
-            fact_state: NoveltyFactState::new(),
             link_base: None,
             links_through: t,
             saw_annotations: false,
@@ -1334,20 +1372,31 @@ impl Novelty {
         // already **currently asserted** in this graph's novelty window. This
         // prevents duplicate facts from accumulating when the same triple is
         // asserted across commits. Retractions are always accepted — they cancel
-        // existing assertions. `fact_state` reflects PRIOR-commit state here (it
-        // is updated only after this loop).
+        // existing assertions. The segments hold PRIOR commits only: this one's is
+        // appended after the loop.
         //
         // An assertion this commit also retracts is kept: the pair holds the
         // assertion (`fluree_db_core::same_t`), and dropping it would leave the
         // retraction alone. That is what `bulk_apply_commits` keeps too. Such
         // assertions are held until the commit's retractions are known, so a
         // commit with none pays nothing for it.
+        let mut asserted: HashMap<GraphId, Asserted<'_>> = HashMap::new();
+        let restates: Vec<bool> = routed
+            .iter()
+            .map(|(flake, g_id)| {
+                flake.op
+                    && asserted
+                        .entry(*g_id)
+                        .or_insert_with(|| self.asserted(*g_id))
+                        .holds(flake)
+            })
+            .collect();
         let mut per_graph: HashMap<GraphId, Vec<Flake>> = HashMap::new();
         let mut deduped = 0u64;
         let mut restated: Vec<(Flake, GraphId)> = Vec::new();
         let mut effects = KeptEffects::default();
-        for (flake, g_id) in routed {
-            if flake.op && self.fact_state.is_asserted(g_id, &flake) {
+        for ((flake, g_id), restates) in routed.into_iter().zip(restates) {
+            if restates {
                 restated.push((flake, g_id));
                 continue;
             }
@@ -1384,25 +1433,6 @@ impl Novelty {
         if shacl_touched {
             self.shacl_epoch += 1;
         }
-
-        // Record every kept flake (assert + retract) into the current-state
-        // index. `record` resolves lifecycle order-independently (highest-t
-        // wins, same-t assert wins), so batch order doesn't matter. After the
-        // keep loop, so within-batch dedup decisions saw only prior state.
-        let mut recorded = 0usize;
-        for (&g_id, batch) in &per_graph {
-            for flake in batch {
-                self.fact_state.record(g_id, flake);
-            }
-            recorded += batch.len();
-        }
-        // Clear what the last trim left stale, a few entries per flake
-        // committed (see `clear_up_to`).
-        self.fact_state.sweep(
-            recorded
-                .saturating_mul(FACT_SWEEP_PER_FLAKE)
-                .max(FACT_SWEEP_MIN),
-        );
 
         if deduped > 0 {
             tracing::debug!(
@@ -1540,7 +1570,7 @@ impl Novelty {
             });
 
             // Linear set-semantics dedup walk over the identity-sorted, owned
-            // flakes. Mirrors the per-commit fact_state skip rule exactly:
+            // flakes. Mirrors the per-commit skip rule exactly:
             // retractions always kept; an assertion is dropped iff the prior kept
             // flake for the same identity was also an assertion.
             let mut kept: Vec<Flake> = Vec::with_capacity(combined.len());
@@ -1578,12 +1608,8 @@ impl Novelty {
                 }
             }
 
-            // Maintain the current-state index so later apply_commit calls dedup
-            // against bulk-loaded facts. `kept` is in (s,p,o,dt,m,t,op) order, so
-            // the last record per identity is its highest-t (latest) op.
             for flake in &kept {
                 self.saw_annotations |= fluree_db_core::is_annotation_predicate(&flake.p);
-                self.fact_state.record(g_id, flake);
             }
 
             // Replace the graph with one consolidated segment (chunked only if it
@@ -1624,12 +1650,6 @@ impl Novelty {
     /// after each index rebuild rather than mutated in-place, so this is rarely
     /// the hot path.
     pub fn clear_up_to(&mut self, cutoff_t: i64) {
-        self.clear_up_to_rebuilding(cutoff_t, FACT_REBUILD_MAX);
-    }
-
-    /// [`Self::clear_up_to`], re-recording up to `rebuild_max` surviving
-    /// flakes into the fact state.
-    fn clear_up_to_rebuilding(&mut self, cutoff_t: i64, rebuild_max: usize) {
         // Commits at or before the cutoff have their links in the index now.
         self.trim_link_base(cutoff_t);
         self.trim_by_value(cutoff_t);
@@ -1664,29 +1684,21 @@ impl Novelty {
         self.recompute_totals();
 
         self.graphs.compact();
-        // The current-state index loses the ops the trim dropped. A graph left
-        // with few flakes is rebuilt from them, so a ledger that goes idle
-        // after the publish holds none of the trimmed window. Otherwise moving
-        // its cutoff answers as rebuilding it would, without a pass over the
-        // survivors under the ledger write lock at every index publish;
-        // commits sweep the stale entries out afterwards.
-        let graphs = &self.graphs;
-        let mut budget = rebuild_max;
-        self.fact_state.trim_through(cutoff_t, |g| {
-            let segs = graphs
-                .get(g)
-                .and_then(Option::as_ref)
-                .map_or(&[][..], Vec::as_slice);
-            let survivors: usize = segs.iter().map(|s| s.flakes.len()).sum();
-            if survivors > budget {
-                return None;
-            }
-            budget -= survivors;
-            Some(segs.iter().flat_map(|s| s.flakes.iter()))
-        });
-
         self.epoch += 1;
         self.refresh_content_version();
+    }
+
+    /// What graph `g_id` holds asserted.
+    fn asserted(&self, g_id: GraphId) -> Asserted<'_> {
+        Asserted {
+            segments: self
+                .graphs
+                .get(g_id)
+                .and_then(Option::as_ref)
+                .map_or(&[], Vec::as_slice),
+            subject: None,
+            about: Vec::new(),
+        }
     }
 
     /// Forget every flake `g_ids` hold: a commit dropped those graphs, so
@@ -1706,7 +1718,6 @@ impl Novelty {
             if let Some(slot) = self.graphs.get_mut(g_id) {
                 dropped_any |= slot.take().is_some();
             }
-            self.fact_state.forget_graph(g_id);
         }
         if dropped_any {
             self.recompute_totals();
@@ -2209,108 +2220,57 @@ mod tests {
         )
     }
 
-    /// The fact state after a trim answers as one rebuilt from the surviving
-    /// flakes, before its stale entries are swept and after.
+    /// Whether a fact is asserted is what its latest op says, across commits,
+    /// tier merges, trims, the forms one number takes and languages.
     #[test]
-    fn trimmed_fact_state_answers_as_a_rebuild_from_survivors() {
+    fn a_fact_is_asserted_as_its_latest_op_says() {
+        use std::collections::BTreeMap;
+        let fact = |k: i64, t: i64, op: bool| {
+            let (o, dt, m) = match k % 4 {
+                0 if t % 2 == 0 => (FlakeValue::Double(k as f64), "integer", None),
+                0 => (FlakeValue::Long(k), "integer", None),
+                1 => (FlakeValue::Long(k - 1), "long", None),
+                l => {
+                    let lang = FlakeMeta::with_lang(if l == 2 { "en" } else { "de" });
+                    let text = FlakeValue::String((k / 4).to_string());
+                    (text, "langString", Some(lang))
+                }
+            };
+            let s = Sid::new(1, format!("s{}", k % 7));
+            Flake::new(s, Sid::new(1, "p"), o, Sid::new(2, dt), t, op, m)
+        };
         let mut n = Novelty::new(0);
-        // Identities re-asserted, retracted and re-asserted across commits,
-        // so some end on ops the trim drops and some on ops it keeps.
-        for t in 1..=40i64 {
-            // Early commits write keys 0..60, later ones 30..90: keys below
-            // 30 end on ops the trim at 25 drops.
-            let base = if t <= 25 { 0 } else { 30 };
-            let batch: Vec<Flake> = (0..40i64)
-                .map(|i| {
-                    let k = base + (i * 31 + t * 17) % 60;
-                    make_flake((k % 9) as u16, (k % 5) as u16, k, t, (i + t) % 3 != 0)
-                })
+        let mut ops: BTreeMap<i64, (i64, bool)> = BTreeMap::new();
+        let mut seen = [0, 0];
+        for t in 1..=120i64 {
+            let batch: BTreeMap<i64, bool> = (0..40i64)
+                .map(|i| ((i * i * 31 + t * 17) % 280, (i + t) % 3 != 0))
                 .collect();
-            n.apply_commit(batch, t, &HashMap::new()).unwrap();
+            for (&k, &op) in &batch {
+                // One restated is not written again, and keeps its `t`.
+                if !(op && ops.get(&k).is_some_and(|&(_, held)| held)) {
+                    ops.insert(k, (t, op));
+                }
+            }
+            let flakes = batch.into_iter().map(|(k, op)| fact(k, t, op)).collect();
+            n.apply_commit(flakes, t, &no_graphs()).unwrap();
+            if t % 5 == 0 {
+                n.tier_compact(3);
+            }
+            if t % 40 == 0 {
+                n.clear_up_to(t - 25);
+                ops.retain(|_, (at, _)| *at > t - 25);
+            }
+            let mut held = n.asserted(0);
+            for k in 0..280i64 {
+                let want = ops.get(&k).is_some_and(|&(_, op)| op);
+                assert_eq!(held.holds(&fact(k, 0, true)), want, "fact {k} after {t}");
+                seen[usize::from(want)] += 1;
+            }
         }
-        let universe: Vec<Flake> = (0..90i64)
-            .map(|k| make_flake((k % 9) as u16, (k % 5) as u16, k, 0, true))
-            .collect();
-        let rebuilt = |n: &Novelty| {
-            let mut fs = NoveltyFactState::new();
-            for id in n.slice_for_range(0, IndexType::Spot, None, None, true) {
-                fs.record(0, n.get_flake(id));
-            }
-            fs
-        };
-        let answers = |fs: &NoveltyFactState| -> Vec<bool> {
-            universe.iter().map(|f| fs.is_asserted(0, f)).collect()
-        };
-
-        // No rebuild budget, so the trim moves the cutoff.
-        n.clear_up_to_rebuilding(25, 0);
-        let want = answers(&rebuilt(&n));
-        assert_eq!(answers(&n.fact_state), want, "unswept");
-        assert!(want.iter().any(|&a| a) && want.iter().any(|&a| !a));
-        let stale_asserted = universe[..30]
-            .iter()
-            .filter(|f| {
-                n.fact_state
-                    .graphs
-                    .get(&0)
-                    .unwrap()
-                    .get(&fact_state_key(f))
-                    .is_some_and(|&(_, op)| op)
-            })
-            .count();
-        assert!(
-            stale_asserted > 0,
-            "the trim leaves stale asserted entries to ignore"
-        );
-        n.fact_state.sweep(usize::MAX);
-        assert_eq!(answers(&n.fact_state), want, "swept");
-        n.apply_commit(vec![make_flake(1, 1, 1, 41, true)], 41, &HashMap::new())
-            .unwrap();
-        assert_eq!(
-            answers(&n.fact_state),
-            answers(&rebuilt(&n)),
-            "after a later commit"
-        );
-
-        // Trimming everything leaves no map to hold the indexed facts.
-        n.clear_up_to(41);
-        assert!(n.is_empty());
-        assert!(n.fact_state.graphs.is_empty());
-        assert!(answers(&n.fact_state).iter().all(|&a| !a));
-    }
-
-    /// A trim that leaves few flakes rebuilds the fact state from them, so a
-    /// ledger that goes idle after an index publish holds none of the trimmed
-    /// window; past the rebuild budget the window stays until commits sweep it.
-    #[test]
-    fn a_trim_leaving_few_survivors_rebuilds_the_fact_state() {
-        let window = || {
-            let mut n = Novelty::new(0);
-            for t in 1..=20i64 {
-                let batch: Vec<Flake> = (0..200i64)
-                    .map(|i| make_flake((i % 9) as u16, (i % 5) as u16, t * 1000 + i, t, true))
-                    .collect();
-                n.apply_commit(batch, t, &HashMap::new()).unwrap();
-            }
-            n.apply_commit(vec![make_flake(1, 1, 1, 21, true)], 21, &HashMap::new())
-                .unwrap();
-            n
-        };
-        let entries = |n: &Novelty| n.fact_state.graphs.get(&0).map_or(0, imbl::OrdMap::len);
-        let survivor = make_flake(1, 1, 1, 0, true);
-        let trimmed = make_flake(0, 0, 1000, 0, true);
-
-        let mut rebuilt = window();
-        rebuilt.clear_up_to(20);
-        assert_eq!(entries(&rebuilt), 1, "only the survivor's identity");
-        assert!(rebuilt.fact_state.is_asserted(0, &survivor));
-        assert!(!rebuilt.fact_state.is_asserted(0, &trimmed));
-
-        let mut cut = window();
-        cut.clear_up_to_rebuilding(20, 0);
-        assert_eq!(entries(&cut), 4001, "the trimmed window, unswept");
-        assert!(cut.fact_state.is_asserted(0, &survivor));
-        assert!(!cut.fact_state.is_asserted(0, &trimmed));
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+        n.clear_up_to(120);
+        assert!(!n.asserted(0).holds(&fact(4, 0, true)));
     }
 
     /// Merging sorted segments gives every order the flake sequence a fresh
@@ -2833,7 +2793,7 @@ mod tests {
     /// arbitrary `first`: the seek has to be correct on its own terms, not on
     /// its callers'.
     ///
-    /// Deliberately one commit, so `fact_state`'s dedup (updated only *after*
+    /// Deliberately one commit, so the dedup (which sees an op only *after*
     /// the accept loop) never sees either flake. That keeps this assertion
     /// independent of the `FactKey` / `same_identity` route the other #1711
     /// regression tests exercise — it fails for a different reason than they do.
@@ -3381,7 +3341,7 @@ mod tests {
     /// Tiered compaction must not disturb the dedup oracle: re-asserting an
     /// already-current fact afterwards is still skipped.
     #[test]
-    fn compaction_preserves_dedup_fact_state() {
+    fn compaction_preserves_dedup() {
         let mut n = Novelty::new(0);
         let rg = no_graphs();
         for i in 0..10u16 {
@@ -3467,8 +3427,8 @@ mod tests {
         assert_eq!(n.config_write_t, 8, "bulk config load advances marker");
     }
 
-    /// A same-`t` assert+retract of one identity holds the assertion in
-    /// `fact_state` (`fluree_db_core::same_t`), as overlay lifecycle resolution
+    /// A same-`t` assert+retract of one identity holds the assertion
+    /// (`fluree_db_core::same_t`), as overlay lifecycle resolution
     /// and every index build do. `bulk_apply_commits` (cold load) replays raw
     /// persisted flakes, and commits written before the staging fix hold such
     /// pairs, so the state must not depend on staging having cancelled them: a
@@ -3485,7 +3445,7 @@ mod tests {
         ];
         n.bulk_apply_commits(vec![(commit, 1)], &rg).unwrap();
         let before = n.len();
-        assert!(n.fact_state.is_asserted(0, &make_flake(7, 1, 1, 1, true)));
+        assert!(n.asserted(0).holds(&make_flake(7, 1, 1, 1, true)));
 
         // The pair left the fact asserted, so a re-assert is a no-op.
         n.apply_commit(vec![make_flake(7, 1, 1, 2, true)], 2, &rg)
@@ -3521,8 +3481,8 @@ mod tests {
         assert_eq!(per_commit.len(), 3, "assert@1, retract@2, assert@2");
         assert_eq!(bulk.len(), per_commit.len());
         let probe = make_flake(7, 1, 1, 9, true);
-        assert!(per_commit.fact_state.is_asserted(0, &probe));
-        assert!(bulk.fact_state.is_asserted(0, &probe));
+        assert!(per_commit.asserted(0).holds(&probe));
+        assert!(bulk.asserted(0).holds(&probe));
 
         // A plain re-assert with no retraction in its commit is still deduped.
         per_commit

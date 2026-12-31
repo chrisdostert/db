@@ -107,7 +107,6 @@ impl Novelty {
             }
             self.check_segment_capacity(g_id)?;
             for flake in &batch {
-                self.fact_state.record(g_id, flake);
                 self.note_list_meta(flake);
                 if is_attachment_slot(&flake.p) {
                     reifiers.insert((g_id, flake.s.clone()));
@@ -123,9 +122,6 @@ impl Novelty {
         }
         for (g_id, batch) in per_graph {
             self.check_segment_capacity(g_id)?;
-            for flake in &batch {
-                self.fact_state.record(g_id, flake);
-            }
             self.push_segment(g_id, Segment::build(batch, false));
         }
         if added {

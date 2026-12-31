@@ -104,9 +104,6 @@ impl Novelty {
         }
         for (g_id, batch) in per_graph {
             self.check_segment_capacity(g_id)?;
-            for flake in &batch {
-                self.fact_state.record(g_id, flake);
-            }
             self.push_segment(g_id, Segment::build(batch, false));
         }
         self.epoch += 1;

@@ -8,7 +8,7 @@
 //! commit records no order between the two ops, so the rule has to be fixed
 //! somewhere, and it has to be one rule: every lane that resolves a fact's
 //! ops (the full rebuild, the incremental merge, the query overlay, novelty's
-//! fact state, the stats fold, the annotation arena) must agree, or an
+//! set semantics, the stats fold, the annotation arena) must agree, or an
 //! answer changes with the path that served it.
 //!
 //! **The assertion holds.** Every pair written by a restating write meant to

@@ -1171,7 +1171,7 @@ impl<'a> NoveltyDeltaResolver<'a> {
     /// their sum over an identity is exactly `final_present − base_present`
     /// however many flakes the window holds.
     ///
-    /// Resolution is the same rule [`crate::Novelty`]'s `fact_state::record`
+    /// Resolution is the same rule [`crate::Novelty`]
     /// applies ([`fluree_db_core::same_t::supersedes`]: the highest `t` wins,
     /// and at equal `t` the assert holds), so the fold cannot disagree with
     /// what a read would see, whatever order a run's flakes arrive in. It
@@ -2592,7 +2592,7 @@ mod tests {
     // -- Non-alternating runs (adversarial review of #1699) ----------------
     //
     // Novelty's set semantics are ONE-SIDED: `Novelty::apply_commit`'s gate is
-    // `if flake.op && self.fact_state.is_asserted(..)`, which short-circuits so
+    // `flake.op && asserted.holds(flake)`, which short-circuits so
     // a retraction is never examined and never dropped. Kept flakes therefore
     // do NOT strictly alternate, and the resolver may not assume they do.
 
@@ -2645,7 +2645,7 @@ mod tests {
         // the fact present (the assert holds); the second pair's assert is
         // kept because its own commit retracts it, so both of its ops land.
         // The walk sees (retract@1, assert@1, retract@2, assert@2). Resolving
-        // presence the way `fact_state::record` does charges each flake its
+        // presence by the latest op charges each flake its
         // change in presence, and the fact ends present.
         let (deltas, _) = deltas_over(
             Vec::new(),

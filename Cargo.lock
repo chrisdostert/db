@@ -3990,7 +3990,6 @@ dependencies = [
  "fluree-db-credential",
  "fluree-vocab",
  "futures",
- "imbl",
  "rayon",
  "rustc-hash",
  "serde_json",
