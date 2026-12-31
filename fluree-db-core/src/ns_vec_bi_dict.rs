@@ -19,7 +19,7 @@ use std::sync::Arc;
 use imbl::Vector;
 
 use crate::subject_id::SubjectId;
-use crate::vec_bi_dict::{note_seen, SharedMap};
+use crate::vec_bi_dict::{begins_with, note_seen, SharedMap};
 
 /// Does not match `namespaces::OVERFLOW` (0xFFFE); see the module doc.
 const NS_OVERFLOW: u16 = 0xFFFF;
@@ -366,6 +366,17 @@ impl NsVecBiDict {
             .iter()
             .map(|(s, _)| (NS_OVERFLOW, &**s));
         per_ns.chain(overflow)
+    }
+
+    /// Whether every entry of `earlier` is here under the same id.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        let none = Vector::new();
+        self.local_base == earlier.local_base
+            && self.watermarks == earlier.watermarks
+            && self.overflow_watermark == earlier.overflow_watermark
+            && begins_with(&self.overflow_entries, &earlier.overflow_entries)
+            && (earlier.entries.iter().enumerate())
+                .all(|(ns, had)| begins_with(self.entries.get(ns).unwrap_or(&none), had))
     }
 
     pub fn len(&self) -> usize {

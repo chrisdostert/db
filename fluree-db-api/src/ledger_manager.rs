@@ -885,9 +885,14 @@ impl LedgerHandle {
             ledger_id = %self.id(),
             index_t = tracing::field::Empty,
         );
-        self.apply_index_v2_inner(index_id, index_seq, cs, leaflet_cache, planned_on)
-            .instrument(span)
-            .await
+        async {
+            let (open, store) = self
+                .open_index(index_id, index_seq, cs, leaflet_cache, planned_on)
+                .await?;
+            self.install_index(open, Arc::new(store), None).await
+        }
+        .instrument(span)
+        .await
     }
 
     /// The line the cached state is on, for an index install planned now.
@@ -895,15 +900,16 @@ impl LedgerHandle {
         Line(self.inner.line.load(Ordering::Acquire))
     }
 
-    async fn apply_index_v2_inner(
+    /// Read the root `index_id` and open its index, beside the one the ledger
+    /// is read from.
+    async fn open_index(
         &self,
         index_id: &ContentId,
         index_seq: u64,
         cs: Arc<dyn ContentStore>,
         leaflet_cache: Option<Arc<LeafletCache>>,
         planned_on: Line,
-    ) -> Result<bool> {
-        use tracing::Instrument as _;
+    ) -> Result<(OpenIndex, BinaryIndexStore)> {
         // A build in this process hands over the root it wrote and the
         // objects the load reads, so nothing is read back.
         let root_started = Instant::now();
@@ -933,7 +939,7 @@ impl LedgerHandle {
         // all of its artifacts with it, and the load carries those over by
         // content id instead of reopening them.
         let prev_store = crate::ledger_view::index_store_of(&self.inner.state.read());
-        let mut store = BinaryIndexStore::load_from_root_v6_reusing(
+        let store = BinaryIndexStore::load_from_root_v6_reusing(
             Arc::clone(&cs),
             &root,
             leaflet_cache,
@@ -992,6 +998,40 @@ impl LedgerHandle {
             read_drops.extend(dropped.iter().copied());
             db.read_class_tables(&dropped).await;
         }
+        let open = OpenIndex {
+            index_id: index_id.clone(),
+            index_seq,
+            planned_on,
+            db,
+            read_drops,
+            handed_off,
+            root_us,
+            load_us: load_started.elapsed().as_micros() as u64,
+        };
+        Ok((open, store))
+    }
+
+    /// Make `open`, whose files `store` is, the index the ledger is read from.
+    /// `shown`: the ledger as it was already read through that store
+    /// ([`NextIndex`]). What [`Self::apply_index_v2`] returns.
+    async fn install_index(
+        &self,
+        open: OpenIndex,
+        store: Arc<BinaryIndexStore>,
+        shown: Option<&LedgerState>,
+    ) -> Result<bool> {
+        use tracing::Instrument as _;
+        let OpenIndex {
+            index_id,
+            index_seq,
+            planned_on,
+            db,
+            mut read_drops,
+            handed_off,
+            root_us,
+            load_us,
+        } = open;
+        let index_t = db.t;
 
         // Become the writer: apply the snapshot (trims novelty, rebuilds
         // dict_novelty), then wire up range_provider with the correct
@@ -1003,7 +1043,6 @@ impl LedgerHandle {
         // `index_install_lock` is the work itself — the two novelty walks
         // inside (apply_loaded_db, reseed_runtime_small_dicts) scale with
         // accumulated novelty.
-        let load_us = load_started.elapsed().as_micros() as u64;
         let wait_started = Instant::now();
         let mut writer = loop {
             let guard = self
@@ -1039,66 +1078,13 @@ impl LedgerHandle {
             return Ok(false);
         }
         let install = async move {
-            let mut state = writer.clone_state();
+            let state = writer.clone_state();
             let novelty_flakes_before = state.novelty.len();
-
-            // apply_loaded_db: validates, trims novelty, retires the
-            // dictionary entries the indexed commits introduced.
-            let phase = Instant::now();
-            let installed = state
-                .apply_loaded_db(db, Some(index_id), index_seq)
-                .map_err(|e| ApiError::internal(format!("apply_loaded_db failed: {e}")))?;
-            if !installed {
+            let reading = read_through(state, db, &index_id, index_seq, store, shown).await?;
+            let Some(state) = reading else {
                 // Already installed, or the root the installed one replaced.
                 return Ok(false);
-            }
-            let apply_us = phase.elapsed().as_micros() as u64;
-            let phase = Instant::now();
-            forget_dropped_class_union(&mut state.snapshot, index_t);
-
-            // Sync namespace codes between store and snapshot (bimap validation).
-            crate::ns_helpers::sync_store_and_snapshot_ns(
-                &mut store,
-                Arc::make_mut(&mut state.snapshot),
-            )?;
-
-            let sync_ns_us = phase.elapsed().as_micros() as u64;
-            let phase = Instant::now();
-            let arc_store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
-                store,
-                &state.snapshot.graph_registry,
-            ));
-            let links = install_link_base(&mut state, &arc_store)?;
-            if !links.is_empty() {
-                fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
-                    Arc::make_mut(&mut state.dict_novelty),
-                    Some(&arc_store),
-                    links.iter(),
-                )
-                .map_err(|e| ApiError::internal(format!("populate_dict_novelty_safe: {e}")))?;
-            }
-            crate::runtime_dicts::reseed_runtime_small_dicts_from_previous(&mut state, &arc_store);
-            let reseed_us = phase.elapsed().as_micros() as u64;
-
-            // Build range_provider with the real dict_novelty (rebuilt by apply_loaded_db)
-            let provider = BinaryRangeProvider::new(
-                Arc::clone(&arc_store),
-                Arc::clone(&state.dict_novelty),
-                Arc::clone(&state.runtime_small_dicts),
-                state.snapshot.shared_namespaces(),
-            );
-            let snap = Arc::make_mut(&mut state.snapshot);
-            snap.range_provider = Some(Arc::new(provider));
-
-            #[cfg(any(target_arch = "wasm32", feature = "residency"))]
-            prefetch_novelty_translation(&arc_store, &state.dict_novelty).await;
-
-            let te_store: Arc<dyn std::any::Any + Send + Sync> = arc_store.clone();
-            state.binary_store = Some(TypeErasedStore(te_store));
-            // An index that keeps big integers' subtypes, replacing an earlier
-            // release's, changes what the commits staged by value still in
-            // novelty retract.
-            fluree_db_transact::resolve_by_value_retractions(&mut state).await?;
+            };
             // Freeing the flakes the trim dropped, often most of novelty, is
             // the costliest part of an install when no reader holds them.
             let trimmed = Arc::clone(&writer.state().novelty);
@@ -1111,9 +1097,6 @@ impl LedgerHandle {
                 novelty_flakes_before,
                 novelty_flakes_after = state.novelty.len(),
                 dict_entries = state.dict_novelty.subjects.len() + state.dict_novelty.strings.len(),
-                apply_us,
-                sync_ns_us,
-                reseed_us,
                 handed_off,
                 root_us,
                 load_us,
@@ -1126,6 +1109,136 @@ impl LedgerHandle {
         install
             .instrument(tracing::debug_span!("index_install_lock"))
             .await
+    }
+}
+
+/// An index root opened for a ledger, not yet the one it is read from.
+struct OpenIndex {
+    index_id: ContentId,
+    index_seq: u64,
+    planned_on: Line,
+    db: LedgerSnapshot,
+    /// The graphs dropped since whose class tables `db` has read.
+    read_drops: std::collections::HashSet<fluree_db_core::GraphId>,
+    handed_off: bool,
+    root_us: u64,
+    load_us: u64,
+}
+
+/// `state` once it is read through the index `index_id`: `db` its snapshot,
+/// `store` its files. `None` when it is already, or through one that replaced
+/// it. `shown` is an earlier state read through the same `store`.
+async fn read_through(
+    mut state: LedgerState,
+    db: LedgerSnapshot,
+    index_id: &ContentId,
+    index_seq: u64,
+    mut store: Arc<BinaryIndexStore>,
+    shown: Option<&LedgerState>,
+) -> Result<Option<LedgerState>> {
+    let index_t = db.t;
+    let started = Instant::now();
+    // apply_loaded_db: validates, trims novelty, retires the dictionary
+    // entries the indexed commits introduced.
+    let installed = state
+        .apply_loaded_db(db, Some(index_id), index_seq)
+        .map_err(|e| ApiError::internal(format!("apply_loaded_db failed: {e}")))?;
+    if !installed {
+        return Ok(None);
+    }
+    forget_dropped_class_union(&mut state.snapshot, index_t);
+    let apply_us = started.elapsed().as_micros() as u64;
+
+    // Sync namespace codes between store and snapshot (bimap validation). A
+    // store already read through keeps its table: the provider falls back to
+    // the snapshot's for a namespace registered since, as after any commit.
+    if let Some(store) = Arc::get_mut(&mut store) {
+        crate::ns_helpers::sync_store_and_snapshot_ns(store, Arc::make_mut(&mut state.snapshot))?;
+    }
+    let mut store =
+        fluree_db_transact::store_without_dropped_graphs(store, &state.snapshot.graph_registry);
+    let links = install_link_base(&mut state, &store)?;
+    if !links.is_empty() {
+        fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+            Arc::make_mut(&mut state.dict_novelty),
+            Some(&store),
+            links.iter(),
+        )
+        .map_err(|e| ApiError::internal(format!("populate_dict_novelty_safe: {e}")))?;
+    }
+    crate::runtime_dicts::reseed_runtime_small_dicts_from_previous(&mut state, &store);
+    // What was read of novelty through the store is kept by the store's
+    // identity, in the ids the state then gave novelty's terms. Commits since
+    // only add ids. Where the ids are others (a dictionary rebuilt, links
+    // derived here and so numbered last), so must the identity be.
+    let same_ids = |shown: &LedgerState| {
+        state.dict_novelty.extends(&shown.dict_novelty)
+            && state
+                .runtime_small_dicts
+                .extends(&shown.runtime_small_dicts)
+    };
+    if shown.is_some_and(|shown| !same_ids(shown)) {
+        store = Arc::new(store.without_graphs(&[]));
+    }
+    let reseed_us = started.elapsed().as_micros() as u64 - apply_us;
+
+    // Build range_provider with the real dict_novelty (rebuilt by apply_loaded_db)
+    let provider = BinaryRangeProvider::new(
+        Arc::clone(&store),
+        Arc::clone(&state.dict_novelty),
+        Arc::clone(&state.runtime_small_dicts),
+        state.snapshot.shared_namespaces(),
+    );
+    Arc::make_mut(&mut state.snapshot).range_provider = Some(Arc::new(provider));
+
+    #[cfg(any(target_arch = "wasm32", feature = "residency"))]
+    prefetch_novelty_translation(&store, &state.dict_novelty).await;
+
+    state.binary_store = Some(TypeErasedStore(store));
+    // An index that keeps big integers' subtypes, replacing an earlier
+    // release's, changes what the commits staged by value still in
+    // novelty retract.
+    fluree_db_transact::resolve_by_value_retractions(&mut state).await?;
+    tracing::debug!(
+        target: "fluree::write_path",
+        ledger = %state.ledger_id(),
+        index_t,
+        apply_us,
+        reseed_us,
+        "read through an index"
+    );
+    Ok(Some(state))
+}
+
+/// The index published for a ledger, open beside the one it is read from
+/// ([`crate::Fluree::next_index`]). What is read of it here (its files, the
+/// words of novelty, a query's answers) is held when it is installed, so
+/// nobody's read after the switch waits for what this one replaced.
+pub struct NextIndex {
+    handle: LedgerHandle,
+    open: OpenIndex,
+    store: Arc<BinaryIndexStore>,
+    shown: LedgerState,
+}
+
+impl NextIndex {
+    /// The ledger read through it, at the commit it was opened at.
+    pub(crate) fn state(&self) -> &LedgerState {
+        &self.shown
+    }
+
+    /// Read the ledger from it from here on, with every commit made
+    /// meanwhile. Whether it was installed: not when a newer one was, or a
+    /// reload replaced the ledger's state.
+    pub async fn install(self) -> Result<bool> {
+        let Self {
+            handle,
+            open,
+            store,
+            shown,
+        } = self;
+        let _in_flight = handle.inner.catch_up.lock().await;
+        handle.install_index(open, store, Some(&shown)).await
     }
 }
 
@@ -1388,6 +1501,12 @@ pub struct LedgerManagerConfig {
     /// failure before a request loads it again (default: 5 s). Zero loads
     /// again on the next request.
     pub store_load_retry: Duration,
+    /// Whether an index published for a cached ledger waits for its embedder
+    /// to install it ([`crate::Fluree::next_index`]), once it has read ahead
+    /// what its queries will of it. Off by default: each is installed as it is
+    /// noticed, and the queries after read it from storage. Commits are
+    /// applied as they are noticed either way.
+    pub prepares_indexes: bool,
 }
 
 impl std::fmt::Debug for LedgerManagerConfig {
@@ -1398,6 +1517,7 @@ impl std::fmt::Debug for LedgerManagerConfig {
             .field("cache_dir", &self.cache_dir)
             .field("has_leaflet_cache", &self.leaflet_cache.is_some())
             .field("store_load_retry", &self.store_load_retry)
+            .field("prepares_indexes", &self.prepares_indexes)
             .finish()
     }
 }
@@ -1410,6 +1530,7 @@ impl Default for LedgerManagerConfig {
             cache_dir: default_cache_dir(),
             leaflet_cache: None,
             store_load_retry: Duration::from_secs(5),
+            prepares_indexes: false,
         }
     }
 }
@@ -1674,10 +1795,10 @@ async fn attach_binary_store_only(
     // Sync namespace codes between store and snapshot (bimap validation).
     crate::ns_helpers::sync_store_and_snapshot_ns(&mut store, Arc::make_mut(&mut state.snapshot))?;
 
-    let arc_store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
-        store,
+    let arc_store = fluree_db_transact::store_without_dropped_graphs(
+        Arc::new(store),
         &state.snapshot.graph_registry,
-    ));
+    );
     install_link_base(state, &arc_store)?;
 
     // Re-populate DictNovelty from already-loaded novelty flakes, but *only* for
@@ -3090,6 +3211,26 @@ pub enum UpdatePlan {
 }
 
 impl UpdatePlan {
+    /// The plan less the index it installs, which someone prepares
+    /// ([`LedgerManagerConfig::prepares_indexes`]).
+    fn commits_only(self) -> Self {
+        match self {
+            UpdatePlan::IndexOnly { .. } => UpdatePlan::Noop,
+            UpdatePlan::CommitCatchUp {
+                commit_head_id,
+                commit_t,
+                gap,
+                index_update: _,
+            } => UpdatePlan::CommitCatchUp {
+                commit_head_id,
+                commit_t,
+                gap,
+                index_update: None,
+            },
+            plan => plan,
+        }
+    }
+
     /// Plan the update action based on local state vs nameservice record
     ///
     /// This mirrors the legacy `plan-ns-update` logic:
@@ -3430,6 +3571,11 @@ impl LedgerManager {
                 UpdatePlan::Reload
             } else {
                 UpdatePlan::plan(local_t, &local_index, &record)
+            };
+            let plan = if self.config.prepares_indexes {
+                plan.commits_only()
+            } else {
+                plan
             };
             tracing::debug!(
                 alias = %input.ledger_id,
@@ -3854,6 +4000,60 @@ impl LedgerManager {
             Some(planned_on),
         )
         .await
+    }
+
+    /// The index the nameservice names for the cached `ledger_id`, open and
+    /// read through beside the installed one, once the ledger holds every
+    /// commit the record does. `None` when it is installed, or the ledger is
+    /// not cached.
+    pub(crate) async fn next_index(&self, ledger_id: &LedgerId) -> Result<Option<NextIndex>> {
+        self.join_load(ledger_id).await?;
+        let planned_on = self.line_of(ledger_id).await;
+        let Some(record) = self.current_record(ledger_id).await? else {
+            return Ok(None);
+        };
+        let ledger = NsNotify {
+            ledger_id: ledger_id.clone(),
+            record: Some(record.clone()),
+        };
+        self.notify_planned(ledger, Some(planned_on)).await?;
+        let Some(handle) = self.get_loaded_handle(ledger_id).await else {
+            return Ok(None);
+        };
+        let state = handle.inner.state.read().clone();
+        let Some(index_id) = record.index_head_id.as_ref().filter(|id| {
+            record.index_t <= state.t()
+                && (state.installed_index()).is_replaced_by(
+                    record.index_t,
+                    Some(id),
+                    record.index_seq,
+                )
+        }) else {
+            return Ok(None);
+        };
+        let cs = fluree_db_nameservice::branched_content_store_for_record(
+            &self.backend,
+            self.nameservice_mode.reader(),
+            &record,
+        )
+        .await?;
+        let leaflets = self.config.leaflet_cache.clone();
+        let (open, store) = handle
+            .open_index(index_id, record.index_seq, cs, leaflets, planned_on)
+            .await?;
+        // Commits since the root was read are in it too.
+        let state = handle.inner.state.read().clone();
+        let (db, store) = (open.db.clone(), Arc::new(store));
+        let shown = read_through(state, db, index_id, record.index_seq, store, None).await?;
+        Ok(shown.and_then(|shown| {
+            let store = crate::ledger_view::index_store_of(&shown)?;
+            Some(NextIndex {
+                handle,
+                open,
+                store,
+                shown,
+            })
+        }))
     }
 
     async fn current_record(&self, ledger_id: &LedgerId) -> Result<Option<NsRecord>> {

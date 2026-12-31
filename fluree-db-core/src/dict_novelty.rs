@@ -217,6 +217,18 @@ impl DictNovelty {
         [self.subjects.len(), self.strings.len(), self.terms.len()]
     }
 
+    /// Whether every entry of `earlier` is here under the same id: what was
+    /// read in its ids can be read on in these. Never of a layer.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        let terms = (&self.terms.entries, &earlier.terms.entries);
+        self.parent().is_none()
+            && earlier.parent().is_none()
+            && self.subjects.inner.extends(&earlier.subjects.inner)
+            && self.strings.inner.extends(&earlier.strings.inner)
+            && terms.1.len() <= terms.0.len()
+            && terms.1.iter().zip(terms.0).all(|(a, b)| a.term == b.term)
+    }
+
     /// The dictionary this one is layered over, if any.
     pub fn parent(&self) -> Option<&Arc<DictNovelty>> {
         self.subjects.parent.as_ref()
@@ -1125,6 +1137,40 @@ mod tests {
             layer.retire_seen_through(5, &[0, 9], 7).is_none(),
             "a layer never retires"
         );
+    }
+
+    /// A dictionary goes on in the ids of an earlier one when it holds each of
+    /// its entries where that one did, and only then.
+    #[test]
+    fn extends_what_it_holds_under_the_same_ids() {
+        let with = |entries: &[&str], subject_wm: u64| {
+            let mut d = DictNovelty::with_watermarks(vec![0, subject_wm], 2);
+            for (i, e) in entries.iter().enumerate() {
+                d.subjects.assign_or_lookup_at(1, e, i as i64);
+                d.subjects.assign_or_lookup_at(NS_OVERFLOW, e, i as i64);
+                d.strings.assign_or_lookup_at(e, i as i64);
+            }
+            d
+        };
+        let two = with(&["a", "b"], 3);
+        assert!(two.extends(&two) && two.extends(&with(&[], 3)));
+        assert!(with(&["a", "b", "c"], 3).extends(&two));
+        assert!(!two.extends(&with(&["a", "b", "c"], 3)), "holds less");
+        assert!(!with(&["b", "a", "c"], 3).extends(&two), "in another order");
+        assert!(!with(&["a", "b"], 4).extends(&two), "over another index");
+        assert!(!DictNovelty::layered_over(Arc::new(two.clone())).extends(&two));
+
+        // An index publish keeps the order of what it leaves, so one made of
+        // a later state goes on from one made of an earlier.
+        let (mut early, mut late) = (with(&["a", "b", "c"], 3), with(&["a", "b", "c", "d"], 3));
+        early.retire_seen_through(0, &[0, 9], 7);
+        late.retire_seen_through(0, &[0, 9], 7);
+        assert_eq!(early.strings.find_string("b"), Some(8));
+        assert!(late.extends(&early) && !early.extends(&late));
+
+        let mut linked = two.clone();
+        linked.terms.assign_or_lookup_at(&Arc::new(term("a", 1)), 1);
+        assert!(linked.extends(&two) && !two.extends(&linked));
     }
 
     fn term(s: &str, o: i64) -> TripleTermValue {

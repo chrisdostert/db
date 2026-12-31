@@ -238,8 +238,8 @@ pub use ledger_info::{
 pub use ledger_manager::GuardedStagedCommit;
 pub use ledger_manager::{
     FreshnessCheck, FreshnessSource, LedgerHandle, LedgerManager, LedgerManagerConfig,
-    LedgerWriteGuard, NotifyResult, NsNotify, RefreshOpts, RefreshResult, RemoteWatermark,
-    UpdatePlan, WritePathStats,
+    LedgerWriteGuard, NextIndex, NotifyResult, NsNotify, RefreshOpts, RefreshResult,
+    RemoteWatermark, UpdatePlan, WritePathStats,
 };
 pub use ledger_view::{CommitRef, GraphNames, LedgerView, COMMIT_PREFIX_MIN_LEN};
 pub use merge::{MergeReport, StagedMerge};
@@ -6104,6 +6104,24 @@ impl Fluree {
         }
 
         Ok(Some(RefreshResult { t, action }))
+    }
+
+    /// The index published for the cached `ledger_id` and not installed yet,
+    /// open beside the one it is read from, with the ledger as it is read
+    /// through it: what an embedder that prepares its indexes
+    /// ([`LedgerManagerConfig::prepares_indexes`]) reads ahead, then installs
+    /// ([`NextIndex::install`]). The ledger is caught up with its commits
+    /// first. `None` when the newest index is installed, or nothing is cached.
+    pub async fn next_index(&self, ledger_id: &str) -> Result<Option<(NextIndex, GraphDb)>> {
+        let Some(mgr) = &self.ledger_manager else {
+            return Ok(None);
+        };
+        let Some(next) = mgr.next_index(&LedgerId::parse(ledger_id)?).await? else {
+            return Ok(None);
+        };
+        let view = GraphDb::from_ledger_state(next.state());
+        let view = self.resolve_and_attach_config(view).await?;
+        Ok(Some((next, view)))
     }
 
     /// Spawn the ledger manager maintenance task (idle eviction)

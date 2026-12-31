@@ -545,10 +545,10 @@ impl Fluree {
                     )
                     .await;
                     // What the root still holds of a graph dropped after it.
-                    let store = Arc::new(fluree_db_transact::store_without_dropped_graphs(
-                        store,
+                    let store = fluree_db_transact::store_without_dropped_graphs(
+                        Arc::new(store),
                         &view.snapshot.graph_registry,
-                    ));
+                    );
                     if view.snapshot.has_annotations {
                         if let Some(novelty) = view.novelty.as_mut() {
                             let base = fluree_db_novelty::LinkBase::new(

@@ -88,6 +88,12 @@ impl RuntimeSmallDicts {
         self.datatypes.sid_for_id(id.as_u16() as usize)
     }
 
+    /// Whether every predicate and datatype of `earlier` is here under the
+    /// same id.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        self.predicates.extends(&earlier.predicates) && self.datatypes.extends(&earlier.datatypes)
+    }
+
     pub fn predicate_count(&self) -> u32 {
         self.predicates.len() as u32
     }
@@ -164,6 +170,10 @@ impl<Id> RuntimeSidDict<Id> {
 
     fn sid_for_id(&self, id: usize) -> Option<&Sid> {
         self.by_id.get(id)
+    }
+
+    fn extends(&self, earlier: &Self) -> bool {
+        earlier.len() <= self.len() && earlier.by_id.iter().zip(&self.by_id).all(|(a, b)| a == b)
     }
 
     fn len(&self) -> usize {

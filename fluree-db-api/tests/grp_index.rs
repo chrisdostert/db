@@ -43,6 +43,8 @@ mod it_ledger_info_reindex_size;
 mod it_map_order;
 #[path = "it_memory_storage_reads.rs"]
 mod it_memory_storage_reads;
+#[path = "it_next_index.rs"]
+mod it_next_index;
 #[path = "it_notify_incremental.rs"]
 mod it_notify_incremental;
 #[path = "it_novel_words_reads.rs"]

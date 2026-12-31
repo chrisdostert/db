@@ -159,14 +159,14 @@ pub fn graphs_to_hide(
 /// `store` less the graphs [`graphs_to_hide`] names, for a store about to be
 /// attached to a ledger whose registry is `registry`.
 pub fn store_without_dropped_graphs(
-    store: BinaryIndexStore,
+    store: Arc<BinaryIndexStore>,
     registry: &fluree_db_core::GraphRegistry,
-) -> BinaryIndexStore {
+) -> Arc<BinaryIndexStore> {
     let hidden = graphs_to_hide(&store, registry);
     if hidden.is_empty() {
         store
     } else {
-        store.without_graphs(&hidden)
+        Arc::new(store.without_graphs(&hidden))
     }
 }
 

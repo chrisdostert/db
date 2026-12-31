@@ -221,6 +221,11 @@ impl<Id: DictId> VecBiDict<Id> {
         self.next_id
     }
 
+    /// Whether every entry of `earlier` is here under the same id.
+    pub fn extends(&self, earlier: &Self) -> bool {
+        self.base_id == earlier.base_id && begins_with(&self.entries, &earlier.entries)
+    }
+
     /// Number of entries.
     #[inline]
     pub fn len(&self) -> usize {
@@ -241,6 +246,14 @@ impl<Id: DictId> VecBiDict<Id> {
             .enumerate()
             .map(move |(i, (s, _))| (Id::from_usize(base + i), &**s))
     }
+}
+
+/// Whether `entries` are `earlier`'s and then others.
+pub(crate) fn begins_with(
+    entries: &Vector<(Arc<str>, i64)>,
+    earlier: &Vector<(Arc<str>, i64)>,
+) -> bool {
+    earlier.len() <= entries.len() && earlier.iter().zip(entries).all(|(a, b)| a.0 == b.0)
 }
 
 /// Keep the earliest `t` the entry at `index` has been seen at. Written only
