@@ -50,8 +50,11 @@ fn sane_limit(v: u64) -> Option<u64> {
 }
 
 /// The memory this process may hold: its container's limit, or the machine's
-/// (Linux). `None` where neither can be read.
+/// (Linux, macOS). `None` where neither can be read.
 pub fn memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return machine_bytes();
+    #[cfg(not(target_os = "macos"))]
     cgroup_memory_limit_bytes().or_else(|| {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
         Some(kib_of(&meminfo, "MemTotal:")? << 10)
@@ -59,8 +62,48 @@ pub fn memory_limit_bytes() -> Option<u64> {
 }
 
 /// The memory this process holds that the system cannot take back (anonymous
-/// memory: file pages go when there is need). `None` off Linux.
+/// memory: file pages go when there is need). `None` off Linux and macOS.
 pub fn held_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    return footprint_bytes();
+    #[cfg(not(target_os = "macos"))]
+    held_by_status()
+}
+
+/// The machine's memory.
+#[cfg(target_os = "macos")]
+fn machine_bytes() -> Option<u64> {
+    let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>());
+    // SAFETY: the name ends in a zero, and `size` says what `bytes` takes.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut bytes).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (failed == 0).then_some(bytes)
+}
+
+/// What macOS counts against this process: its anonymous memory.
+#[cfg(target_os = "macos")]
+fn footprint_bytes() -> Option<usize> {
+    let mut used = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: the flavor names the struct whose room is given, plain numbers.
+    let used = unsafe {
+        let pid = libc::getpid();
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, used.as_mut_ptr().cast()) != 0 {
+            return None;
+        }
+        used.assume_init()
+    };
+    usize::try_from(used.ri_phys_footprint).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn held_by_status() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     usize::try_from(kib_of(&status, "RssAnon:")? << 10).ok()
 }
@@ -103,7 +146,7 @@ mod tests {
         let status = "Name:\tx\nRssAnon:\t  123 kB\nRssFile:\t 9 kB\n";
         assert_eq!(kib_of(status, "RssAnon:"), Some(123));
         assert_eq!(kib_of(status, "RssShmem:"), None);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(held_bytes().unwrap() < memory_limit_bytes().unwrap() as usize);
     }
 
