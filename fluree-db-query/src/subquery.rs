@@ -103,6 +103,13 @@ pub struct SubqueryOperator {
     /// once beats per-row seeding. Bound outer keys use an exact hash probe;
     /// unbound outer keys match all compatible materialized rows.
     join_mode: bool,
+    /// Whether joining would answer the same, where the parent was estimated
+    /// too small for it: once it has given as many rows as joining is for,
+    /// the rest of them are joined. An estimate of what was only just written
+    /// is of nothing, and a body run again for each row costs by the row.
+    may_join: bool,
+    /// How many rows the parent has given.
+    parents: usize,
     /// The body has one answer whatever the parent row (`must_evaluate_once`,
     /// or nothing of the row is seeded).
     independent: bool,
@@ -362,8 +369,8 @@ impl SubqueryOperator {
         // (A pinned import is always a join key, so none is lost here.)
         let seeds_nothing = join_keys.is_empty();
 
-        let join_mode = if must_evaluate_once || seeds_nothing {
-            true
+        let (join_mode, may_join) = if must_evaluate_once || seeds_nothing {
+            (true, false)
         } else {
             // Evaluate-once + hash-join only when there is no inner slice and
             // every non-key correlation var is an unreferenced pass-through;
@@ -384,11 +391,12 @@ impl SubqueryOperator {
                 && subquery.offset.is_none()
                 && pass_through_ok
                 && !pinned_requires_per_row;
-            eligible
+            let join = eligible
                 && (correlation_vars.is_empty()
                     || child
                         .estimated_rows()
-                        .is_none_or(|n| n >= SUBQUERY_MATERIALIZE_MIN_PARENT_ROWS))
+                        .is_none_or(|n| n >= SUBQUERY_MATERIALIZE_MIN_PARENT_ROWS));
+            (join, eligible && !join)
         };
 
         let stream_identity = join_mode && child.is_identity_seed();
@@ -414,6 +422,8 @@ impl SubqueryOperator {
             join_keys,
             reconcile_vars,
             join_mode,
+            may_join,
+            parents: 0,
             independent: must_evaluate_once || seeds_nothing,
             optional: false,
             matched: false,
@@ -623,6 +633,9 @@ impl SubqueryOperator {
             if self.parent_batch.is_none() {
                 match self.child.next_batch(ctx).await? {
                     Some(batch) => {
+                        self.parents += batch.len();
+                        self.join_mode |=
+                            self.may_join && self.parents >= SUBQUERY_MATERIALIZE_MIN_PARENT_ROWS;
                         self.parent_batch = Some(RetainedBatch::new(batch, ctx)?);
                         self.parent_row = 0;
                     }
@@ -1052,8 +1065,8 @@ impl SubqueryOperator {
     }
 }
 
-/// Minimum estimated parent (driving) rows above which evaluating a self-keyed
-/// subquery once + hash-join beats per-row seeding. Below this the per-row path
+/// Minimum parent (driving) rows, estimated or come so far, above which
+/// evaluating a self-keyed subquery once + hash-join beats per-row seeding. Below this the per-row path
 /// (with its pruning seed) can be cheaper, so it is kept — the pre-existing
 /// behavior, which this never regresses below. An unknown parent size defaults
 /// to materialize: the per-row operator-rebuild overhead, paid once per parent
@@ -1567,6 +1580,67 @@ mod tests {
         assert!(optional.join_keys.is_empty());
         assert_eq!(optional.reconcile_vars, vec![c]);
         assert!(optional.join_mode, "seeds nothing: evaluated once");
+    }
+
+    /// A parent estimated at a row that gives many is joined to one answer of
+    /// the body, not to one for each of them.
+    #[tokio::test]
+    async fn a_parent_of_more_rows_than_estimated_is_joined() {
+        use crate::ir::{FlakeValue, Ref, Term, TriplePattern};
+        use crate::var_registry::VarRegistry;
+        use fluree_db_core::{LedgerSnapshot, Sid};
+
+        /// Says it gives one row, as an estimate of what is only just written does.
+        struct Underestimated(crate::seed::BatchReplayOperator);
+        #[async_trait]
+        impl Operator for Underestimated {
+            fn schema(&self) -> &[VarId] {
+                self.0.schema()
+            }
+            async fn open(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
+                self.0.open(ctx).await
+            }
+            async fn next_batch(&mut self, ctx: &ExecutionContext<'_>) -> Result<Option<Batch>> {
+                self.0.next_batch(ctx).await
+            }
+            fn close(&mut self) {
+                self.0.close();
+            }
+            fn estimated_rows(&self) -> Option<usize> {
+                Some(1)
+            }
+        }
+
+        let snapshot = LedgerSnapshot::genesis("test:main");
+        let vars = VarRegistry::new();
+        let ctx = ExecutionContext::new(&snapshot, &vars);
+        let (c, o) = (VarId(0), VarId(1));
+        for (rows, joins) in [(3, false), (SUBQUERY_MATERIALIZE_MIN_PARENT_ROWS, true)] {
+            let schema: Arc<[VarId]> = Arc::from(vec![c]);
+            let values = (0..rows as i64)
+                .map(|n| Binding::lit(FlakeValue::Long(n), Sid::xsd_integer()))
+                .collect();
+            let parent = Batch::new(schema.clone(), vec![values]).unwrap();
+            let body = Pattern::Triple(TriplePattern::new(
+                Ref::Var(o),
+                Ref::Sid(Sid::new(100, "customer")),
+                Term::Var(c),
+            ));
+            let mut op = SubqueryOperator::new(
+                Box::new(Underestimated(crate::seed::BatchReplayOperator::new(
+                    schema,
+                    vec![parent],
+                ))),
+                SubqueryPattern::new(vec![c, o], vec![body]),
+                None,
+                PlanningContext::current(),
+            );
+            assert!(!op.join_mode, "planned for the estimate");
+            op.open(&ctx).await.unwrap();
+            assert!(op.next_batch(&ctx).await.unwrap().is_none());
+            assert_eq!(op.join_mode, joins, "{rows} rows");
+            op.close();
+        }
     }
 
     /// A sub-select over a union of graphs joins its parent by hash on what
