@@ -839,6 +839,98 @@ async fn touched_names_what_the_staged_operations_change() {
     assert_eq!(touched, committed);
 }
 
+/// `unreified` names what the last operation changed that it links to no
+/// reifier, and `reify` links it, the value as it was staged: a caller that
+/// keeps who said each fact misses none, however the operation was written.
+#[tokio::test]
+async fn reify_links_what_an_operation_left_unlinked() {
+    let fluree = fluree().await;
+    let update = |sparql: &str| TxnOperation::SparqlUpdate(format!("{PREFIX}{sparql}"), None);
+    let mut txn = begin(&fluree).await;
+    txn.stage(update(
+        "INSERT DATA { ex:a ex:in ex:b ; ex:at 1 ; ex:label \"old\"@en ; ex:kept true }",
+    ))
+    .await
+    .unwrap();
+    txn.commit(CommitOpts::default()).await.unwrap();
+
+    let mut txn = begin(&fluree).await;
+    let by = |c: &fluree_db_api::TouchedTriple| match (c.asserted, c.p.ends_with("/skip")) {
+        (_, true) => None,
+        (true, _) => Some("http://run.example/1#asserted"),
+        (false, _) => Some("http://run.example/1#retracted"),
+    };
+    let counts = |reifier: &str| !reifier.ends_with("/note");
+    // One said by its own operation, one only noted, one left out, one restated as it was.
+    txn.stage(update(
+        "DELETE { ex:a ?p ?o } WHERE { ex:a ?p ?o } ; \
+         INSERT DATA { ex:a ex:kept true ; ex:at 1.50 ; ex:label \"neu\"@de ; ex:skip 1 ; \
+         ex:said 2 ~ ex:me . ex:me ex:when 3 . ex:a ex:off 4 ~ ex:note . ex:note ex:by 1 }",
+    ))
+    .await
+    .unwrap();
+    let mut reifiers = txn.reifiers().await.unwrap();
+    reifiers.sort();
+    assert_eq!(
+        reifiers.iter().map(|r| &**r).collect::<Vec<_>>(),
+        ["http://example.org/me", "http://example.org/note"]
+    );
+    let mut left: Vec<_> = (txn.unreified(counts).await.unwrap().into_iter())
+        .map(|c| (c.p.rsplit('/').next().unwrap().to_string(), c.asserted))
+        .collect();
+    left.sort();
+    let named = |p: &str, asserted| (p.to_string(), asserted);
+    assert_eq!(
+        left,
+        [
+            named("at", false),
+            named("at", true),
+            named("by", true),
+            named("in", false),
+            named("label", false),
+            named("label", true),
+            named("off", true),
+            named("skip", true),
+        ]
+    );
+    assert_eq!(txn.reify(counts, by).await.unwrap(), 7);
+    assert_eq!(
+        txn.reify(counts, by).await.unwrap(),
+        0,
+        "what links says needs none"
+    );
+    txn.stage(update("INSERT DATA { ex:c ex:at 7 }"))
+        .await
+        .unwrap();
+    assert_eq!(
+        txn.reify(counts, by).await.unwrap(),
+        1,
+        "each operation's own"
+    );
+    txn.commit(CommitOpts::default()).await.unwrap();
+
+    // Each value named as the ledger holds it: joined to it, and as it was.
+    let rows = |sparql: &'static str| {
+        let fluree = &fluree;
+        async move {
+            let db = fluree.db(LEDGER).await.unwrap();
+            let found = fluree.query(&db, sparql).await.unwrap();
+            found.to_sparql_json(&db.snapshot).unwrap()["results"]["bindings"]
+                .as_array()
+                .unwrap()
+                .len()
+        }
+    };
+    let told = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?s WHERE { \
+        <http://run.example/1#asserted> rdf:reifies <<( ?s ?p ?o )>> . ?s ?p ?o }";
+    assert_eq!(rows(told).await, 5);
+    let was = "PREFIX ex: <http://example.org/> \
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> SELECT ?by WHERE { \
+        VALUES (?p ?o) { (ex:at 1) (ex:label \"old\"@en) (ex:in ex:b) } \
+        ?by rdf:reifies <<( ex:a ?p ?o )>> }";
+    assert_eq!(rows(was).await, 3);
+}
+
 /// A read of a transaction is planned from what the transaction staged: a
 /// predicate only it writes isn't taken for one without facts, which would be
 /// joined first, before anything connects it.

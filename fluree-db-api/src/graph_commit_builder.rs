@@ -231,8 +231,8 @@ pub struct TouchedTriple {
 /// The default graph's triples among `flakes` whose predicate `of` takes, by
 /// their full IRIs. A predicate it does not take costs one decode, however
 /// many triples have it.
-pub(crate) fn touched_triples(
-    flakes: &[Flake],
+pub(crate) fn touched_triples<'a>(
+    flakes: impl IntoIterator<Item = &'a Flake>,
     namespaces: Arc<NamespaceTable>,
     of: impl Fn(&str) -> bool,
 ) -> Result<Vec<TouchedTriple>> {
@@ -248,7 +248,7 @@ pub(crate) fn touched_triples(
             .map_err(|e| ApiError::internal(format!("Failed to resolve commit IRI: {e}")))
     };
     let mut touched = Vec::new();
-    for flake in flakes.iter().filter(|f| f.g.is_none()) {
+    for flake in flakes.into_iter().filter(|f| f.g.is_none()) {
         let p = match predicates.get(&flake.p) {
             Some(iri) => iri.clone(),
             None => {

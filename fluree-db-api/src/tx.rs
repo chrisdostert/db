@@ -273,6 +273,57 @@ impl SequentialStager {
         &self.folded
     }
 
+    /// The reifiers the last operation of [`Self::stage_deferred`] linked a
+    /// triple to, each once.
+    pub(crate) fn reifiers(&self) -> FxHashSet<&Sid> {
+        let flakes = self.deferred.as_ref().map_or(&[][..], |last| &last.flakes);
+        let links = flakes
+            .iter()
+            .filter(|f| f.op && f.g.is_none() && fluree_db_core::is_rdf_reifies(&f.p));
+        links.map(|f| &f.s).collect()
+    }
+
+    /// The default graph's facts the last operation of
+    /// [`Self::stage_deferred`] changed that no reifier it asserted, and
+    /// `counts` takes, names: see [`crate::Transaction::unreified`].
+    pub(crate) fn unreified(
+        &self,
+        counts: impl Fn(&Sid) -> bool,
+    ) -> impl Iterator<Item = &fluree_db_core::Flake> {
+        use fluree_db_core::{is_annotation_predicate, FlakeValue, TripleTermValue};
+        type Named<'a> = (&'a Sid, &'a Sid, &'a FlakeValue, &'a Sid, Option<&'a str>);
+        fn of_term(t: &TripleTermValue) -> Named<'_> {
+            (&t.s, &t.p, &t.o, &t.dt, t.lang.as_deref())
+        }
+        let flakes = self.deferred.as_ref().map_or(&[][..], |last| &last.flakes);
+        // One that only notes something of a triple: it, and what it says, are facts like any.
+        let mut notes = self.reifiers();
+        notes.retain(|by| !counts(by));
+        let (mut named, mut reifiers) = (FxHashSet::default(), FxHashSet::default());
+        for flake in flakes.iter().filter(|f| f.g.is_none()) {
+            if let (true, FlakeValue::TripleTerm(term)) =
+                (fluree_db_core::is_rdf_reifies(&flake.p), &flake.o)
+            {
+                if notes.contains(&flake.s) {
+                    continue;
+                }
+                reifiers.insert(&flake.s);
+                if flake.op {
+                    named.insert(of_term(term));
+                }
+            }
+        }
+        flakes.iter().filter(move |f| {
+            let m = f.m.as_ref();
+            f.g.is_none()
+                && !is_annotation_predicate(&f.p)
+                && !fluree_db_core::is_rdf_reifies(&f.p)
+                && !reifiers.contains(&f.s)
+                && m.is_none_or(|m| m.i.is_none())
+                && !named.contains(&(&f.s, &f.p, &f.o, &f.dt, m.and_then(|m| m.lang.as_deref())))
+        })
+    }
+
     /// Stage one transaction against the virtual state and fold its flakes.
     /// `advance: false` skips the virtual-state apply — valid only for the
     /// final operation of a run whose caller does no further probes. Returns

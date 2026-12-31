@@ -42,6 +42,7 @@
 
 use crate::cypher_write::{self, ResolvedConditional, WritePlan};
 use crate::format::cypher_typed::CypherCell;
+use crate::format::iri::IriCompactor;
 use crate::graph_commit_builder::touched_triples;
 use crate::ledger_manager::{RefreshOpts, WritePath};
 use crate::tx::{RequestGovernance, SequentialStager, TransactResultRef};
@@ -50,11 +51,18 @@ use crate::{
     ApiError, CypherParamMap, Fluree, GovernanceOptions, GraphDb, PolicyContext, Result,
     TouchedTriple, Tracker, TrackingOptions,
 };
-use fluree_db_core::ContentId;
+use fluree_db_core::{
+    ContentId, DatatypeConstraint, FlakeValue, NamespaceTable, Sid, TripleTermValue,
+};
 use fluree_db_ledger::{IndexConfig, LedgerState};
-use fluree_db_transact::{CommitOpts, TransactError, TxnOpts, TxnType};
+use fluree_db_transact::ir::TemplateTripleTerm;
+use fluree_db_transact::{
+    CommitOpts, NamespaceRegistry, TemplateTerm, TransactError, TripleTemplate, Txn, TxnOpts,
+    TxnType,
+};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// One write in a [`Transaction`]. Cypher writes are staged with
 /// [`Transaction::stage_cypher`].
@@ -141,6 +149,9 @@ enum Staged {
         params: Option<CypherParamMap>,
         skolem_txn_id: String,
     },
+    /// `rdf:reifies` of triples an operation before it changed, each by the
+    /// reifier it names ([`Transaction::reify`]).
+    Links(Vec<(String, TripleTermValue)>),
 }
 
 /// A staged operation and the id a [`Savepoint`] knows it by.
@@ -424,6 +435,68 @@ impl Transaction {
         touched_triples(self.stager.folded(), self.stager.namespaces(), of)
     }
 
+    /// The reifiers the last operation linked triples of the default graph to
+    /// (`rdf:reifies`): what a caller looks at to say which count
+    /// ([`Self::unreified`]). It counts as reading the transaction.
+    pub async fn reifiers(&mut self) -> Result<Vec<Arc<str>>> {
+        self.read.store(true, Ordering::Relaxed);
+        self.settle().await?;
+        let compactor = IriCompactor::from_namespaces(self.stager.namespaces());
+        let named = self.stager.reifiers().into_iter().map(|sid| {
+            compactor
+                .decode_sid_shared(sid)
+                .map_err(|e| ApiError::internal(format!("Failed to resolve a reifier's IRI: {e}")))
+        });
+        named.collect()
+    }
+
+    /// Which triples of the default graph the last operation asserted or
+    /// retracted that no reifier it asserted names (`rdf:reifies`): what a
+    /// caller that keeps who said each fact has yet to say of them
+    /// ([`Self::reify`]). What an operation says of a reifier it links is no
+    /// fact of its own, and a list's elements can't be reified: neither is
+    /// named. Only a reifier `counts` takes, by its IRI, says who: one that
+    /// says something else of a triple leaves it, and what is said of it, to
+    /// be named. It counts as reading the transaction, as [`Self::db`] does.
+    pub async fn unreified(&mut self, counts: impl Fn(&str) -> bool) -> Result<Vec<TouchedTriple>> {
+        self.read.store(true, Ordering::Relaxed);
+        self.settle().await?;
+        let namespaces = self.stager.namespaces();
+        let counts = counted(&namespaces, counts);
+        touched_triples(self.stager.unreified(counts), namespaces, |_| true)
+    }
+
+    /// Link each triple [`Self::unreified`] names, and `by` takes, to the
+    /// reifier it answers: `rdf:reifies` of the very value staged. Answers
+    /// how many it linked; what else a reifier says is the caller's to stage.
+    pub async fn reify<'a>(
+        &mut self,
+        counts: impl Fn(&str) -> bool,
+        by: impl Fn(&TouchedTriple) -> Option<&'a str>,
+    ) -> Result<usize> {
+        let named = self.unreified(&counts).await?;
+        let counts = counted(&self.stager.namespaces(), counts);
+        let links: Vec<_> = named
+            .iter()
+            .zip(self.stager.unreified(counts))
+            .filter_map(|(triple, flake)| {
+                let term = TripleTermValue {
+                    s: flake.s.clone(),
+                    p: flake.p.clone(),
+                    o: flake.o.clone(),
+                    dt: flake.dt.clone(),
+                    lang: flake.m.as_ref().and_then(|m| m.lang.clone()),
+                };
+                Some((by(triple)?.to_string(), term))
+            })
+            .collect();
+        let linked = links.len();
+        if linked > 0 {
+            self.push(Staged::Links(links)).await?;
+        }
+        Ok(linked)
+    }
+
     /// Commit every staged operation as one commit. Commits nothing — and
     /// returns a no-op receipt at the current `t` — when they net to no
     /// change.
@@ -576,6 +649,28 @@ async fn stage_one(
                 .await?;
             Ok((count, None))
         }
+        Staged::Links(links) => {
+            let count = stager
+                .stage_deferred(|state, request| async move {
+                    let mut ns = NamespaceRegistry::from_db(&state.snapshot);
+                    let mut txn = Txn::insert();
+                    txn.insert_templates =
+                        links.iter().map(|(by, of)| link(&mut ns, by, of)).collect();
+                    txn.namespace_delta = ns.delta().clone();
+                    fluree
+                        .stage_txn_governed(
+                            state,
+                            txn,
+                            Some(&context.index_config),
+                            request.policy(),
+                            Some(&context.tracker),
+                            Some(&request),
+                        )
+                        .await
+                })
+                .await?;
+            Ok((count, None))
+        }
         Staged::Cypher {
             query,
             params,
@@ -591,6 +686,44 @@ async fn stage_one(
         .await
         .map(|pending| (0, pending)),
     }
+}
+
+/// `counts`, asked of a reifier's IRI, as it is asked of its id.
+fn counted(
+    namespaces: &Arc<NamespaceTable>,
+    counts: impl Fn(&str) -> bool,
+) -> impl Fn(&Sid) -> bool {
+    let compactor = IriCompactor::from_namespaces(Arc::clone(namespaces));
+    move |sid| {
+        compactor
+            .decode_sid_shared(sid)
+            .is_ok_and(|iri| counts(&iri))
+    }
+}
+
+/// `by rdf:reifies <<( of )>>`.
+fn link(ns: &mut NamespaceRegistry, by: &str, of: &TripleTermValue) -> TripleTemplate {
+    let (o, dtc) = match (&of.o, &of.lang) {
+        (FlakeValue::Ref(node), _) => (TemplateTerm::Sid(node.clone()), None),
+        (value, Some(tag)) => (
+            TemplateTerm::Value(value.clone()),
+            Some(DatatypeConstraint::LangTag(tag.as_str().into())),
+        ),
+        (value, None) => (
+            TemplateTerm::Value(value.clone()),
+            Some(DatatypeConstraint::Explicit(of.dt.clone())),
+        ),
+    };
+    TripleTemplate::new(
+        TemplateTerm::Sid(ns.sid_for_iri(by)),
+        TemplateTerm::Sid(fluree_db_core::rdf_reifies_sid().clone()),
+        TemplateTerm::TripleTerm(Box::new(TemplateTripleTerm {
+            s: TemplateTerm::Sid(of.s.clone()),
+            p: TemplateTerm::Sid(of.p.clone()),
+            o,
+            dtc,
+        })),
+    )
 }
 
 /// What a staged Cypher statement's `RETURN` needs once its flakes are part
