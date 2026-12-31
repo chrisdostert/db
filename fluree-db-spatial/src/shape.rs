@@ -8,7 +8,7 @@ use fluree_db_core::GeoPointBits;
 use geo::coordinate_position::{CoordPos, CoordinatePosition};
 use geo::{BooleanOps, BoundingRect, Euclidean, Geodesic, Intersects, Length, LinesIter, Relate};
 use geo_types::{Coord, Geometry, Line, LineString, MultiLineString, MultiPolygon, Polygon, Rect};
-use rstar::{RTree, AABB};
+use rstar::RTree;
 use std::sync::{Arc, OnceLock};
 
 /// A geometry, with what testing it against many others needs worked out once.
@@ -60,6 +60,10 @@ impl Shape {
                         false => self.surrounds(other),
                     }
             }
+            (Some(_), other_geometry) => match lines(other_geometry) {
+                Some(lines) if !self.edge_meets(lines) => self.holds_starts(lines, true),
+                _ => self.geometry.relate(other_geometry).is_contains(),
+            },
             _ => self.geometry.relate(&other.geometry).is_contains(),
         }
     }
@@ -77,7 +81,13 @@ impl Shape {
                         || self.has_ring_of(other)
                         || other.has_ring_of(self))
             }
-            _ => self.geometry.relate(&other.geometry).is_intersects(),
+            _ => match (lines(&self.geometry), lines(&other.geometry)) {
+                (None, Some(lines)) if self.areas().is_some() => {
+                    self.edge_meets(lines) || self.holds_starts(lines, false)
+                }
+                (Some(_), None) if other.areas().is_some() => other.intersects(self),
+                _ => self.geometry.relate(&other.geometry).is_intersects(),
+            },
         }
     }
 
@@ -139,9 +149,7 @@ impl Shape {
                 continue;
             }
             // Where no edge is near, one point tells where all of it lies.
-            let corners = AABB::from_corners(around.min().into(), around.max().into());
-            let mut edges = self.edges().locate_in_envelope_intersecting(&corners);
-            if edges.next().is_none() {
+            if self.edges_in(around).next().is_none() {
                 match self.position(line.0[0]) {
                     CoordPos::Inside => inside.push(line.clone()),
                     _ => outside.push(line.clone()),
@@ -235,6 +243,39 @@ impl Shape {
         self.edges()
             .intersection_candidates_with_other_tree(other.edges())
             .any(|(a, b)| a.intersects(b))
+    }
+
+    /// The edges of this area with any part in `bounds`, looked through one by
+    /// one: a line asks once or twice, and [`Self::edges`] takes as long to
+    /// build as hundreds of such looks.
+    fn edges_in(&self, bounds: Rect<f64>) -> impl Iterator<Item = Line<f64>> + '_ {
+        let near = self.bounds.is_some_and(|b| b.intersects(&bounds));
+        let areas = self.areas().filter(|_| near).unwrap_or_default();
+        areas
+            .iter()
+            .flat_map(LinesIter::lines_iter)
+            .filter(move |edge| edge.bounding_rect().intersects(&bounds))
+    }
+
+    /// Whether an edge of this area and one of `lines` have a point in common.
+    fn edge_meets(&self, lines: &[LineString<f64>]) -> bool {
+        lines.iter().any(|line| {
+            line.bounding_rect().is_some_and(|around| {
+                self.edges_in(around)
+                    .any(|edge| line.lines().any(|part| edge.intersects(&part)))
+            })
+        })
+    }
+
+    /// Whether this area holds all of `lines`, or any, none meeting its edge:
+    /// one point of each then tells where the whole of it lies.
+    fn holds_starts(&self, lines: &[LineString<f64>], all: bool) -> bool {
+        let mut starts = lines.iter().filter_map(|line| line.0.first()).peekable();
+        let inside = |at: &Coord<f64>| self.position(*at) == CoordPos::Inside;
+        match all {
+            true => starts.peek().is_some() && starts.all(inside),
+            false => starts.any(inside),
+        }
     }
 
     /// Where each ring of an area starts. Of two areas whose edges do not
@@ -442,6 +483,19 @@ mod tests {
             };
             let road = LineString(vec![from, from + along, from + along * 3.0]);
             let (inside, outside) = county.divide(std::slice::from_ref(&road)).unwrap();
+            // Alone, and with another that is inside whatever it does.
+            let more = LineString(vec![(11.0, 50.0).into(), (11.1, 50.02).into()]);
+            let both = MultiLineString(vec![road.clone(), more]);
+            for lines in [
+                Geometry::LineString(road.clone()),
+                Geometry::MultiLineString(both),
+            ] {
+                let relation = county.geometry.relate(&lines);
+                let lines = Shape::from(lines);
+                assert_eq!(county.contains(&lines), relation.is_contains(), "{i}");
+                assert_eq!(county.intersects(&lines), relation.is_intersects(), "{i}");
+                assert_eq!(lines.intersects(&county), relation.is_intersects(), "{i}");
+            }
             let lies = |part: &MultiLineString<f64>, as_said: bool| {
                 part.lines_iter().all(|l| {
                     let middle = l.start + l.delta() / 2.0;
