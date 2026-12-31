@@ -527,26 +527,34 @@ fn written_texts(
     let dicts = ctx.dict_novelty();
     let (first, last) = predicate_walk_bounds(pred_sid);
     let mut texts: Vec<String> = Vec::new();
-    ctx.overlay().for_each_overlay_flake(
-        g_id,
-        sort_order_to_index_type(RunSortOrder::Post),
-        Some(&first),
-        Some(&last),
-        false,
-        ctx.to_t,
-        &mut |flake| {
-            let FlakeValue::String(text) = &flake.o else {
-                return;
-            };
-            if flake.t > since
-                && flake.p == *pred_sid
-                && texts.last() != Some(text)
-                && dicts.is_none_or(|d| d.strings.find_string(text).is_none())
-            {
-                texts.push(text.clone());
-            }
-        },
-    );
+    let mut written = |flake: &Flake| {
+        let FlakeValue::String(text) = &flake.o else {
+            return;
+        };
+        if flake.t > since
+            && flake.t <= ctx.to_t
+            && flake.p == *pred_sid
+            && texts.last() != Some(text)
+            && dicts.is_none_or(|d| d.strings.find_string(text).is_none())
+        {
+            texts.push(text.clone());
+        }
+    };
+    let index = sort_order_to_index_type(RunSortOrder::Post);
+    let segments = ctx.overlay().overlay_segments(g_id);
+    for (at, segment) in segments.iter().enumerate() {
+        if segment.max_t > since {
+            ctx.overlay().for_each_overlay_segment_range_flake(
+                g_id,
+                segment.seg_id,
+                at,
+                index,
+                &first,
+                &last,
+                &mut written,
+            );
+        }
+    }
     let asked: Vec<&str> = texts.iter().map(String::as_str).collect();
     let ids = store
         .find_string_ids(&asked)

@@ -387,14 +387,13 @@ pub(crate) fn encoded_equivalent(binding: &Binding, dicts: TermDicts<'_>) -> Opt
 /// and the novelty dictionary layered over it.
 ///
 /// Every id a query binds comes from these two, and every lane resolves a
-/// term through them in one order, the persisted dictionary first, so a term
-/// has one id whichever lane met it. A scan and the batched lanes bind a
-/// subject minted since the last index by its novelty id while the rows a
-/// scan cannot translate, VALUES and BIND carry the same term decoded: an
-/// equality surface that resolved decoded terms through the persisted
-/// dictionary alone would key the two apart. The batched lanes' key lookups,
-/// every equality surface and the scan's overlay translation
-/// (`resolve_subject_v3`) resolve a decoded term through this.
+/// term through them alike, so a term has one id whichever lane met it. A
+/// scan and the batched lanes bind a subject minted since the last index by
+/// its novelty id while the rows a scan cannot translate, VALUES and BIND
+/// carry the same term decoded: an equality surface that resolved decoded
+/// terms through the persisted dictionary alone would key the two apart. The
+/// batched lanes' key lookups, every equality surface and the scan's overlay
+/// translation (`resolve_subject_v3`) resolve a decoded term through this.
 #[derive(Clone, Copy)]
 pub(crate) struct TermDicts<'a> {
     store: &'a BinaryIndexStore,
@@ -506,14 +505,18 @@ impl<'a> TermDicts<'a> {
         Self::new(view.store(), view.dict_novelty().map(|dn| &**dn))
     }
 
-    /// The subject id of `(ns_code, name)`: the persisted dictionary's, else
-    /// the novelty dictionary's.
+    /// The subject id of `(ns_code, name)`, novelty first, then persisted.
+    ///
+    /// The novelty dictionary holds only what the persisted one doesn't, so
+    /// the order changes no answer; a subject novelty introduced, as most it
+    /// writes of are, skips the persisted lookup, a search of a tree that
+    /// can't hold it.
     #[inline]
     pub(crate) fn subject_id(&self, ns_code: u16, name: &str) -> std::io::Result<Option<u64>> {
-        if let Some(s_id) = self.store.find_subject_id_by_parts(ns_code, name)? {
-            return Ok(Some(s_id));
+        match self.novel_subject_id(ns_code, name) {
+            Some(s_id) => Ok(Some(s_id)),
+            None => self.store.find_subject_id_by_parts(ns_code, name),
         }
-        Ok(self.novel_subject_id(ns_code, name))
     }
 
     #[inline]
@@ -524,10 +527,7 @@ impl<'a> TermDicts<'a> {
     /// The string-dictionary id of `value`, novelty first, then persisted.
     /// `None` also when the dictionary cannot be read.
     ///
-    /// The novelty dictionary holds only strings the persisted one doesn't,
-    /// so the order changes no answer; a novelty string skips the persisted
-    /// lookup, which for a long string hashes it to probe for a key the tree
-    /// can't hold.
+    /// The order is [`Self::subject_id`]'s, for the same reason.
     #[inline]
     fn string_id(&self, value: &str) -> Option<u32> {
         if let Some(str_id) = self.novel_strings.and_then(|n| n.find_string(value)) {
@@ -570,15 +570,8 @@ impl<'a> TermDicts<'a> {
         if let Some(p_id) = self.store.predicate_id_for_sid(sid) {
             return Some(self.predicate_iri_id(p_id));
         }
-        match self
-            .store
-            .find_subject_id_by_parts(sid.namespace_code, &sid.name)
-        {
-            Ok(Some(s_id)) => Some(IriId::Subject(s_id)),
-            _ => self
-                .novel_subject_id(sid.namespace_code, &sid.name)
-                .map(IriId::Subject),
-        }
+        let s_id = self.subject_id(sid.namespace_code, &sid.name);
+        s_id.ok().flatten().map(IriId::Subject)
     }
 }
 

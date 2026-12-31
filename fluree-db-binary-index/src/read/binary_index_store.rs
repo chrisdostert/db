@@ -3266,10 +3266,11 @@ impl BinaryIndexStore {
     /// Translate a `Sid` to `p_id` via the predicate reverse map.
     ///
     /// Returns `None` if the namespace code is unknown or the predicate
-    /// is not in the persisted dictionary.
+    /// is not in the persisted dictionary. Its IRI is built only for one that
+    /// is not found as it is given ([`Self::predicate_id_for_sid`]).
     pub fn sid_to_p_id(&self, sid: &Sid) -> Option<u32> {
-        let iri = self.sid_to_iri(sid)?;
-        self.find_predicate_id(&iri)
+        self.predicate_id_for_sid(sid)
+            .or_else(|| self.find_predicate_id(&self.sid_to_iri(sid)?))
     }
 
     /// Access the datatype SIDs vector.

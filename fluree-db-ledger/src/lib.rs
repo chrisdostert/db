@@ -1055,6 +1055,23 @@ impl LedgerState {
         index_id: Option<&ContentId>,
         index_seq: u64,
     ) -> Result<bool> {
+        self.apply_loaded_db_registering(new_snapshot, index_id, index_seq, |dict, flakes| {
+            dict.populate_from_flakes_iter(flakes);
+            Ok(())
+        })
+    }
+
+    /// [`Self::apply_loaded_db`], with `register` entering in the dictionary
+    /// novelty what flakes the new index does not cover name, as
+    /// [`Self::apply_single_commit_registering`] takes it: against the new
+    /// index's own dictionaries.
+    pub fn apply_loaded_db_registering(
+        &mut self,
+        new_snapshot: LedgerSnapshot,
+        index_id: Option<&ContentId>,
+        index_seq: u64,
+        register: impl Fn(&mut DictNovelty, &mut dyn Iterator<Item = &Flake>) -> std::io::Result<()>,
+    ) -> Result<bool> {
         // Verify ledger ID matches
         if new_snapshot.ledger_id != self.snapshot.ledger_id {
             return Err(LedgerError::ledger_id_mismatch(
@@ -1165,7 +1182,8 @@ impl LedgerState {
             self.snapshot.string_watermark,
         );
         if retired.is_some() && !links.is_empty() {
-            Arc::make_mut(&mut self.dict_novelty).populate_from_flakes(&links);
+            register(Arc::make_mut(&mut self.dict_novelty), &mut links.iter())
+                .map_err(unregistered)?;
         }
         let new_runtime_small_dicts = match retired {
             Some(_) => Arc::clone(&self.runtime_small_dicts),
@@ -1176,9 +1194,11 @@ impl LedgerState {
                 );
                 let mut runtime = RuntimeSmallDicts::new();
                 if has_remaining_novelty {
-                    rebuilt.populate_from_flakes_iter(
-                        self.novelty.iter_flakes(fluree_db_core::IndexType::Post),
-                    );
+                    register(
+                        &mut rebuilt,
+                        &mut self.novelty.iter_flakes(fluree_db_core::IndexType::Post),
+                    )
+                    .map_err(unregistered)?;
                     runtime.populate_from_flakes_iter(
                         self.novelty.iter_flakes(fluree_db_core::IndexType::Post),
                     );

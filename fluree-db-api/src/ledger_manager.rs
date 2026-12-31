@@ -1141,7 +1141,13 @@ async fn read_through(
     // apply_loaded_db: validates, trims novelty, retires the dictionary
     // entries the indexed commits introduced.
     let installed = state
-        .apply_loaded_db(db, Some(index_id), index_seq)
+        .apply_loaded_db_registering(db, Some(index_id), index_seq, |dict, flakes| {
+            fluree_db_binary_index::dict_novelty_safe::populate_dict_novelty_safe(
+                dict,
+                Some(&store),
+                flakes,
+            )
+        })
         .map_err(|e| ApiError::internal(format!("apply_loaded_db failed: {e}")))?;
     if !installed {
         return Ok(None);
