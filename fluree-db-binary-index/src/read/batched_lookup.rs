@@ -374,8 +374,9 @@ fn for_each_wanted_run(
 }
 
 /// The contiguous `[start, end)` row range of `batch` whose `o_type` column
-/// equals `ot` (OPST leaflets sort by `(o_type, o_key, ...)`, so the range
-/// is well-defined and `o_key` ascends within it).
+/// equals `ot` (OPST leaflets, and one predicate's rows of a POST leaflet, sort
+/// by `(o_type, o_key, ...)`, so the range is well-defined and `o_key` ascends
+/// within it).
 fn o_type_run(batch: &super::column_types::ColumnBatch, ot: u16) -> (usize, usize) {
     use super::column_types::ColumnData;
     match &batch.o_type {
@@ -389,15 +390,17 @@ fn o_type_run(batch: &super::column_types::ColumnBatch, ot: u16) -> (usize, usiz
     }
 }
 
-/// Batched OPST lookup: all inbound `IRI_REF` edges pointing at each requested
-/// object, from the persisted index at `to_t`. No overlay/novelty merge.
+/// Batched lookup: the inbound `IRI_REF` edges pointing at each requested
+/// object, those of predicate `p_id` alone or of every one, from the persisted
+/// index at `to_t`. No overlay/novelty merge.
 ///
 /// Returns `HashMap<object_sid64, Vec<(p_id, subject_sid64)>>`.
 ///
-/// Mirrors [`batched_lookup_predicate_refs`] but scans `RunSortOrder::Opst`
-/// (object-major: `(o_type, o_key, o_i, p_id, s_id)`). The scan range pins
-/// `o_type = IRI_REF`, so every yielded row is a reference edge — no per-row
-/// o_type check is required. Used by the incremental class-stat merge to move a
+/// Of every predicate it scans `RunSortOrder::Opst` (object-major: `(o_type,
+/// o_key, o_i, p_id, s_id)`), of one `RunSortOrder::Post`, which holds that
+/// predicate's edges together: what else points at an object, such as every
+/// instance of a class, is not read. The scan range pins `o_type = IRI_REF`,
+/// so every yielded row is a reference edge. Used by the incremental class-stat merge to move a
 /// re-typed object's inbound ref-class edges from its old class bucket to its
 /// new one (issue #1266).
 ///
@@ -405,6 +408,7 @@ fn o_type_run(batch: &super::column_types::ColumnBatch, ot: u16) -> (usize, usiz
 pub fn batched_lookup_inbound_refs(
     store: &Arc<BinaryIndexStore>,
     g_id: GraphId,
+    p_id: Option<u32>,
     objects: &[u64],
     to_t: i64,
     tracker: &fluree_db_core::Tracker,
@@ -415,7 +419,10 @@ pub fn batched_lookup_inbound_refs(
         g_id,
         objects,
         to_t,
-        WildcardDirection::IncomingRefs,
+        p_id.map_or(
+            WildcardDirection::IncomingRefs,
+            WildcardDirection::IncomingBy,
+        ),
         property_projection(),
     )
     .with_tracker(tracker.clone());
@@ -451,6 +458,8 @@ pub enum WildcardDirection {
     Outgoing,
     /// Only reference-valued objects; literal probes must use another path.
     IncomingRefs,
+    /// As [`Self::IncomingRefs`], by one predicate.
+    IncomingBy(u32),
 }
 
 impl WildcardDirection {
@@ -459,6 +468,7 @@ impl WildcardDirection {
         match self {
             Self::Outgoing => RunSortOrder::Spot,
             Self::IncomingRefs => RunSortOrder::Opst,
+            Self::IncomingBy(_) => RunSortOrder::Post,
         }
     }
 }
@@ -595,7 +605,11 @@ impl BatchedWildcardCursor {
                 lo.s_id = SubjectId::from_u64(keys[0]);
                 hi.s_id = SubjectId::from_u64(*keys.last().unwrap());
             }
-            WildcardDirection::IncomingRefs => {
+            WildcardDirection::IncomingRefs | WildcardDirection::IncomingBy(_) => {
+                if let WildcardDirection::IncomingBy(p_id) = direction {
+                    lo.p_id = p_id;
+                    hi.p_id = p_id;
+                }
                 lo.o_type = OType::IRI_REF.as_u16();
                 hi.o_type = lo.o_type;
                 lo.o_key = keys[0];
@@ -615,6 +629,10 @@ impl BatchedWildcardCursor {
             };
             if self.cursor.is_none() {
                 let (lo, hi) = Self::bounds(self.g_id, self.direction, &chunk);
+                let p_id = match self.direction {
+                    WildcardDirection::IncomingBy(p_id) => Some(p_id),
+                    _ => None,
+                };
                 let mut cursor = BinaryCursor::new(
                     Arc::clone(&self.store),
                     tree.order,
@@ -622,6 +640,7 @@ impl BatchedWildcardCursor {
                     &lo,
                     &hi,
                     BinaryFilter {
+                        p_id,
                         g_id: tree.g_filter,
                         ..Default::default()
                     },
@@ -637,7 +656,7 @@ impl BatchedWildcardCursor {
                     WildcardDirection::Outgoing => {
                         for_each_subject_run(&batch, &chunk, |key, row, _| rows.push((key, row)));
                     }
-                    WildcardDirection::IncomingRefs => {
+                    WildcardDirection::IncomingRefs | WildcardDirection::IncomingBy(_) => {
                         let (lo, hi) = o_type_run(&batch, OType::IRI_REF.as_u16());
                         for_each_wanted_run(&batch.o_key, lo, hi, &chunk, |key, row| {
                             rows.push((key, row));

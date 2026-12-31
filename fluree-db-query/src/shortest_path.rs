@@ -1072,11 +1072,12 @@ impl IdSearch<'_> {
     /// In-edges pointing at `objects` from base rows.
     fn batched_in(&self, objects: &[u64], out: &mut Vec<(PathNode, PathNode)>) -> Result<()> {
         let mut pairs: Vec<(u64, u64)> = Vec::new();
-        let keep = |p_id: u32| match self.typed_pid {
-            Some(tp) => p_id == tp,
-            None => !self.reserved_pids.contains(&p_id),
-        };
-        self.view.in_edges(objects, keep, &mut pairs)?;
+        match self.typed_pid {
+            Some(p_id) => self.view.in_typed(p_id, objects, &mut pairs)?,
+            None => self
+                .view
+                .in_wildcard(objects, &self.reserved_pids, &mut pairs)?,
+        }
         out.extend(
             pairs
                 .into_iter()

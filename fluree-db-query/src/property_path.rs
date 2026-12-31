@@ -2107,24 +2107,20 @@ impl PathIdLane {
 
         let mut pairs: Vec<(u64, u64)> = Vec::new();
         if !batched.is_empty() {
-            if use_post {
-                let keep = |p_id: u32| match &self.typed_pids {
-                    Some(pids) => pids.contains(&p_id),
-                    None => !self.reserved_pids.contains(&p_id),
-                };
-                self.view.in_edges(&batched, keep, &mut pairs)?;
-            } else {
-                match &self.typed_pids {
-                    Some(pids) => {
-                        for p_id in pids {
-                            self.view.out_typed(*p_id, &batched, &mut pairs)?;
-                        }
-                    }
-                    None => {
-                        self.view
-                            .out_wildcard(&batched, &self.reserved_pids, &mut pairs)?;
+            let (view, reserved) = (&self.view, &self.reserved_pids);
+            match (&self.typed_pids, use_post) {
+                (Some(pids), true) => {
+                    for p_id in pids {
+                        view.in_typed(*p_id, &batched, &mut pairs)?;
                     }
                 }
+                (Some(pids), false) => {
+                    for p_id in pids {
+                        view.out_typed(*p_id, &batched, &mut pairs)?;
+                    }
+                }
+                (None, true) => view.in_wildcard(&batched, reserved, &mut pairs)?,
+                (None, false) => view.out_wildcard(&batched, reserved, &mut pairs)?,
             }
         }
 

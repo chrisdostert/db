@@ -267,10 +267,30 @@ impl FrontierView {
         Ok(())
     }
 
-    /// In-edges pointing at `objects` from base rows, keeping only edges whose
-    /// predicate passes `keep`: `(object, source-subject)` id pairs.
-    pub(crate) fn in_edges(
+    /// In-edges of one predicate pointing at `objects`, from base rows:
+    /// `(object, source-subject)` id pairs.
+    pub(crate) fn in_typed(
         &self,
+        p_id: u32,
+        objects: &[u64],
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<()> {
+        self.in_edges(Some(p_id), objects, |_| true, out)
+    }
+
+    /// [`Self::in_typed`] by any predicate but the reserved ones.
+    pub(crate) fn in_wildcard(
+        &self,
+        objects: &[u64],
+        reserved_pids: &FxHashSet<u32>,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<()> {
+        self.in_edges(None, objects, |p_id| !reserved_pids.contains(&p_id), out)
+    }
+
+    fn in_edges(
+        &self,
+        p_id: Option<u32>,
         objects: &[u64],
         keep: impl Fn(u32) -> bool,
         out: &mut Vec<(u64, u64)>,
@@ -278,6 +298,7 @@ impl FrontierView {
         let inbound = fluree_db_binary_index::batched_lookup_inbound_refs(
             &self.store,
             self.g_id,
+            p_id,
             objects,
             self.to_t,
             &self.tracker,

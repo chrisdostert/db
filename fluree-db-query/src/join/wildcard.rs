@@ -54,7 +54,7 @@ fn is_changed(
             Flake::min_for_subject(sid.clone()),
             Flake::max_for_subject(sid),
         ),
-        WildcardDirection::IncomingRefs => (
+        WildcardDirection::IncomingRefs | WildcardDirection::IncomingBy(_) => (
             IndexType::Opst,
             Flake::min_for_object(FlakeValue::Ref(sid.clone())),
             Flake::max_for_object(FlakeValue::Ref(sid)),

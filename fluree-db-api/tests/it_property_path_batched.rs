@@ -16,6 +16,7 @@
 
 use crate::support::{genesis_ledger_for_fluree, normalize_rows, span_capture};
 use fluree_db_api::{FlureeBuilder, QueryInput, ReindexOptions};
+use fluree_db_indexer::IndexerConfig;
 use serde_json::json;
 
 fn ctx() -> serde_json::Value {
@@ -343,4 +344,41 @@ async fn property_path_batched_wildcard_cypher() {
         bounded_novelty,
         "bounded: novelty-merged != reindexed ground truth"
     );
+}
+
+/// What points at a node by other predicates costs a path nothing: a class's
+/// subclasses are read as soon, however many instances it has.
+#[tokio::test]
+async fn a_path_reads_only_the_edges_of_its_predicate() {
+    let fluree = FlureeBuilder::memory().without_indexing().build_memory();
+    let mut fuel = Vec::new();
+    for instances in [3, 3000] {
+        let ledger_id = format!("it/path-instances-{instances}:main");
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/ns/> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:City rdfs:subClassOf ex:Place . ex:Capital rdfs:subClassOf ex:City .\n\
+             ex:Person rdfs:subClassOf ex:Thing .\n",
+        );
+        for i in 0..instances {
+            ttl.push_str(&format!("ex:p{i} a ex:Place ; ex:near ex:Place .\n"));
+        }
+        fluree.create_ledger(&ledger_id).await.expect("create");
+        let handle = fluree.ledger_cached(&ledger_id).await.expect("cache");
+        let write = fluree.stage(&handle).upsert_turtle(&ttl);
+        write.execute().await.expect("write");
+        let small = IndexerConfig::default().with_leaflet_rows(10);
+        let options = ReindexOptions::default().with_indexer_config(small);
+        fluree.reindex(&ledger_id, options).await.expect("index");
+        fluree.disconnect_ledger(&ledger_id).await;
+
+        let db = fluree.db(&ledger_id).await.expect("view");
+        let under = r"PREFIX ex: <http://example.org/ns/>
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            SELECT ?c WHERE { ?c rdfs:subClassOf* ex:Place }";
+        assert_eq!(run_query(&fluree, &db, under).await.len(), 3);
+        let tracked = db.query(&fluree).sparql(under).execute_tracked().await;
+        fuel.push(tracked.expect("query").fuel.expect("fuel"));
+    }
+    assert!((fuel[1] - fuel[0]).abs() < 0.05, "{fuel:?}");
 }

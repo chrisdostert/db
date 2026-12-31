@@ -3555,6 +3555,7 @@ pub(crate) async fn index_novelty(
                                 fluree_db_binary_index::batched_lookup_inbound_refs(
                                     store,
                                     g_id,
+                                    None,
                                     part,
                                     base_root.index_t,
                                     &fluree_db_core::Tracker::disabled(),
