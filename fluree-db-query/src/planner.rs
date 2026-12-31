@@ -1736,7 +1736,33 @@ pub(crate) fn estimate_branch_cardinality_from(
         bind(tp, &mut bound_vars);
     }
 
-    (running * non_triple_estimate).max(HIGHLY_SELECTIVE)
+    let mut rows = running * non_triple_estimate;
+    // A VALUES that only filters the triples leaves no more than they have
+    // without it, however many rows it lists.
+    let of_triples: HashSet<VarId> = sorted_triples
+        .iter()
+        .flat_map(|tp| tp.produced_vars())
+        .collect();
+    let (filters, rest): (Vec<&Pattern>, Vec<&Pattern>) = patterns
+        .iter()
+        .partition(|p| values_only_filter(p, &of_triples));
+    if !filters.is_empty() {
+        let rest: Vec<Pattern> = rest.into_iter().cloned().collect();
+        rows = rows.min(estimate_branch_cardinality_from(&rest, outer_bound, stats));
+    }
+    rows.max(HIGHLY_SELECTIVE)
+}
+
+/// Whether `pattern` is a VALUES that only filters rows binding `bound`: it
+/// binds nothing else, and no row of those matches two of its own.
+fn values_only_filter(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
+    let Pattern::Values { vars, rows } = pattern else {
+        return false;
+    };
+    let every: HashSet<VarId> = crate::ir::pattern::values_bound_in_every_row(vars, rows).collect();
+    let mut seen = HashSet::with_capacity(rows.len());
+    vars.iter().all(|v| bound.contains(v) && every.contains(v))
+        && rows.iter().all(|row| seen.insert(row))
 }
 
 /// Check if a general pattern shares any variables with the bound set.
@@ -8746,6 +8772,35 @@ mod tests {
             let formats = position_of(&ordered, |p| matches!(p, Pattern::Subquery(_)));
             assert!(table < link && link < formats, "{rows}: {ordered:?}");
         }
+    }
+
+    /// The kinds a query lists only filter what there is: an account of a few
+    /// Things has no more of a thousand kinds than of one. A row listed twice
+    /// finds each twice, and one that binds more than the triples do adds to it.
+    #[test]
+    fn values_that_only_filter_add_no_rows() {
+        let (this, kind, other) = (VarId(0), VarId(1), VarId(2));
+        let mut stats = StatsView::default();
+        let held = stat(300, 3, 300);
+        stats.properties.insert(Sid::new(100, "kind"), held);
+        let rows = |values: Pattern| {
+            let group = [values, triple(this, "kind", kind)];
+            estimate_branch_cardinality(&group, Some(&stats))
+        };
+        assert!(rows(values_of(kind, "kind", 1)) <= 100.0);
+        assert!(rows(values_of(kind, "kind", 1000)) <= 300.0);
+        let twice = |vars: Vec<VarId>, pattern: Pattern| {
+            let Pattern::Values { rows, .. } = pattern else {
+                unreachable!()
+            };
+            let mut rows = [rows.clone(), rows].concat();
+            for row in &mut rows {
+                row.resize(vars.len(), row[0].clone());
+            }
+            Pattern::Values { vars, rows }
+        };
+        assert!(rows(twice(vec![kind], values_of(kind, "kind", 1000))) > 300.0);
+        assert!(rows(twice(vec![kind, other], values_of(kind, "kind", 1000))) > 300.0);
     }
 
     /// A changed postal code leads back to the addresses that carry it, and
