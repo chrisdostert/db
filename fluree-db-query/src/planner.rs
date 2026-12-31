@@ -2865,12 +2865,15 @@ fn reorder_greedy(
     // BSBM BI-8's `avg(price) … GROUP BY ?product` made the preceding
     // `?product`-establishing offer scan look like a consumer of the subquery,
     // deferring it behind a lookup keyed by `?product` and blowing the plan up.
+    let linked = subqueries_linked_to(patterns, seed);
     let subquery_output_vars: HashSet<VarId> = patterns
         .iter()
         .enumerate()
         .filter_map(|(i, p)| match p {
             Pattern::Subquery(sq) if subquery_correlation_vars(sq, patterns, i).is_empty() => {
-                Some(subquery_pipeline_output_vars(sq, patterns, i))
+                let mut outputs = subquery_pipeline_output_vars(sq, patterns, i);
+                outputs.retain(|v| !linked.get(&i).is_some_and(|keys| keys.contains(v)));
+                Some(outputs)
             }
             _ => None,
         })
@@ -3039,7 +3042,8 @@ fn reorder_greedy(
         // through to source classification, so a scalar-aggregate subquery is
         // still placed early via its (now accurate) single-row estimate.
         if let Pattern::Subquery(sq) = pattern {
-            let corr = subquery_correlation_vars(sq, patterns, i);
+            let mut corr = subquery_correlation_vars(sq, patterns, i);
+            corr.extend(linked.get(&i).into_iter().flatten());
             if !corr.is_empty() {
                 deferred.push(DeferredPattern {
                     orig_index: i,
@@ -4098,6 +4102,76 @@ fn subquery_correlation_vars(
         }
     }
     corr
+}
+
+/// The sub-SELECTs that what is in hand leads to, each with the variables it
+/// is led to by: from the rows of a `VALUES`, or of the seed, through triples
+/// from subject to object, to a variable the sub-SELECT binds on every row.
+///
+/// Such a variable is a JOIN KEY, not a pipeline output: the triple that leads
+/// to it is a lookup from what is in hand, and the sub-SELECT a table looked
+/// up by it. Held back as the sub-SELECT's consumer instead, the triple left
+/// nothing to join the two by, and they were paired whole: five hundred
+/// addresses with how each of two hundred countries writes them, before the
+/// country each is in. It costs at most a lookup for each row in hand, which
+/// the pairing spends too.
+///
+/// Only a sub-SELECT of a row per solution, which answers the same whatever is
+/// bound before it: a slice, `DISTINCT` or an aggregate keeps its place.
+fn subqueries_linked_to(patterns: &[Pattern], seed: &SeedVars) -> HashMap<usize, HashSet<VarId>> {
+    let keys: HashMap<usize, HashSet<VarId>> = patterns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match p {
+            Pattern::Subquery(sq)
+                if sq.limit.is_none()
+                    && sq.offset.is_none()
+                    && !sq.distinct
+                    && sq.grouping.is_none()
+                    && sq.pinned_vars.is_empty() =>
+            {
+                let bound = sq
+                    .patterns
+                    .iter()
+                    .flat_map(|p| must_bind_vars(p, BindTargets::Bound))
+                    .filter(|v| sq.select.contains(v));
+                Some((i, bound.collect()))
+            }
+            _ => None,
+        })
+        .collect();
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    let mut in_hand = seed.bound_in_every_row.clone();
+    for (i, p) in patterns.iter().enumerate() {
+        if let Pattern::Values { vars, .. } = p {
+            if values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
+                .is_empty()
+            {
+                in_hand.extend(vars.iter().copied());
+            }
+        }
+    }
+    let mut reached = HashSet::new();
+    loop {
+        let next = patterns.iter().find_map(|p| match p {
+            Pattern::Triple(tp) => {
+                let (s, o) = (tp.s.as_var()?, tp.o.as_var()?);
+                let leads = in_hand.contains(&s) || reached.contains(&s);
+                (leads && !in_hand.contains(&o) && !reached.contains(&o)).then_some(o)
+            }
+            _ => None,
+        });
+        match next {
+            Some(o) => reached.insert(o),
+            None => break,
+        };
+    }
+    keys.into_iter()
+        .map(|(i, keys)| (i, keys.intersection(&reached).copied().collect()))
+        .filter(|(_, keys): &(usize, HashSet<VarId>)| !keys.is_empty())
+        .collect()
 }
 
 /// Variables a subquery binds itself and exposes in its SELECT — its
@@ -8609,6 +8683,43 @@ mod tests {
         // Age filter is pushed into UNION branches.
         assert_eq!(count_patterns(&reordered, is_filter), 1);
         assert_union_branches_contain(&reordered, is_filter, "should contain pushed-in age filter");
+    }
+
+    /// The addresses in hand lead to their countries, and a country to how it
+    /// writes them: the table is not paired with every country there is.
+    #[test]
+    fn a_link_from_what_is_in_hand_is_followed_to_a_sub_select() {
+        let (this, street, country, format, written) =
+            (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4));
+        for rows in [3, 500, 5_000] {
+            let table = Pattern::Values {
+                vars: vec![this],
+                rows: (0..rows)
+                    .map(|n| vec![Binding::sid(Sid::new(100, format!("address-{n}")))])
+                    .collect(),
+            };
+            let formats = Pattern::Subquery(crate::ir::SubqueryPattern::new(
+                vec![country, written],
+                vec![
+                    triple(format, "country", country),
+                    triple(format, "writtenAs", written),
+                ],
+            ));
+            let group = [
+                table,
+                triple(this, "streetAddress", street),
+                triple(this, "country", country),
+                formats,
+            ];
+            let ordered = reorder_patterns(&group, None, &HashSet::new());
+            let table = position_of(&ordered, |p| matches!(p, Pattern::Values { .. }));
+            let link = position_of(
+                &ordered,
+                |p| matches!(p, Pattern::Triple(tp) if tp.o.as_var() == Some(country)),
+            );
+            let formats = position_of(&ordered, |p| matches!(p, Pattern::Subquery(_)));
+            assert!(table < link && link < formats, "{rows}: {ordered:?}");
+        }
     }
 
     // --- seed-time WITH-producer vs disconnected class anchor ------------------
