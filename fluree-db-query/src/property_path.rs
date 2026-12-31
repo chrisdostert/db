@@ -129,6 +129,29 @@ impl Endpoint {
     }
 }
 
+/// What the path was found to reach from the endpoints asked so far, so rows
+/// that ask the same again (`?thing a/rdfs:subClassOf* :Street`: many things, a
+/// handful of classes) read it once. Good for one opening of the operator,
+/// whose graphs do not change; holds no more than one traversal may visit.
+#[derive(Default)]
+struct Reached {
+    of: FxHashMap<(Option<Sid>, Option<Sid>), Arc<[Binding]>>,
+    /// The nodes the rows named by their stored ids.
+    nodes: FxHashMap<u64, Sid>,
+    held: usize,
+}
+
+impl Reached {
+    /// Makes room for `size` more, forgetting what is held if `limit` is
+    /// reached.
+    fn hold(&mut self, size: usize, limit: usize) {
+        if self.held + size > limit {
+            *self = Self::default();
+        }
+        self.held += size;
+    }
+}
+
 /// Property path operator - transitive graph traversal
 ///
 /// Supports two execution modes:
@@ -159,6 +182,8 @@ pub struct PropertyPathOperator {
     current_child_batch: Option<Batch>,
     /// Current row index in child batch
     current_child_row: usize,
+    /// What the rows so far asked of the path (correlated mode)
+    reached: Reached,
     /// Variables required by downstream operators; if set, output is trimmed.
     out_schema: Option<Arc<[VarId]>>,
 }
@@ -209,6 +234,7 @@ impl PropertyPathOperator {
             results_idx: 0,
             current_child_batch: None,
             current_child_row: 0,
+            reached: Reached::default(),
             out_schema: None,
         }
     }
@@ -1639,9 +1665,40 @@ impl PropertyPathOperator {
         }))
     }
 
+    /// The nodes the path joins to the one endpoint given, or the target if it
+    /// joins both; read once for all rows that ask it.
+    async fn reached(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        start: Option<&Sid>,
+        target: Option<&Sid>,
+        known: &mut Reached,
+    ) -> Result<Arc<[Binding]>> {
+        let asked = (start.cloned(), target.cloned());
+        if let Some(found) = known.of.get(&asked) {
+            return Ok(found.clone());
+        }
+        let found: Arc<[Binding]> = match (start, target) {
+            (Some(start), None) => self.traverse_forward_bindings(ctx, start).await?.into(),
+            (None, Some(target)) => self.traverse_backward_bindings(ctx, target).await?.into(),
+            (Some(start), Some(target)) => {
+                if self.path_exists(ctx, start, target).await? {
+                    Arc::from([Binding::sid(target.clone())])
+                } else {
+                    Arc::from([])
+                }
+            }
+            (None, None) => unreachable!("a path with no endpoint bound is its whole closure"),
+        };
+        known.hold(1 + found.len(), self.max_visited);
+        known.of.insert(asked, found.clone());
+        Ok(found)
+    }
+
     /// Process a single child row in correlated mode
     async fn process_correlated_row(
         &self,
+        known: &mut Reached,
         ctx: &ExecutionContext<'_>,
         child_batch: &Batch,
         row_idx: usize,
@@ -1669,7 +1726,7 @@ impl PropertyPathOperator {
         // For property paths we must traverse SIDs, so we opportunistically encode IRIs
         // against the selected active graph's namespace table.
         let binary_store = ctx.binary_store();
-        let resolve = |term: &Ref, binding: Option<&Binding>| -> Result<Endpoint> {
+        let mut resolve = |term: &Ref, binding: Option<&Binding>| -> Result<Endpoint> {
             // An IRI is a node, one the ledger has never seen included (it
             // encodes under the empty namespace, and no edge touches it).
             let iri_endpoint = |iri: &str, as_term: Binding| match db_for_encode.encode_iri(iri) {
@@ -1705,6 +1762,9 @@ impl PropertyPathOperator {
                     // graphs are active. An id that cannot be resolved is an error, not
                     // an unbound endpoint.
                     Some(b @ Binding::EncodedSid { s_id, .. }) => {
+                        if let Some(node) = known.nodes.get(s_id) {
+                            return Ok(Endpoint::Node(node.clone()));
+                        }
                         let view = ctx.store_term_view().ok_or_else(|| {
                             QueryError::Internal(format!(
                                 "property path endpoint {b:?} has no store to decode it"
@@ -1713,7 +1773,12 @@ impl PropertyPathOperator {
                         let iri = view
                             .resolve_subject_iri(*s_id)
                             .map_err(|e| QueryError::from_io("property path endpoint", e))?;
-                        iri_endpoint(&iri, b.clone())
+                        let endpoint = iri_endpoint(&iri, b.clone());
+                        if let Endpoint::Node(node) = &endpoint {
+                            known.hold(1, self.max_visited);
+                            known.nodes.insert(*s_id, node.clone());
+                        }
+                        endpoint
                     }
                     // A predicate the scan reached in predicate position (`ex:s1 ?p ?o .
                     // ?p ex:parentProp+ ?super`).
@@ -1754,11 +1819,11 @@ impl PropertyPathOperator {
         match (subj_sid, obj_sid) {
             (Some(start), None) => {
                 // Subject bound, object unbound -> forward traversal
-                let reachable = self.traverse_forward_bindings(ctx, &start).await?;
+                let reachable = self.reached(ctx, Some(&start), None, known).await?;
 
                 // Build output rows
                 let mut rows = Vec::with_capacity(reachable.len());
-                for obj in reachable {
+                for obj in reachable.iter() {
                     let mut row: Vec<Binding> = Vec::with_capacity(self.in_schema.len());
                     // Copy child bindings
                     for var in self.in_schema.iter() {
@@ -1778,10 +1843,10 @@ impl PropertyPathOperator {
             }
             (None, Some(target)) => {
                 // Object bound, subject unbound -> backward traversal
-                let sources = self.traverse_backward_bindings(ctx, &target).await?;
+                let sources = self.reached(ctx, None, Some(&target), known).await?;
 
                 let mut rows = Vec::with_capacity(sources.len());
-                for subj in sources {
+                for subj in sources.iter() {
                     let mut row: Vec<Binding> = Vec::with_capacity(self.in_schema.len());
                     for var in self.in_schema.iter() {
                         if let Some(col) = child_batch.column(*var) {
@@ -1800,8 +1865,10 @@ impl PropertyPathOperator {
             }
             (Some(start), Some(target)) => {
                 // Both bound -> reachability filter
-                let exists = self.path_exists(ctx, &start, &target).await?;
-                if exists {
+                let found = self
+                    .reached(ctx, Some(&start), Some(&target), known)
+                    .await?;
+                if !found.is_empty() {
                     // Keep this row unchanged
                     let mut row: Vec<Binding> = Vec::with_capacity(self.in_schema.len());
                     for var in self.in_schema.iter() {
@@ -1866,6 +1933,7 @@ impl Operator for PropertyPathOperator {
             // Unseeded mode: execute traversal now
             self.execute_unseeded(ctx).await?;
         }
+        self.reached = Reached::default();
         self.state = OperatorState::Open;
         Ok(())
     }
@@ -1970,10 +2038,11 @@ impl Operator for PropertyPathOperator {
 
             // Process rows from current child batch
             let mut all_rows: Vec<Vec<Binding>> = Vec::new();
+            let mut known = std::mem::take(&mut self.reached);
 
             while self.current_child_row < child_batch.len() {
                 let rows = self
-                    .process_correlated_row(ctx, child_batch, self.current_child_row)
+                    .process_correlated_row(&mut known, ctx, child_batch, self.current_child_row)
                     .await?;
                 self.current_child_row += 1;
                 all_rows.extend(rows);
@@ -1983,6 +2052,8 @@ impl Operator for PropertyPathOperator {
                     break;
                 }
             }
+
+            self.reached = known;
 
             // Clear current batch if exhausted
             if self.current_child_row >= child_batch.len() {
@@ -2031,6 +2102,7 @@ impl Operator for PropertyPathOperator {
         }
         self.results_buffer = None;
         self.current_child_batch = None;
+        self.reached = Reached::default();
         self.state = OperatorState::Closed;
     }
 
@@ -2192,7 +2264,12 @@ mod tests {
         let snapshot = fluree_db_core::LedgerSnapshot::genesis("test:main");
         let vars = crate::var_registry::VarRegistry::new();
         let ctx = ExecutionContext::new(&snapshot, &vars);
-        let result = futures::executor::block_on(op.process_correlated_row(&ctx, &child, 0));
+        let result = futures::executor::block_on(op.process_correlated_row(
+            &mut Reached::default(),
+            &ctx,
+            &child,
+            0,
+        ));
         assert!(
             matches!(&result, Err(e) if e.to_string().contains("property path endpoint")),
             "{result:?}"
@@ -2226,8 +2303,13 @@ mod tests {
                 Ref::Var(VarId(1)),
             );
             let op = PropertyPathOperator::with_defaults(None, pattern);
-            let rows = futures::executor::block_on(op.process_correlated_row(&ctx, &child, 0))
-                .expect("rows");
+            let rows = futures::executor::block_on(op.process_correlated_row(
+                &mut Reached::default(),
+                &ctx,
+                &child,
+                0,
+            ))
+            .expect("rows");
             assert!(rows.is_empty(), "{modifier:?}: {rows:?}");
         }
     }

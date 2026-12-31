@@ -1458,6 +1458,18 @@ pub fn estimate_pattern(
     }
 }
 
+/// Whether `patterns` only compute and test values, all from what `bound` or
+/// they themselves bind: one row at most for each row they are given.
+fn only_computes(patterns: &[Pattern], bound: &HashSet<VarId>) -> bool {
+    let made: HashSet<VarId> = patterns.iter().flat_map(Pattern::produced_vars).collect();
+    patterns.iter().all(|p| {
+        matches!(p, Pattern::Filter(_) | Pattern::Bind { .. })
+            && deferred_required_vars(p)
+                .iter()
+                .all(|v| bound.contains(v) || made.contains(v))
+    })
+}
+
 /// Estimate cardinality for a sequence of patterns (UNION branch or subquery body).
 ///
 /// Uses a context-aware multiplicative model: tracks which variables become bound as
@@ -1691,9 +1703,13 @@ pub(crate) fn estimate_branch_cardinality_from(
         // pushed it behind every real scan; the correlated UnionOperator then
         // rebuilt and re-ran all three branches once per driving row.
         //
-        // With no sized source (only OPTIONAL/MINUS/FILTER/BIND) nothing is known,
-        // so the unknown-scan default still applies.
-        return if has_sized_source {
+        // Nor does one that only computes from what is bound already
+        // (`{ BIND(?said AS ?called) } UNION …`): it is the row it is given. One
+        // whose inputs are still to come is not, or it would run before them.
+        //
+        // With no sized source otherwise (only OPTIONAL/MINUS, or inputs not
+        // bound) nothing is known, so the unknown-scan default still applies.
+        return if has_sized_source || only_computes(patterns, outer_bound) {
             non_triple_estimate.max(HIGHLY_SELECTIVE)
         } else {
             DEFAULT_PROPERTY_SCAN_SELECTIVITY * non_triple_estimate
