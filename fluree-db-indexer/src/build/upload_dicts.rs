@@ -30,7 +30,7 @@ use crate::error::{IndexerError, Result};
 use crate::run_index;
 
 use super::types::UploadedDicts;
-use super::upload::upload_dict_file;
+use super::upload::{upload_dict_file, Uploads};
 
 /// Magic for `subjects.sids` (`SSM1`); mirrors `dict_io::write_subject_sid_map`.
 const SID_MAP_MAGIC: [u8; 4] = *b"SSM1";
@@ -279,9 +279,7 @@ where
     F: FnMut() -> Result<Option<SubjectEntry>>,
 {
     use fluree_db_binary_index::dict::forward_pack::KIND_SUBJECT_FWD;
-    use fluree_db_binary_index::dict::pack_builder::{
-        pack_target_bytes, DEFAULT_TARGET_PAGE_BYTES,
-    };
+    use fluree_db_binary_index::dict::pack_builder::pack_target_bytes;
     use fluree_db_core::{ContentKind, DictKind};
 
     let kind = ContentKind::DictBlob {
@@ -292,93 +290,87 @@ where
     // fewer packs, and a small namespace produces one pack either way.
     let target_pack_bytes = pack_target_bytes(fwd.len() as u64);
 
-    let mut subject_fwd_ns_packs: Vec<(u16, Vec<PackBranchEntry>)> = Vec::new();
+    let mut packs = Uploads::new();
     let mut current_ns: Option<u16> = None;
-    let mut current_pack_refs: Vec<PackBranchEntry> = Vec::new();
-    let mut current_entries: Vec<(u64, &[u8])> = Vec::new();
-    let mut current_pack_est = 0usize;
+    let mut entries: Vec<(u64, &[u8])> = Vec::new();
+    let mut pack_est = 0usize;
 
     while let Some(entry) = next_entry()? {
-        let ns_code = entry.ns_code;
-        let local_id = SubjectId::from_u64(entry.sid).local_id();
         let suffix =
             &fwd[entry.suf_off as usize..(entry.suf_off as usize + entry.suf_len as usize)];
-
-        if current_ns != Some(ns_code) {
-            if let Some(prev_ns) = current_ns {
-                if !current_entries.is_empty() {
-                    let (bytes, first_id, last_id) = build_forward_pack_artifact(
-                        &current_entries,
-                        KIND_SUBJECT_FWD,
-                        prev_ns,
-                        DEFAULT_TARGET_PAGE_BYTES,
-                    )
-                    .map_err(|e| IndexerError::StorageWrite(format!("subject pack build: {e}")))?;
-                    let cas_result = content_store
-                        .put(kind, &bytes)
-                        .await
-                        .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-                    current_pack_refs.push(PackBranchEntry {
-                        first_id,
-                        last_id,
-                        pack_cid: cas_result,
-                    });
-                    current_entries.clear();
-                    current_pack_est = 0;
-                }
-                subject_fwd_ns_packs.push((prev_ns, std::mem::take(&mut current_pack_refs)));
-            }
-            current_ns = Some(ns_code);
-        }
-
-        current_pack_est += suffix.len() + 4;
-        current_entries.push((local_id, suffix));
-
-        if current_pack_est >= target_pack_bytes {
-            let (bytes, first_id, last_id) = build_forward_pack_artifact(
-                &current_entries,
+        if let Some(ns) =
+            current_ns.filter(|ns| *ns != entry.ns_code || pack_est >= target_pack_bytes)
+        {
+            push_forward_pack(
+                &mut packs,
+                content_store,
+                kind,
                 KIND_SUBJECT_FWD,
-                ns_code,
-                DEFAULT_TARGET_PAGE_BYTES,
+                ns,
+                &entries,
             )
-            .map_err(|e| IndexerError::StorageWrite(format!("subject pack build: {e}")))?;
-            let cas_result = content_store
+            .await?;
+            entries.clear();
+            pack_est = 0;
+        }
+        current_ns = Some(entry.ns_code);
+        pack_est += suffix.len() + 4;
+        entries.push((SubjectId::from_u64(entry.sid).local_id(), suffix));
+    }
+    if let Some(ns) = current_ns {
+        push_forward_pack(
+            &mut packs,
+            content_store,
+            kind,
+            KIND_SUBJECT_FWD,
+            ns,
+            &entries,
+        )
+        .await?;
+    }
+
+    let mut by_ns: Vec<(u16, Vec<PackBranchEntry>)> = Vec::new();
+    for (ns, pack) in packs.finish().await? {
+        match by_ns.last_mut() {
+            Some((last, packs)) if *last == ns => packs.push(pack),
+            _ => by_ns.push((ns, vec![pack])),
+        }
+    }
+    Ok(by_ns)
+}
+
+/// Build one forward pack of `entries`, all of `ns_code`, and start its upload.
+async fn push_forward_pack<'a>(
+    packs: &mut Uploads<'a, (u16, PackBranchEntry)>,
+    content_store: &'a dyn ContentStore,
+    kind: fluree_db_core::ContentKind,
+    pack_kind: u8,
+    ns_code: u16,
+    entries: &[(u64, &[u8])],
+) -> Result<()> {
+    let (bytes, first_id, last_id) = build_forward_pack_artifact(
+        entries,
+        pack_kind,
+        ns_code,
+        fluree_db_binary_index::dict::pack_builder::DEFAULT_TARGET_PAGE_BYTES,
+    )
+    .map_err(|e| IndexerError::StorageWrite(format!("forward pack build: {e}")))?;
+    packs
+        .push(bytes.len(), async move {
+            let pack_cid = content_store
                 .put(kind, &bytes)
                 .await
                 .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-            current_pack_refs.push(PackBranchEntry {
-                first_id,
-                last_id,
-                pack_cid: cas_result,
-            });
-            current_entries.clear();
-            current_pack_est = 0;
-        }
-    }
-
-    if let Some(ns_code) = current_ns {
-        if !current_entries.is_empty() {
-            let (bytes, first_id, last_id) = build_forward_pack_artifact(
-                &current_entries,
-                KIND_SUBJECT_FWD,
+            Ok((
                 ns_code,
-                DEFAULT_TARGET_PAGE_BYTES,
-            )
-            .map_err(|e| IndexerError::StorageWrite(format!("subject pack build: {e}")))?;
-            let cas_result = content_store
-                .put(kind, &bytes)
-                .await
-                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-            current_pack_refs.push(PackBranchEntry {
-                first_id,
-                last_id,
-                pack_cid: cas_result,
-            });
-        }
-        subject_fwd_ns_packs.push((ns_code, current_pack_refs));
-    }
-
-    Ok(subject_fwd_ns_packs)
+                PackBranchEntry {
+                    first_id,
+                    last_id,
+                    pack_cid,
+                },
+            ))
+        })
+        .await
 }
 
 /// Build the subject reverse tree by draining `next_entry`. Entries must arrive
@@ -396,7 +388,7 @@ where
     use fluree_db_binary_index::dict::key_scheme::{KeyScheme, RawGroups};
     use fluree_db_core::DictKind;
 
-    let mut tree = ReverseTreeWriter::new(DictKind::SubjectReverse, KeyScheme::Raw);
+    let mut tree = ReverseTreeWriter::new(content_store, DictKind::SubjectReverse, KeyScheme::Raw);
     let mut key: Vec<u8> = Vec::new();
     while let Some(entry) = next_entry()? {
         let suffix =
@@ -404,46 +396,50 @@ where
         key.clear();
         key.extend_from_slice(&entry.ns_code.to_be_bytes());
         key.extend_from_slice(suffix);
-        tree.push(content_store, &key, entry.sid).await?;
+        tree.push(&key, entry.sid).await?;
     }
-    tree.finish(content_store, RawGroups::default()).await
+    tree.finish(RawGroups::default()).await
 }
 
 /// Writes a reverse tree's leaves as its keys arrive, strictly ascending, in
 /// the format `LeafFormat::for_tree` gives its dictionary and key scheme,
 /// cutting each where a `DLR1` leaf of the same keys would reach the target
 /// size.
-struct ReverseTreeWriter {
+struct ReverseTreeWriter<'a> {
+    content_store: &'a dyn ContentStore,
     kind: fluree_db_core::ContentKind,
     scheme: fluree_db_binary_index::dict::key_scheme::KeyScheme,
     writer: fluree_db_binary_index::dict::reverse_leaf::LeafWriter,
     chunk_bytes: usize,
     first_key: Vec<u8>,
     last_key: Vec<u8>,
-    leaf_cids: Vec<ContentId>,
+    uploads: Uploads<'a, ContentId>,
+    /// Each leaf's entry, its address left for [`Self::finish`].
     leaves: Vec<fluree_db_binary_index::dict::branch::BranchLeafEntry>,
 }
 
-impl ReverseTreeWriter {
+impl<'a> ReverseTreeWriter<'a> {
     fn new(
+        content_store: &'a dyn ContentStore,
         dict: fluree_db_core::DictKind,
         scheme: fluree_db_binary_index::dict::key_scheme::KeyScheme,
     ) -> Self {
         use fluree_db_binary_index::dict::reverse_leaf::LeafFormat;
         Self {
+            content_store,
             kind: fluree_db_core::ContentKind::DictBlob { dict },
             scheme,
             writer: LeafFormat::for_tree(dict, scheme).writer(),
             chunk_bytes: 0,
             first_key: Vec::new(),
             last_key: Vec::new(),
-            leaf_cids: Vec::new(),
+            uploads: Uploads::new(),
             leaves: Vec::new(),
         }
     }
 
     /// Add the next key, uploading a leaf when one fills.
-    async fn push(&mut self, content_store: &dyn ContentStore, key: &[u8], id: u64) -> Result<()> {
+    async fn push(&mut self, key: &[u8], id: u64) -> Result<()> {
         let started = !self.writer.is_empty() || !self.leaves.is_empty();
         if started && key <= self.last_key.as_slice() {
             return Err(IndexerError::StorageWrite(format!(
@@ -460,30 +456,28 @@ impl ReverseTreeWriter {
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         if self.chunk_bytes >= fluree_db_binary_index::dict::builder::DEFAULT_TARGET_LEAF_BYTES {
-            self.flush(content_store).await?;
+            self.flush().await?;
         }
         Ok(())
     }
 
-    async fn flush(&mut self, content_store: &dyn ContentStore) -> Result<()> {
+    async fn flush(&mut self) -> Result<()> {
         if self.writer.is_empty() {
             return Ok(());
         }
         let entry_count = self.writer.entry_count();
         let leaf_bytes = self.writer.finish();
         self.chunk_bytes = 0;
-        let cid = content_store
-            .put(self.kind, &leaf_bytes)
-            .await
-            .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
+        self.uploads
+            .put(self.content_store, self.kind, leaf_bytes)
+            .await?;
         self.leaves
             .push(fluree_db_binary_index::dict::branch::BranchLeafEntry {
                 first_key: std::mem::take(&mut self.first_key),
                 last_key: self.last_key.clone(),
                 entry_count,
-                address: cid.to_string(),
+                address: String::new(),
             });
-        self.leaf_cids.push(cid);
         Ok(())
     }
 
@@ -491,24 +485,25 @@ impl ReverseTreeWriter {
     /// `raw_groups`.
     async fn finish(
         mut self,
-        content_store: &dyn ContentStore,
         raw_groups: fluree_db_binary_index::dict::key_scheme::RawGroups,
     ) -> Result<DictTreeRefs> {
-        self.flush(content_store).await?;
+        self.flush().await?;
+        let leaves = self.uploads.finish().await?;
+        for (entry, cid) in self.leaves.iter_mut().zip(&leaves) {
+            entry.address = cid.to_string();
+        }
         let branch = fluree_db_binary_index::dict::branch::DictBranch {
             leaves: self.leaves,
             key_scheme: self.scheme,
             raw_groups,
             layer_starts: Vec::new(),
         };
-        let branch = content_store
+        let branch = self
+            .content_store
             .put(self.kind, &branch.encode())
             .await
             .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-        Ok(DictTreeRefs {
-            branch,
-            leaves: self.leaf_cids,
-        })
+        Ok(DictTreeRefs { branch, leaves })
     }
 }
 
@@ -523,9 +518,7 @@ where
     F: FnMut() -> Result<Option<StringEntry>>,
 {
     use fluree_db_binary_index::dict::forward_pack::KIND_STRING_FWD;
-    use fluree_db_binary_index::dict::pack_builder::{
-        pack_target_bytes, DEFAULT_TARGET_PAGE_BYTES,
-    };
+    use fluree_db_binary_index::dict::pack_builder::pack_target_bytes;
     use fluree_db_core::{ContentKind, DictKind};
 
     let kind = ContentKind::DictBlob {
@@ -536,53 +529,46 @@ where
     // large enough that a fixed target would run the routing table into its
     // u16 cap.
     let target_pack_bytes = pack_target_bytes(fwd.len() as u64);
-    let mut pack_refs = Vec::new();
+    let mut packs = Uploads::new();
     let mut entries: Vec<(u64, &[u8])> = Vec::new();
     let mut pack_est = 0usize;
 
     while let Some(entry) = next_entry()? {
-        let bytes = &fwd[entry.off as usize..(entry.off as usize + entry.len as usize)];
-        pack_est += bytes.len() + 4;
-        entries.push((entry.id, bytes));
-
         if pack_est >= target_pack_bytes {
-            let (bytes, first_id, last_id) = build_forward_pack_artifact(
-                &entries,
+            push_forward_pack(
+                &mut packs,
+                content_store,
+                kind,
                 KIND_STRING_FWD,
                 0,
-                DEFAULT_TARGET_PAGE_BYTES,
+                &entries,
             )
-            .map_err(|e| IndexerError::StorageWrite(format!("string pack build: {e}")))?;
-            let cas_result = content_store
-                .put(kind, &bytes)
-                .await
-                .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-            pack_refs.push(PackBranchEntry {
-                first_id,
-                last_id,
-                pack_cid: cas_result,
-            });
+            .await?;
             entries.clear();
             pack_est = 0;
         }
+        let bytes = &fwd[entry.off as usize..(entry.off as usize + entry.len as usize)];
+        pack_est += bytes.len() + 4;
+        entries.push((entry.id, bytes));
     }
-
     if !entries.is_empty() {
-        let (bytes, first_id, last_id) =
-            build_forward_pack_artifact(&entries, KIND_STRING_FWD, 0, DEFAULT_TARGET_PAGE_BYTES)
-                .map_err(|e| IndexerError::StorageWrite(format!("string pack build: {e}")))?;
-        let cas_result = content_store
-            .put(kind, &bytes)
-            .await
-            .map_err(|e| IndexerError::StorageWrite(e.to_string()))?;
-        pack_refs.push(PackBranchEntry {
-            first_id,
-            last_id,
-            pack_cid: cas_result,
-        });
+        push_forward_pack(
+            &mut packs,
+            content_store,
+            kind,
+            KIND_STRING_FWD,
+            0,
+            &entries,
+        )
+        .await?;
     }
 
-    Ok(pack_refs)
+    Ok(packs
+        .finish()
+        .await?
+        .into_iter()
+        .map(|(_, pack)| pack)
+        .collect())
 }
 
 /// The bytes of a string entry in the `.fwd` file.
@@ -650,7 +636,7 @@ where
         scheme,
         raw: &raw_groups,
     };
-    let mut tree = ReverseTreeWriter::new(DictKind::StringReverse, scheme);
+    let mut tree = ReverseTreeWriter::new(content_store, DictKind::StringReverse, scheme);
     let mut order: KeyOrder<&[u8]> = KeyOrder::new(scheme, raw_groups.clone());
     let mut next_entry = entries()?;
     let mut batch: Vec<StringEntry> = Vec::with_capacity(HASH_BATCH);
@@ -682,7 +668,7 @@ where
                 .push_hashed(string_at(fwd, entry), entry.id, hash)
                 .map_err(invalid)?;
             while let Some(id) = order.pop_into(&mut key) {
-                tree.push(content_store, &key, id).await?;
+                tree.push(&key, id).await?;
             }
         }
         if batch.len() < HASH_BATCH {
@@ -691,9 +677,9 @@ where
     }
     order.finish();
     while let Some(id) = order.pop_into(&mut key) {
-        tree.push(content_store, &key, id).await?;
+        tree.push(&key, id).await?;
     }
-    tree.finish(content_store, raw_groups).await
+    tree.finish(raw_groups).await
 }
 
 ///
