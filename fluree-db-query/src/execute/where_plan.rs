@@ -1750,6 +1750,49 @@ fn unsettled_vars(
         .collect()
 }
 
+/// The BINDs a join chain starts from: those a triple reads and `settled`
+/// admits, with the BINDs they read.
+///
+/// `reorder_patterns` costs the triples with such a variable bound. Held back
+/// instead, the BIND is a check on what the first scan found: `VALUES ?said
+/// { … } BIND(STRLANG(?said, "en") AS ?name) ?c ex:name ?name` paired every
+/// text in the table with every name the ledger holds. Run first, each row
+/// looks its own name up.
+///
+/// Only a BIND whose value names one term ([`Expression::names_one_term`]): any
+/// other is looked up by value, and the check compares terms. A row its
+/// expression has no value for stays unbound, and the triple binds it either way.
+fn seeding_binds(
+    binds: &[BindPattern],
+    triples: &[TriplePattern],
+    settled: &Settled,
+) -> HashSet<VarId> {
+    let mut known = settled.clone();
+    let mut candidates: Vec<&BindPattern> = Vec::new();
+    for bind in binds {
+        if known.admits(&bind.required_vars)
+            && bind.expr.names_one_term()
+            && !bind.expr.contains_bnode()
+            && expression_is_duplication_safe(&bind.expr)
+        {
+            known.bound.insert(bind.var);
+            candidates.push(bind);
+        }
+    }
+    let mut read: HashSet<VarId> = triples
+        .iter()
+        .flat_map(TriplePattern::referenced_vars)
+        .collect();
+    let mut seeding = HashSet::new();
+    for bind in candidates.into_iter().rev() {
+        if read.contains(&bind.var) {
+            read.extend(&bind.required_vars);
+            seeding.insert(bind.var);
+        }
+    }
+    seeding
+}
+
 /// Build an operator tree for a sequential scan/join block of triples.
 ///
 /// Applies VALUES first (if any), then iterates triples building scan/join
@@ -1781,9 +1824,32 @@ fn build_sequential_join_block(
         operator = apply_values(operator, block_values);
     }
 
-    let mut settled = Settled::all(bound_vars_from_operator(&operator));
+    let mut settled = Settled {
+        bound: bound_vars_from_operator(&operator),
+        unsettled: unsettled_vars(triples, &vec![false; triples.len()], &guaranteed),
+    };
     let mut pending_binds = pending_binds;
     let mut pending_filters = pending_filters;
+
+    let seeding = seeding_binds(&pending_binds, triples, &settled);
+    if !seeding.is_empty() {
+        let (first, rest): (Vec<_>, Vec<_>) = pending_binds
+            .into_iter()
+            .partition(|bind| seeding.contains(&bind.var));
+        let (child, unplaced, filters) = apply_eligible_binds(
+            get_or_empty_seed(operator),
+            &mut settled,
+            first,
+            pending_filters,
+            &pushdown.consumed_indices,
+            None,
+            ctx.planning,
+        );
+        operator = Some(child);
+        pending_binds = unplaced;
+        pending_binds.extend(rest);
+        pending_filters = filters;
+    }
 
     // Base required vars from the post-WHERE pipeline (SELECT, ORDER BY, etc.).
     // Computed once; filter/bind vars are added per-step using only remaining items.
@@ -3011,7 +3077,25 @@ pub fn build_where_operators_seeded_with_needed(
                     operator = Some(Box::new(EmptyOperator::new()));
                 }
 
-                let has_upstream_seed = operator.is_some();
+                // A property join reads its star whole and takes the VALUES
+                // after it. Rows that name what the star holds look it up.
+                let values_seed = !block.values.is_empty() && {
+                    let vars: HashSet<VarId> =
+                        block.values.iter().flat_map(|vp| vp.vars.clone()).collect();
+                    let certain = (block.values.iter())
+                        .flat_map(ValuesPattern::bound_in_every_row)
+                        .collect();
+                    let triples = &triples_for_exec;
+                    let settled = Settled {
+                        unsettled: unsettled_vars(triples, &vec![false; triples.len()], &certain),
+                        bound: vars,
+                    };
+                    let seeding = seeding_binds(&pending_binds, triples, &settled);
+                    pending_binds
+                        .iter()
+                        .any(|bind| seeding.contains(&bind.var) && !bind.required_vars.is_empty())
+                };
+                let has_upstream_seed = operator.is_some() || values_seed;
                 let (property_join_plan, property_join_tail) = analyze_property_join_plan(
                     patterns,
                     end,

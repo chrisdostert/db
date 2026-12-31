@@ -3453,6 +3453,7 @@ fn demote_disconnected_class_anchors(
     remaining: &[RankedPattern],
     bound_vars: &HashSet<VarId>,
     anchor_vars: &HashSet<VarId>,
+    deferred: &[DeferredPattern],
 ) -> Vec<usize> {
     let pipeline_active = !bound_vars.is_empty() || !anchor_vars.is_empty();
     let connected = |rp: &RankedPattern| {
@@ -3474,7 +3475,8 @@ fn demote_disconnected_class_anchors(
     let has_non_chain_alt = remaining
         .iter()
         .any(|rp| connected(rp) && !is_annotation_chain_triple(&rp.pattern));
-    let table_leads = (0..remaining.len()).any(|k| leads_to_lookups(k, remaining, bound_vars));
+    let table_leads =
+        (0..remaining.len()).any(|k| leads_to_lookups(k, remaining, bound_vars, deferred));
     let demoted: Vec<usize> = base_pool
         .iter()
         .copied()
@@ -3496,17 +3498,47 @@ fn demote_disconnected_class_anchors(
     }
 }
 
+/// The variables the rows of `remaining[k]` name terms for: its own, and what
+/// a waiting `BIND` makes of them that is looked up as they are
+/// (`where_plan::seeding_binds`).
+fn names(
+    k: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    deferred: &[DeferredPattern],
+) -> HashSet<VarId> {
+    let mut own: HashSet<VarId> = remaining[k].pattern.produced_vars().into_iter().collect();
+    while let Some(var) = deferred.iter().find_map(|dp| match &dp.pattern {
+        Pattern::Bind { var, expr } => {
+            let known = |v: &VarId| own.contains(v) || bound_vars.contains(v);
+            (!own.contains(var)
+                && expr.names_one_term()
+                && dp.required_vars.iter().any(|v| own.contains(v))
+                && dp.required_vars.iter().all(known))
+            .then_some(*var)
+        }
+        _ => None,
+    }) {
+        own.insert(var);
+    }
+    own
+}
+
 /// Whether `remaining[k]` is a `VALUES` table some pattern joins, and looks up
 /// by its rows ([`leads_to_scans`]).
-fn leads_to_lookups(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
-    let table = &remaining[k].pattern;
-    let own: HashSet<VarId> = table.produced_vars().into_iter().collect();
-    matches!(table, Pattern::Values { .. })
+fn leads_to_lookups(
+    k: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    deferred: &[DeferredPattern],
+) -> bool {
+    let own = names(k, remaining, bound_vars, deferred);
+    matches!(remaining[k].pattern, Pattern::Values { .. })
         && remaining
             .iter()
             .enumerate()
             .any(|(i, rp)| i != k && pattern_shares_variables(&rp.pattern, &own))
-        && !leads_to_scans(k, remaining, bound_vars)
+        && !leads_to_scans(k, remaining, bound_vars, deferred)
 }
 
 /// Whether every pattern the `VALUES` table `remaining[k]` joins still scans once
@@ -3515,8 +3547,13 @@ fn leads_to_lookups(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<
 /// read whole, whatever else narrows the subjects waiting to discard their
 /// rows. A table nothing joins leads nowhere, and another table or a
 /// sub-select, evaluated once whichever seeds, tells nothing.
-fn leads_to_scans(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
-    let own: HashSet<VarId> = remaining[k].pattern.produced_vars().into_iter().collect();
+fn leads_to_scans(
+    k: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+    deferred: &[DeferredPattern],
+) -> bool {
+    let own = names(k, remaining, bound_vars, deferred);
     let bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
     let mut joins = remaining
         .iter()
@@ -3559,6 +3596,7 @@ fn keep_table_that_leads_to_least(
     remaining: &[RankedPattern],
     bound_vars: &HashSet<VarId>,
     stats: Option<&StatsView>,
+    deferred: &[DeferredPattern],
 ) -> Vec<usize> {
     let tables: Vec<usize> = pool
         .iter()
@@ -3574,8 +3612,8 @@ fn keep_table_that_leads_to_least(
     let leads: HashMap<usize, f64> = tables
         .into_iter()
         .filter_map(|k| {
-            let rows = table_leads_to(k, remaining, bound_vars, stats)?;
-            let scans = leads_to_scans(k, remaining, bound_vars);
+            let rows = table_leads_to(k, remaining, bound_vars, stats, deferred)?;
+            let scans = leads_to_scans(k, remaining, bound_vars, deferred);
             Some((k, if scans { f64::INFINITY } else { rows }))
         })
         .collect();
@@ -3601,11 +3639,12 @@ fn table_leads_to(
     remaining: &[RankedPattern],
     bound_vars: &HashSet<VarId>,
     stats: Option<&StatsView>,
+    deferred: &[DeferredPattern],
 ) -> Option<f64> {
     let Pattern::Values { vars, rows } = &remaining[k].pattern else {
         return None;
     };
-    let own: HashSet<VarId> = vars.iter().copied().collect();
+    let own = names(k, remaining, bound_vars, deferred);
     let mut bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
     let mut steps: Vec<&RankedPattern> = remaining
         .iter()
@@ -3699,7 +3738,7 @@ fn rank_seed_candidates(
     let rank = |k: usize, estimate: f64| match &remaining[k].pattern {
         table @ Pattern::Values { .. }
             if !pattern_shares_variables(table, bound_vars)
-                && leads_to_scans(k, remaining, bound_vars) =>
+                && leads_to_scans(k, remaining, bound_vars, deferred) =>
         {
             estimate * DEFAULT_PROPERTY_SCAN_SELECTIVITY
         }
@@ -3917,8 +3956,9 @@ fn try_place_source(
 
     let has_bound = !bound_vars.is_empty();
     let base_pool = connected_or_fallback_pool(remaining, bound_vars);
-    let pool = demote_disconnected_class_anchors(base_pool, remaining, bound_vars, anchor_vars);
-    let pool = keep_table_that_leads_to_least(pool, remaining, bound_vars, stats);
+    let pool =
+        demote_disconnected_class_anchors(base_pool, remaining, bound_vars, anchor_vars, deferred);
+    let pool = keep_table_that_leads_to_least(pool, remaining, bound_vars, stats, deferred);
 
     let best_idx = pool.into_iter().min_by(|&i, &j| {
         rank_seed_candidates(i, j, remaining, bound_vars, stats, has_bound, deferred)

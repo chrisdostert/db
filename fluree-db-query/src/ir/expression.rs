@@ -680,6 +680,38 @@ impl Expression {
         )
     }
 
+    /// Whether each value of this expression, if it has one, names one term
+    /// only: an IRI, or text with its language or datatype. A number does not:
+    /// a probe for `1` also finds `1.0`, which is another term.
+    pub fn names_one_term(&self) -> bool {
+        match self {
+            Expression::Const(value) => matches!(value, FlakeValue::String(_)),
+            Expression::Call { func, args } => match func {
+                Function::Iri
+                | Function::Str
+                | Function::StrLang
+                | Function::XsdString
+                | Function::Concat
+                | Function::Substr
+                | Function::StrBefore
+                | Function::StrAfter
+                | Function::Replace
+                | Function::ReplaceAll
+                | Function::Ucase
+                | Function::Lcase
+                | Function::NormalizeUnicode
+                | Function::EncodeForUri
+                | Function::Trim
+                | Function::LTrim
+                | Function::RTrim => true,
+                Function::If => args.iter().skip(1).all(Expression::names_one_term),
+                Function::Coalesce => args.iter().all(Expression::names_one_term),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether this expression contains a `BNODE(...)` call.
     ///
     /// `BNODE` is *solution-scoped* (SPARQL 1.1 §17.4.2.9): its result

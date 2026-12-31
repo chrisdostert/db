@@ -577,3 +577,122 @@ async fn bind_feeds_the_union_whose_branches_read_its_target() {
         vec![vec![s("n0")], vec![s("n2")]]
     );
 }
+
+/// Names each with a language, and one text also held without one.
+async fn seed_names(fluree: &fluree_db_api::Fluree, indexed: bool) {
+    let graph: Vec<JsonValue> = (0..2000)
+        .map(|i| {
+            json!({
+                "@id": format!("ex:town{i}"),
+                "@type": "ex:Town",
+                "ex:name": [{"@value": format!("Town {}", i / 2), "@language": "en"}],
+                "ex:state": {"@id": format!("ex:state{}", i % 7)},
+                "ex:size": i % 10,
+            })
+        })
+        .chain([
+            json!({"@id": "ex:plain", "@type": "ex:Town", "ex:name": "Town 3",
+            "ex:state": {"@id": "ex:state1"}}),
+        ])
+        .collect();
+    fluree
+        .insert(
+            genesis_ledger(fluree, LEDGER_ID).await,
+            &json!({"@context": {"ex": "http://example.org/ns/"}, "@graph": graph}),
+        )
+        .await
+        .expect("seed insert");
+    if indexed {
+        crate::support::rebuild_and_publish_index(fluree, LEDGER_ID).await;
+    }
+}
+
+/// A name computed from each row of a table is looked up: held back until the
+/// triple's scan, the BIND paired every row with every name. It finds what the
+/// same names written out find, whatever else the group asks of them.
+#[tokio::test]
+async fn a_computed_name_is_looked_up_not_compared_with_every_name() {
+    let said: String = (0..400)
+        .map(|i| format!("\"{} {i}\" ", if i % 2 == 0 { "Town" } else { "TOWN" }))
+        .collect();
+    let named: String = (0..400)
+        .step_by(2)
+        .map(|i| format!("\"Town {i}\"@en "))
+        .collect();
+    for indexed in [false, true] {
+        let fluree = FlureeBuilder::memory().build_memory();
+        seed_names(&fluree, indexed).await;
+        for tail in [
+            "",
+            "; ex:state ?s",
+            "; a ex:Town",
+            "; a ex:Town ; ex:state ?s ; ex:size ?n",
+            // What the path reaches is less than the table: it still waits.
+            "; a/<http://www.w3.org/2000/01/rdf-schema#subClassOf>* ex:Town ; ex:state ?s",
+        ] {
+            let computed = format!(
+                "SELECT ?c WHERE {{ VALUES ?said {{ {said} }}
+                   BIND(STRLANG(?said, \"en\") AS ?name) ?c ex:name ?name {tail} }}"
+            );
+            let written =
+                format!("SELECT ?c WHERE {{ VALUES ?name {{ {named} }} ?c ex:name ?name {tail} }}");
+            let (found, fuel) = rows_and_fuel(&fluree, &computed, &["c"]).await;
+            assert_eq!(found.len(), 400, "indexed={indexed} {tail}");
+            let (same, least) = rows_and_fuel(&fluree, &written, &["c"]).await;
+            assert_eq!(found, same, "{tail}");
+            if indexed {
+                let ops = plan_ops(&fluree, &computed).await;
+                let at = |of: &str| ops.iter().position(|op| op.starts_with(of));
+                assert!(
+                    at("BindOperator") > at("NestedLoopJoinOperator")
+                        || at("BindOperator") > at("HashJoinOperator"),
+                    "the BIND runs below the joins: {ops:?}"
+                );
+                assert!(
+                    fuel <= least,
+                    "computed costs no more than written out: {tail}: {fuel} of {least}, {ops:?}"
+                );
+            }
+        }
+    }
+}
+
+/// What a BIND that starts the chain must keep: a number stays a check of the
+/// term, a text without a value leaves its row to the triple, and one text in
+/// two languages stays two names.
+#[tokio::test]
+async fn a_computed_term_is_the_term_the_check_compares() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    seed_names(&fluree, true).await;
+    let count = |body: &'static str| {
+        let fluree = &fluree;
+        async move { rows(fluree, body, &["c"]).await.len() }
+    };
+    let tagged = "SELECT ?c WHERE { VALUES ?said { \"Town 3\" }
+        BIND(STRLANG(?said, \"en\") AS ?name) ?c ex:name ?name }";
+    assert_eq!(count(tagged).await, 2);
+    let upper = "SELECT ?c WHERE { VALUES ?said { \"Town 3\" }
+        BIND(STRLANG(?said, \"EN\") AS ?name) ?c ex:name ?name }";
+    assert_eq!(count(upper).await, 2, "a tag is the same in any case");
+    let plain = "SELECT ?c WHERE { VALUES ?said { \"Town 3\" }
+        BIND(STR(?said) AS ?name) ?c ex:name ?name }";
+    assert_eq!(count(plain).await, 1);
+    let chained = "SELECT ?c WHERE { VALUES ?said { \"3\" }
+        BIND(CONCAT(\"Town \", ?said) AS ?text) BIND(STRLANG(?text, \"en\") AS ?name)
+        ?c ex:name ?name }";
+    assert_eq!(count(chained).await, 2);
+    let undef = "SELECT ?c WHERE { VALUES ?said { UNDEF }
+        BIND(STRLANG(?said, \"en\") AS ?name) ?c ex:name ?name }";
+    assert_eq!(count(undef).await, 2001);
+    let number = "SELECT ?c WHERE { VALUES ?said { 3 }
+        BIND(?said + 1 AS ?n) ?c ex:size ?n }";
+    assert_eq!(count(number).await, 200);
+    let ops = plan_ops(&fluree, number).await;
+    assert!(
+        !ops.iter().any(|op| op.starts_with("BindOperator")),
+        "a number is checked in the scan, never probed: {ops:?}"
+    );
+    let iri = "SELECT ?c WHERE { VALUES ?said { \"3\" }
+        BIND(IRI(CONCAT(\"http://example.org/ns/state\", ?said)) AS ?s) ?c ex:state ?s }";
+    assert_eq!(count(iri).await, 286);
+}
