@@ -184,7 +184,7 @@ pub(crate) fn is_shared_across_branches(id: &ContentId) -> bool {
 enum WalkStop {
     /// A manifest is still inside `min_time_garbage_mins`.
     AgeGuard,
-    /// A manifest could not be read or parsed.
+    /// A manifest storage still holds could not be read or parsed.
     UnreadableManifest,
 }
 
@@ -209,6 +209,7 @@ struct ManifestNodes {
 ///
 /// Errs when the chain walk should stop: an unreadable or unparseable
 /// manifest, or one still inside the retention window short of the ceiling.
+/// One that storage no longer holds names nothing more.
 /// Manifests are consulted oldest-first, so one that is too recent guarantees
 /// every later one is newer still.
 async fn load_manifest_nodes(
@@ -221,11 +222,23 @@ async fn load_manifest_nodes(
 ) -> std::result::Result<ManifestNodes, WalkStop> {
     let bytes = match read_bytes(store, garbage_id).await {
         Ok(bytes) => bytes,
+        // Storage no longer holds it: a prior pass released what it names,
+        // then it. A cached copy of its root can outlive both (see
+        // `PrevIndexChainWalk::next_entry`) on a machine that did not run
+        // that pass, and stopping here would stop every pass it ever runs.
+        // Named again with nothing to release, the root leaves the cache.
+        Err(_) if matches!(store.has(garbage_id).await, Ok(false)) => {
+            tracing::debug!(t = manifest_t, "Garbage record already released");
+            return Ok(ManifestNodes {
+                items: Vec::new(),
+                overrides_age_guard: false,
+            });
+        }
         Err(e) => {
             tracing::debug!(
                 t = manifest_t,
                 error = %e,
-                "Failed to load garbage record (may already be released), stopping GC"
+                "Failed to load garbage record, stopping GC"
             );
             return Err(WalkStop::UnreadableManifest);
         }
@@ -3062,5 +3075,48 @@ mod tests {
                 "t={t}'s superseded leaf is named by a manifest and must be released"
             );
         }
+    }
+
+    /// A machine that takes a ledger over holds cached roots the one before it
+    /// released, and none of their manifests. Its passes release what is past
+    /// retention all the same, and forget the roots.
+    #[tokio::test]
+    async fn roots_released_elsewhere_do_not_stop_gc() {
+        // Only remote storage gets a disk cache.
+        let storage = MemoryStorage::new().simulating_remote();
+        let (root_cids, leaf_cids) = write_linked_chain(&storage, 6, LegacyRoots::default()).await;
+        let cache = tempfile::tempdir().unwrap();
+        let backend = fluree_db_core::StorageBackend::Managed(std::sync::Arc::new(storage.clone()))
+            .with_disk_cache(cache.path());
+        let taker =
+            backend.content_store(&fluree_db_core::StorageNamespace::parse_legacy(LEDGER).unwrap());
+        for root in &root_cids {
+            taker.get(root).await.unwrap();
+        }
+
+        let config = || CleanGarbageConfig {
+            max_old_indexes: Some(1),
+            min_time_garbage_mins: Some(30),
+            ..Default::default()
+        };
+        let elsewhere = clean_garbage(&test_store(&storage), &root_cids[3], config())
+            .await
+            .unwrap();
+        assert_eq!(elsewhere.indexes_cleaned, 2, "t=1 and t=2");
+        assert!(
+            taker.get(&root_cids[0]).await.is_ok(),
+            "the cached copy outlives it, or this shows nothing"
+        );
+
+        let head = &root_cids[5];
+        clean_garbage(taker.as_ref(), head, config()).await.unwrap();
+        for leaf in &leaf_cids[..4] {
+            assert!(!taker.has(leaf).await.unwrap());
+        }
+        let chain = walk_prev_index_chain_cs(taker.as_ref(), head)
+            .await
+            .unwrap();
+        let left: Vec<i64> = chain.iter().map(|entry| entry.t).collect();
+        assert_eq!(left, [6, 5], "the head and one before it, no cached one");
     }
 }
