@@ -50,8 +50,9 @@ pub(crate) struct DirtyIds {
 /// The overlay's dirty-id sets for one graph and the `predicates` a path
 /// follows: only a write of one of those changes its edges, so a walk of few
 /// predicates reads their flakes and no others. For every predicate (`None`)
-/// the whole graph's, LRU-cached by the overlay's content version. `None` = the overlay can't be summarized
-/// (no content version) — the caller must decline the raw-id lane.
+/// the whole graph's. LRU-cached by the overlay's content version, as a path
+/// is walked from each row there is. `None` = the whole graph's can't be
+/// summarized (no content version) — the caller must decline the raw-id lane.
 pub(crate) fn overlay_dirty_ids(
     overlay: &dyn OverlayProvider,
     g_id: GraphId,
@@ -59,7 +60,7 @@ pub(crate) fn overlay_dirty_ids(
     store: &Arc<BinaryIndexStore>,
 ) -> Option<Arc<DirtyIds>> {
     use std::sync::{LazyLock, OnceLock};
-    type Key = (u64, fluree_db_core::GraphId, u64);
+    type Key = (u64, fluree_db_core::GraphId, u64, Option<Box<[Sid]>>);
     static CACHE: LazyLock<Arc<fluree_db_core::memory::Kept<Key, Arc<DirtyIds>>>> =
         LazyLock::new(|| {
             fluree_db_core::memory::Kept::one_in(64, |_, dirty: &Arc<DirtyIds>| {
@@ -77,18 +78,18 @@ pub(crate) fn overlay_dirty_ids(
             })
         })));
     }
-    if let Some(predicates) = predicates {
-        return Some(Arc::new(dirty_ids(overlay, g_id, predicates, store)));
-    }
-    let version = overlay.content_version()?;
+    let read = || dirty_ids(overlay, g_id, predicates.unwrap_or_default(), store);
+    let Some(version) = overlay.content_version() else {
+        return predicates.map(|_| Arc::new(read()));
+    };
     // Store-instance id, not the raw pointer: a dropped store can be
     // reallocated at the same address, so a pointer-keyed cache is subject to
     // an ABA misread (ABA on the store, not just a coinciding version/g_id).
-    let key = (version, g_id, store.store_id());
+    let key = (version, g_id, store.store_id(), predicates.map(Into::into));
     if let Some(hit) = CACHE.get(&key) {
         return Some(hit);
     }
-    let dirty = Arc::new(dirty_ids(overlay, g_id, &[], store));
+    let dirty = Arc::new(read());
     CACHE.put(key, Arc::clone(&dirty));
     Some(dirty)
 }
