@@ -582,9 +582,10 @@ async fn run_query(fluree: &Fluree, alias: &str, sparql: &str) -> Value {
 ///
 /// Global-state hazard: under plain `cargo test` threads share the process
 /// (unlike nextest's process-per-test), so any concurrent test in THIS binary
-/// runs generically during the switched window. Results stay correct; a test
-/// here that asserts fast-path *routing* holds the read side of
-/// `support::FAST_PATH_SWITCH`, and the switched window holds the write side.
+/// runs generically during the switched window. Results stay correct; a run
+/// that needs the fast paths on holds the read side of
+/// `support::FAST_PATH_SWITCH`, and the switched window, this guard's restore
+/// included, holds the write side.
 struct FastPathGuard;
 impl Drop for FastPathGuard {
     fn drop(&mut self) {
@@ -604,7 +605,6 @@ async fn differential_fastpath_and_condition_matrix() {
         "FLUREE_DISABLE_QUERY_FAST_PATHS is set — the differential harness cannot \
          enable fast paths and would pass vacuously (generic-vs-generic). Unset it."
     );
-    let _guard = FastPathGuard;
     let conditions = [Condition::Base, Condition::Overlay, Condition::Novelty];
     let cases = catalog();
     let mut failures: Vec<String> = Vec::new();
@@ -616,14 +616,15 @@ async fn differential_fastpath_and_condition_matrix() {
         let (_dir, fluree, alias) = setup(cond).await;
 
         for (ci, case) in cases.iter().enumerate() {
-            set_fast_paths_disabled(false);
-            let fast = run_query(&fluree, &alias, case.sparql).await;
+            let fast = {
+                let _switch = crate::support::FAST_PATH_SWITCH.read().await;
+                run_query(&fluree, &alias, case.sparql).await
+            };
             let generic = {
                 let _switch = crate::support::FAST_PATH_SWITCH.write().await;
+                let _restore = FastPathGuard;
                 set_fast_paths_disabled(true);
-                let generic = run_query(&fluree, &alias, case.sparql).await;
-                set_fast_paths_disabled(false);
-                generic
+                run_query(&fluree, &alias, case.sparql).await
             };
 
             let fast_n = normalize(&fast, case.ordered);
