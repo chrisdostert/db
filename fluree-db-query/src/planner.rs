@@ -2922,6 +2922,19 @@ fn reorder_greedy(
         .flatten()
         .collect();
 
+    // Of those, what may be bound before the sub-SELECT is: a join key of each
+    // that selects it.
+    let join_keys: HashSet<VarId> = {
+        let mut keys = subquery_output_vars.clone();
+        for p in patterns {
+            if let Pattern::Subquery(sq) = p {
+                let own = subquery_join_keys(sq).unwrap_or_default();
+                keys.retain(|v| own.contains(v) || !sq.select.contains(v));
+            }
+        }
+        keys
+    };
+
     // Only dependencies with a producer in this scope can become ready later.
     // Do not delay pipeline consumers on permanently unbound variables (or
     // expression-local EXISTS variables) behind unrelated scans.
@@ -3223,7 +3236,15 @@ fn reorder_greedy(
     while !sources.is_empty() || !expanders.is_empty() {
         let parked_sources = park_blocked(&mut sources, &placed_indices);
         let parked_expanders = park_blocked(&mut expanders, &placed_indices);
-        let placed = try_place_source(
+        let placed = try_place_link(
+            &mut deferred,
+            &sources,
+            &join_keys,
+            &mut bound_vars,
+            stats,
+            &mut result,
+            &mut placed_indices,
+        ) || try_place_source(
             &mut sources,
             &mut bound_vars,
             stats,
@@ -3993,6 +4014,74 @@ fn try_place_source(
     }
 }
 
+/// Place the waiting pattern that leads from what is bound to a sub-SELECT
+/// still to come, where nothing else joins the two. Returns true if one was
+/// placed.
+///
+/// A pattern that reads what a sub-SELECT binds waits for it, and the rest of
+/// what it reads may be bound first: over `{ SELECT DISTINCT ?s … } ?r
+/// rdf:reifies <<( ?s ?p ?o )>>`, the link binds the triple term, which alone
+/// names `?s`. With no source joined to what is bound, the next one would be
+/// paired with it whole, every link with every `?s`, and the waiting pattern
+/// would only then drop all but one of each. Placed first, it binds what the
+/// sub-SELECT is joined by (`join_keys`, [`subquery_join_keys`]).
+///
+/// Only where it finds fewer rows than the pairing would: beside a sub-SELECT
+/// of one row nothing is gained.
+fn try_place_link(
+    deferred: &mut Vec<DeferredPattern>,
+    sources: &[RankedPattern],
+    join_keys: &HashSet<VarId>,
+    bound_vars: &mut HashSet<VarId>,
+    stats: Option<&StatsView>,
+    result: &mut Vec<Pattern>,
+    placed: &mut HashSet<usize>,
+) -> bool {
+    let joined = |p: &Pattern| pattern_shares_variables(p, bound_vars);
+    if join_keys.is_empty() || sources.iter().any(|rp| joined(&rp.pattern)) {
+        return false;
+    }
+    let Some(paired) = sources
+        .iter()
+        .map(|rp| rp.estimate(bound_vars, stats).row_count())
+        .min_by(f64::total_cmp)
+    else {
+        return false;
+    };
+    let rows = |p: &Pattern, bound: &HashSet<VarId>| match estimate_pattern(p, bound, stats) {
+        PatternEstimate::Source { row_count } => row_count.max(HIGHLY_SELECTIVE),
+        _ => f64::INFINITY,
+    };
+    let link = deferred
+        .iter()
+        .enumerate()
+        .filter(|(_, dp)| {
+            matches!(
+                dp.pattern,
+                Pattern::Triple(_) | Pattern::PropertyPath(_) | Pattern::TermComponents(_)
+            ) && joined(&dp.pattern)
+                && dp.after_indices.iter().all(|i| placed.contains(i))
+                && dp
+                    .required_vars
+                    .iter()
+                    .all(|v| bound_vars.contains(v) || join_keys.contains(v))
+        })
+        .filter_map(|(k, dp)| {
+            let found = rows(&dp.pattern, bound_vars);
+            let known = bound_vars.union(&dp.required_vars).copied().collect();
+            (found < paired * rows(&dp.pattern, &known)).then_some((k, found))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let Some((k, _)) = link else {
+        return false;
+    };
+    let dp = deferred.remove(k);
+    bound_vars.extend(dp.pattern.produced_vars());
+    placed.insert(dp.orig_index);
+    result.push(dp.pattern);
+    true
+}
+
 /// Try to place the best eligible expander. Returns true if one was placed.
 fn try_place_expander(
     remaining: &mut Vec<RankedPattern>,
@@ -4186,6 +4275,25 @@ fn subquery_correlation_vars(
     corr
 }
 
+/// What a sub-SELECT binds on every row, if it answers the same whatever is
+/// bound before it, and so can be joined by those: one of a row per solution,
+/// or a `DISTINCT` one evaluated on its own. A slice or an aggregate keeps its
+/// place.
+fn subquery_join_keys(sq: &SubqueryPattern) -> Option<HashSet<VarId>> {
+    (sq.limit.is_none()
+        && sq.offset.is_none()
+        && (!sq.distinct || sq.uncorrelated)
+        && sq.grouping.is_none()
+        && sq.pinned_vars.is_empty())
+    .then(|| {
+        sq.patterns
+            .iter()
+            .flat_map(|p| must_bind_vars(p, BindTargets::Bound))
+            .filter(|v| sq.select.contains(v))
+            .collect()
+    })
+}
+
 /// The sub-SELECTs that what is in hand leads to, each with the variables it
 /// is led to by: from the rows of a `VALUES`, or of the seed, through triples
 /// either way, to a variable the sub-SELECT binds on every row.
@@ -4202,9 +4310,7 @@ fn subquery_correlation_vars(
 /// back from it. A country in hand leads to all its addresses, which a
 /// sub-SELECT of one city is better read before.
 ///
-/// Only a sub-SELECT that answers the same whatever is bound before it: one of
-/// a row per solution, or a `DISTINCT` one evaluated on its own. A slice or an
-/// aggregate keeps its place.
+/// Only a sub-SELECT joined by what it binds ([`subquery_join_keys`]).
 fn subqueries_linked_to(
     patterns: &[Pattern],
     seed: &SeedVars,
@@ -4214,20 +4320,7 @@ fn subqueries_linked_to(
         .iter()
         .enumerate()
         .filter_map(|(i, p)| match p {
-            Pattern::Subquery(sq)
-                if sq.limit.is_none()
-                    && sq.offset.is_none()
-                    && (!sq.distinct || sq.uncorrelated)
-                    && sq.grouping.is_none()
-                    && sq.pinned_vars.is_empty() =>
-            {
-                let bound = sq
-                    .patterns
-                    .iter()
-                    .flat_map(|p| must_bind_vars(p, BindTargets::Bound))
-                    .filter(|v| sq.select.contains(v));
-                Some((i, sq, bound.collect()))
-            }
+            Pattern::Subquery(sq) => Some((i, sq, subquery_join_keys(sq)?)),
             _ => None,
         })
         .collect();
@@ -8861,10 +8954,11 @@ mod tests {
 
     /// A changed postal code leads back to the addresses that carry it, and
     /// they to their countries: neither every address nor every country's
-    /// format is read for it. A country leads back to more than a sub-select
-    /// of one city does, which keeps its place before what reads the city.
+    /// format is read for it. Where a country leads to all its addresses first,
+    /// the city of each is looked up, not each paired with what a sub-select
+    /// of cities finds.
     #[test]
-    fn a_link_back_to_what_is_in_hand_is_followed_where_it_finds_less() {
+    fn a_link_back_to_what_is_in_hand_is_followed_and_nothing_paired() {
         let (this, country, code, written, format, city) =
             (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4), VarId(5));
         let mut stats = StatsView::default();
@@ -8912,7 +9006,7 @@ mod tests {
             assert!(link < select, "{rows}: {ordered}");
         }
 
-        let one_city = select(
+        let cities = select(
             vec![city],
             vec![Pattern::Triple(TriplePattern::new(
                 Ref::Var(city),
@@ -8924,10 +9018,10 @@ mod tests {
             values_of(country, "country", 1),
             triple(this, "country", country),
             triple(this, "city", city),
-            one_city,
+            cities,
         ];
         let (link, select, ordered) = places(&group, city);
-        assert!(select < link, "{ordered}");
+        assert!(link < select, "{ordered}");
     }
 
     // --- seed-time WITH-producer vs disconnected class anchor ------------------
