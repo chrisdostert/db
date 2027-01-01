@@ -3622,12 +3622,18 @@ fn scans(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
 }
 
 /// Seed-candidate pool, phase 3: of the `VALUES` tables that join nothing bound
-/// yet, the one that leads to the least ([`table_leads_to`]). Their own lengths
+/// yet, the one that leads to the least ([`leads_to`]). Their own lengths
 /// tell nothing of that: one class leads to every Thing of it, a hundred
 /// subjects to what is said of a hundred. One that leads only to scans
 /// ([`leads_to_scans`]) gives way to any that leads to lookups, however few
 /// rows its predicates are thought to have: a predicate read whole reads all
 /// it has since the index too, which the first read after a commit sorts.
+///
+/// A triple gives way to that table too where it leads to far more
+/// ([`beats_today`]) before the table can narrow it: of what five hundred
+/// Things are said to be by one source, its two hundred reports are the fewer
+/// rows, and all that they ever said comes before the first Thing is looked at.
+/// One that binds what the table lists is narrowed by it at once, and stays.
 fn keep_table_that_leads_to_least(
     pool: Vec<usize>,
     remaining: &[RankedPattern],
@@ -3643,20 +3649,34 @@ fn keep_table_that_leads_to_least(
                 && !pattern_shares_variables(&remaining[k].pattern, bound_vars)
         })
         .collect();
-    if tables.len() < 2 {
+    if tables.is_empty() {
         return pool;
     }
     let leads: HashMap<usize, f64> = tables
         .into_iter()
         .filter_map(|k| {
-            let rows = table_leads_to(k, remaining, bound_vars, stats, deferred)?;
+            let rows = leads_to(k, None, remaining, bound_vars, stats, deferred)?;
             let scans = leads_to_scans(k, remaining, bound_vars, deferred);
             Some((k, if scans { f64::INFINITY } else { rows }))
         })
         .collect();
-    let least = leads.values().copied().fold(f64::INFINITY, f64::min);
+    let Some((&table, &least)) = leads
+        .iter()
+        .min_by(|a, b| a.1.total_cmp(b.1).then(a.0.cmp(b.0)))
+    else {
+        return pool;
+    };
+    let listed = names(table, remaining, bound_vars, deferred);
+    let leads_to_more = |k: usize| {
+        stats.is_some()
+            && least.is_finite()
+            && matches!(remaining[k].pattern, Pattern::Triple(_))
+            && !pattern_shares_variables(&remaining[k].pattern, &listed)
+            && leads_to(k, Some(&listed), remaining, bound_vars, stats, deferred)
+                .is_some_and(|rows| beats_today(least, rows))
+    };
     pool.into_iter()
-        .filter(|k| leads.get(k).is_none_or(|rows| *rows <= least))
+        .filter(|&k| leads.get(&k).is_none_or(|rows| *rows <= least) && !leads_to_more(k))
         .collect()
 }
 
@@ -3664,31 +3684,41 @@ fn keep_table_that_leads_to_least(
 /// are taken to be alike.
 const TABLE_ESTIMATED_BY_ROW: usize = 64;
 
-/// The rows the `VALUES` table `remaining[k]` leads to as the seed: those of
-/// each step of the group after it, cheapest first, summed. It reads nothing
+/// The rows `remaining[k]` leads to as the seed: those of each step of the
+/// group after it, cheapest first, summed; with `until`, no further than the
+/// step that binds one of those. A `VALUES` table reads nothing
 /// itself, so what it costs is what is read from it: over `?s ?p ?o`, a hundred
 /// subjects are a hundred lookups, two predicates are read whole, and one class
 /// is as many as are of it, each with all the next step finds of it. A table
 /// nothing joins is its own rows, and another table or a sub-select, evaluated
 /// once whichever seeds, tells nothing.
-fn table_leads_to(
+fn leads_to(
     k: usize,
+    until: Option<&HashSet<VarId>>,
     remaining: &[RankedPattern],
     bound_vars: &HashSet<VarId>,
     stats: Option<&StatsView>,
     deferred: &[DeferredPattern],
 ) -> Option<f64> {
-    let Pattern::Values { vars, rows } = &remaining[k].pattern else {
-        return None;
+    let (vars, rows, table, by_row) = match &remaining[k].pattern {
+        Pattern::Values { vars, rows } => {
+            let by_row = rows.len() <= TABLE_ESTIMATED_BY_ROW;
+            (vars.as_slice(), rows.as_slice(), rows.len() as f64, by_row)
+        }
+        _ => {
+            let start = remaining[k].estimate(bound_vars, stats).row_count();
+            (&[][..], &[][..], start, false)
+        }
     };
     let own = names(k, remaining, bound_vars, deferred);
     let mut bound: HashSet<VarId> = bound_vars.union(&own).copied().collect();
     let mut steps: Vec<&RankedPattern> = remaining
         .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != k)
+        .map(|(_, rp)| rp)
         .filter(|rp| !matches!(rp.pattern, Pattern::Values { .. } | Pattern::Subquery(_)))
         .collect();
-    let table = rows.len() as f64;
-    let by_row = rows.len() <= TABLE_ESTIMATED_BY_ROW;
     let mut reached: Option<(f64, f64)> = None;
     loop {
         let running = reached.map_or(table, |(running, _)| running);
@@ -3718,6 +3748,9 @@ fn table_leads_to(
         let rows = rows.max(table);
         reached = Some((rows, reached.map_or(0.0, |(_, total)| total) + rows));
         bound.extend(steps.remove(i).pattern.produced_vars());
+        if until.is_some_and(|vars| vars.iter().any(|v| bound.contains(v))) {
+            return reached.map(|(_, total)| total);
+        }
     }
 }
 
@@ -3972,7 +4005,7 @@ fn is_annotation_chain_triple(pattern: &Pattern) -> bool {
 /// pool, demote broad-index sources — disconnected `rdf:type <const>` class
 /// anchors and RDF-star annotation sidecars — when a connected alternative
 /// exists (see [`demote_disconnected_class_anchors`]), leave out the `VALUES`
-/// tables that lead to more than another
+/// tables that lead to more than another, and the triples that lead to far more
 /// ([`keep_table_that_leads_to_least`]), then pick the best by
 /// [`rank_seed_candidates`]. `anchor_vars` are the outputs
 /// of uncorrelated WITH-subquery producers (see `reorder_patterns`) — a

@@ -532,6 +532,10 @@ name = "it_integer_summary_queries"
 path = "tests/it_integer_summary_queries.rs"
 
 [[test]]
+name = "it_a_sources_word"
+path = "tests/it_a_sources_word.rs"
+
+[[test]]
 name = "it_found_things_lead_their_claims"
 path = "tests/it_found_things_lead_their_claims.rs"
 
