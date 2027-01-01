@@ -559,14 +559,19 @@ impl SequentialStager {
         let counted = shared.as_ref().map_or(0, |(counted, _)| *counted);
         let outgrown = staged > 2 * counted + Self::UNCOUNTED_FACTS;
         if shared.is_none() || outgrown {
-            let (counted, described) = if outgrown {
-                (staged, state)
+            let of = |state| crate::view::GraphDb::from_ledger_state(state);
+            let (counted, view) = if outgrown {
+                let view = of(state);
+                let view = fluree_db_query::staged_planner_stats_view(view.as_graph_db_ref());
+                (staged, Some(view))
             } else {
-                (0, &self.original)
+                let view = of(&self.original);
+                (
+                    0,
+                    fluree_db_query::planner_stats_view(view.as_graph_db_ref()),
+                )
             };
-            let view = crate::view::GraphDb::from_ledger_state(described);
-            *shared = fluree_db_query::planner_stats_view(view.as_graph_db_ref())
-                .map(|view| (counted, Arc::new((*view).clone().estimates_only())));
+            *shared = view.map(|view| (counted, Arc::new((*view).clone().estimates_only())));
         }
         shared.as_ref().map(|(_, view)| Arc::clone(view))
     }

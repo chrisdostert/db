@@ -218,6 +218,15 @@ pub fn planner_stats_view(db: GraphDbRef<'_>) -> Option<Arc<fluree_db_core::Stat
     stats_cache::cached_stats_view_for_db(db, binary_store.as_ref(), false)
 }
 
+/// [`planner_stats_view`] of a state no commit has made: one partway through a
+/// write. It is kept nowhere, since the state its write leaves goes by the same
+/// name ([`fluree_db_core::ReadState::of_ledger_lineage`]), and every query of
+/// that one would plan from what the write had come to here.
+pub fn staged_planner_stats_view(db: GraphDbRef<'_>) -> Arc<fluree_db_core::StatsView> {
+    let binary_store = ExecutionContext::extract_binary_store(db.snapshot);
+    stats_cache::build_stats_view(db, binary_store.as_ref(), false)
+}
+
 /// The planner stats a query over `db` plans from, as execution reads them:
 /// the cached view with `allow_semantic_elision` as the query's planning
 /// context carries it. EXPLAIN plans from this so its orders are the ones

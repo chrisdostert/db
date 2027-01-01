@@ -70,170 +70,7 @@ fn stats_view_for_db_in(
     {
         return Some(Arc::clone(pinned));
     }
-    let build_view = || {
-        let _span = tracing::debug_span!("stats_view_build").entered();
-        let started = Instant::now();
-        let indexed = db
-            .snapshot
-            .stats
-            .clone()
-            .unwrap_or_else(|| Arc::new(IndexStats::default()));
-        // Note: downcast_ref::<Novelty>() silently falls through for non-Novelty overlays
-        // (e.g. PolicyOverlay). In those cases we skip novelty merging and return only
-        // the persisted indexed stats, which is correct since policy overlays don't
-        // produce new statistical flakes.
-        let novelty = db.overlay.as_any().downcast_ref::<Novelty>();
-        let mut stats = if let Some(novelty) = novelty {
-            let lookup = BinaryStoreStatsLookup {
-                store: binary_store.map(std::convert::AsRef::as_ref),
-                runtime_small_dicts: db.runtime_small_dicts,
-            };
-            // THE PLANNER LANE IS NOT RECONCILED, ON PURPOSE. This is the
-            // ESTIMATE merge (`NoveltyMerge::Estimate`), not the base-reconciled
-            // one the user-facing count surfaces use (#1391), because
-            // reconciliation costs one base-index probe per
-            // `(graph, subject, predicate)` in the window while this view is
-            // rebuilt on every overlay epoch bump — i.e. every commit — so
-            // accumulating a novelty window would be quadratic in its own size.
-            //
-            // NO COUNT ANSWER RIDES ON THIS VIEW. Several COUNT lanes do run
-            // with novelty present — `count_plan_exec.rs` and `count_rows.rs`
-            // both gate on `allow_cursor_fast_path` rather than
-            // `fast_path_store`, the latter noting that the stricter gate
-            // "forced the whole encoded-filters COUNT family onto the generic
-            // fallback whenever any novelty was present (~50% of real
-            // queries)". What makes them safe is not that they decline: they
-            // read through a `BinaryCursor` that folds the overlay in and
-            // applies set semantics. None of them reads this merged
-            // `StatsView`.
-            //
-            // So a duplicate re-assert inflates planner cardinality estimates
-            // by one until the next reindex — the same class of imprecision
-            // `ndv_*` and `last_modified_t` already carry here.
-            //
-            // One consumer is NOT purely an estimate, and is tracked as #1721:
-            // `StatsView::property_ref_only` is derived from the merged
-            // per-datatype breakdown and feeds `filter_fold`'s node-only
-            // soundness guard, which decides whether `FILTER(?x = ?y)` may be
-            // folded into a term-equality join. `merge_property_datatypes`
-            // drops any datatype whose merged count reaches zero, so a spurious
-            // `-1` — a novelty retraction of a literal that was never there —
-            // could in principle drop a predicate's last literal tag and
-            // license that fold where SPARQL *value* equality was required.
-            // Latent and pre-existing (the blind delta log long predates
-            // #1391), not demonstrated end to end, and deliberately not
-            // addressed in #1699: the repair belongs in the estimate lane
-            // itself, and changing what `PropertyStatEntry.datatypes` emits
-            // reaches every consumer that sums it. See #1721 for both candidate
-            // fix directions — and note that reconciling THIS lane is not one
-            // of them, for the quadratic reason above.
-            assemble_planner_stats(
-                &indexed,
-                db.snapshot,
-                novelty,
-                db.t,
-                Some(&lookup as &dyn StatsLookup),
-            )
-        } else {
-            indexed
-        };
-
-        // Time travel below the published index `t`: the base index is
-        // current state as of the publish, and novelty only ever carries
-        // flakes *after* it, so nothing in `stats` describes the graph at
-        // `db.t`. For counts that is the usual estimate-drift the planner
-        // tolerates, but the observed-tag sets are read as soundness licences
-        // (`StatsView::property_ref_only` for the equijoin-filter fold,
-        // `GraphPropertyStatData::observed_datatypes` for exact-datatype scan
-        // narrowing), and there they are wrong in the unsafe direction: a
-        // predicate whose literals were legitimately deleted before the
-        // publish has no literal tag left in the current-state set, so it
-        // reads as all-ref and licenses a rewrite for a `t` at which it
-        // demonstrably carried literals.
-        //
-        // The index persists a second set for exactly this read: the
-        // historical tags, accumulated monotonically across publishes since
-        // `historical_since_t`. For any `db.t` at or above that boundary the
-        // historical set contains every tag visible at `db.t` (see the
-        // invariant on `IndexStats::historical_since_t`), and since extra
-        // tags only ever *decline* a rewrite, substituting it for the
-        // current-state set keeps every licence sound — a never-literal
-        // predicate keeps the fold at historical `t`s, instead of losing it
-        // wholesale. Below the boundary (or on an index that predates the
-        // historical wire tail) there is no sound set, so the observed sets
-        // are cleared: empty means "unknown" and every consumer fails closed.
-        // The counts are left alone in all cases.
-        //
-        // `make_mut` copies here, since the stats are shared with the
-        // snapshot; current-state reads never take this branch.
-        if db.t < db.snapshot.t {
-            let stats = Arc::make_mut(&mut stats);
-            let licensed = stats.historical_since_t.is_some_and(|since| db.t >= since);
-            for property in stats.properties.iter_mut().flatten() {
-                if licensed {
-                    property.observed_datatypes =
-                        std::mem::take(&mut property.historical_datatypes);
-                } else {
-                    property.observed_datatypes.clear();
-                }
-            }
-            for graph in stats.graphs.iter_mut().flatten() {
-                for property in graph.properties.make_mut() {
-                    if licensed {
-                        property.observed_datatypes =
-                            std::mem::take(&mut property.historical_datatypes);
-                    } else {
-                        property.observed_datatypes.clear();
-                    }
-                }
-            }
-        }
-
-        let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
-        view.value_counts =
-            binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
-        if let Some(source) =
-            binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
-        {
-            view.types_per_subject_edge =
-                fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
-        }
-        // Per-(class, predicate) coverage counts may be consulted for semantic
-        // elision of redundant `rdf:type` filters — but only when they are
-        // exact for the current state. The query stats cache cannot resolve the
-        // classes of novel subjects (`BinaryStoreStatsLookup::lookup_subject_classes`
-        // errors), so with non-empty novelty the per-class counts can lag the
-        // novelty-merged property totals (a retracted `rdf:type` would not be
-        // reflected), which could make a stale equality falsely hold. A non-Novelty
-        // overlay means a policy/visibility layer that can hide `rdf:type` and the
-        // predicate differently. Trust the counts only when novelty is empty and
-        // there is no such overlay.
-        //
-        // `allow_semantic_elision` is the prepare-time vouch that this execution
-        // is current-state, single-stats-domain (one ledger, not a dataset) and
-        // root-policy — facts the stats builder cannot see here. It is folded
-        // into the cache key below, so a trusted view is never reused for a
-        // non-vouched (policy/dataset) execution at the same overlay epoch.
-        // The vouch admits `as_of` reads, whose class counts are still the
-        // published index's, so a read below the index `t` gets no proof.
-        view.class_coverage_trustworthy = allow_semantic_elision
-            && novelty.is_some_and(Novelty::is_empty)
-            && db.t >= db.snapshot.t;
-        // `source` only serves the coverage proof. When that is off, `stats` may
-        // be a merged or time-travel copy the cache weight does not count, so
-        // do not keep it alive.
-        if !view.class_coverage_trustworthy {
-            view.source = None;
-        }
-        tracing::debug!(
-            stats_view_build_ms = started.elapsed().as_secs_f64() * 1000.0,
-            classes = view.classes.len(),
-            properties = view.properties.len(),
-            novelty_merged = novelty.is_some_and(|n| !n.is_empty()) && db.t > db.snapshot.t,
-            "built planner stats view"
-        );
-        Arc::new(view)
-    };
+    let build_view = || build_stats_view(db, binary_store, allow_semantic_elision);
 
     // The view is built from the whole ledger, and is costly to build: it is
     // kept under the name every replay of one state shares. A historical read
@@ -282,6 +119,173 @@ fn stats_view_for_db_in(
     }
 
     Some(build_view())
+}
+
+/// `db`'s planner stats, assembled anew and kept nowhere.
+pub(crate) fn build_stats_view(
+    db: GraphDbRef<'_>,
+    binary_store: Option<&Arc<BinaryIndexStore>>,
+    allow_semantic_elision: bool,
+) -> Arc<StatsView> {
+    let _span = tracing::debug_span!("stats_view_build").entered();
+    let started = Instant::now();
+    let indexed = db
+        .snapshot
+        .stats
+        .clone()
+        .unwrap_or_else(|| Arc::new(IndexStats::default()));
+    // Note: downcast_ref::<Novelty>() silently falls through for non-Novelty overlays
+    // (e.g. PolicyOverlay). In those cases we skip novelty merging and return only
+    // the persisted indexed stats, which is correct since policy overlays don't
+    // produce new statistical flakes.
+    let novelty = db.overlay.as_any().downcast_ref::<Novelty>();
+    let mut stats = if let Some(novelty) = novelty {
+        let lookup = BinaryStoreStatsLookup {
+            store: binary_store.map(std::convert::AsRef::as_ref),
+            runtime_small_dicts: db.runtime_small_dicts,
+        };
+        // THE PLANNER LANE IS NOT RECONCILED, ON PURPOSE. This is the
+        // ESTIMATE merge (`NoveltyMerge::Estimate`), not the base-reconciled
+        // one the user-facing count surfaces use (#1391), because
+        // reconciliation costs one base-index probe per
+        // `(graph, subject, predicate)` in the window while this view is
+        // rebuilt on every overlay epoch bump — i.e. every commit — so
+        // accumulating a novelty window would be quadratic in its own size.
+        //
+        // NO COUNT ANSWER RIDES ON THIS VIEW. Several COUNT lanes do run
+        // with novelty present — `count_plan_exec.rs` and `count_rows.rs`
+        // both gate on `allow_cursor_fast_path` rather than
+        // `fast_path_store`, the latter noting that the stricter gate
+        // "forced the whole encoded-filters COUNT family onto the generic
+        // fallback whenever any novelty was present (~50% of real
+        // queries)". What makes them safe is not that they decline: they
+        // read through a `BinaryCursor` that folds the overlay in and
+        // applies set semantics. None of them reads this merged
+        // `StatsView`.
+        //
+        // So a duplicate re-assert inflates planner cardinality estimates
+        // by one until the next reindex — the same class of imprecision
+        // `ndv_*` and `last_modified_t` already carry here.
+        //
+        // One consumer is NOT purely an estimate, and is tracked as #1721:
+        // `StatsView::property_ref_only` is derived from the merged
+        // per-datatype breakdown and feeds `filter_fold`'s node-only
+        // soundness guard, which decides whether `FILTER(?x = ?y)` may be
+        // folded into a term-equality join. `merge_property_datatypes`
+        // drops any datatype whose merged count reaches zero, so a spurious
+        // `-1` — a novelty retraction of a literal that was never there —
+        // could in principle drop a predicate's last literal tag and
+        // license that fold where SPARQL *value* equality was required.
+        // Latent and pre-existing (the blind delta log long predates
+        // #1391), not demonstrated end to end, and deliberately not
+        // addressed in #1699: the repair belongs in the estimate lane
+        // itself, and changing what `PropertyStatEntry.datatypes` emits
+        // reaches every consumer that sums it. See #1721 for both candidate
+        // fix directions — and note that reconciling THIS lane is not one
+        // of them, for the quadratic reason above.
+        assemble_planner_stats(
+            &indexed,
+            db.snapshot,
+            novelty,
+            db.t,
+            Some(&lookup as &dyn StatsLookup),
+        )
+    } else {
+        indexed
+    };
+
+    // Time travel below the published index `t`: the base index is
+    // current state as of the publish, and novelty only ever carries
+    // flakes *after* it, so nothing in `stats` describes the graph at
+    // `db.t`. For counts that is the usual estimate-drift the planner
+    // tolerates, but the observed-tag sets are read as soundness licences
+    // (`StatsView::property_ref_only` for the equijoin-filter fold,
+    // `GraphPropertyStatData::observed_datatypes` for exact-datatype scan
+    // narrowing), and there they are wrong in the unsafe direction: a
+    // predicate whose literals were legitimately deleted before the
+    // publish has no literal tag left in the current-state set, so it
+    // reads as all-ref and licenses a rewrite for a `t` at which it
+    // demonstrably carried literals.
+    //
+    // The index persists a second set for exactly this read: the
+    // historical tags, accumulated monotonically across publishes since
+    // `historical_since_t`. For any `db.t` at or above that boundary the
+    // historical set contains every tag visible at `db.t` (see the
+    // invariant on `IndexStats::historical_since_t`), and since extra
+    // tags only ever *decline* a rewrite, substituting it for the
+    // current-state set keeps every licence sound — a never-literal
+    // predicate keeps the fold at historical `t`s, instead of losing it
+    // wholesale. Below the boundary (or on an index that predates the
+    // historical wire tail) there is no sound set, so the observed sets
+    // are cleared: empty means "unknown" and every consumer fails closed.
+    // The counts are left alone in all cases.
+    //
+    // `make_mut` copies here, since the stats are shared with the
+    // snapshot; current-state reads never take this branch.
+    if db.t < db.snapshot.t {
+        let stats = Arc::make_mut(&mut stats);
+        let licensed = stats.historical_since_t.is_some_and(|since| db.t >= since);
+        for property in stats.properties.iter_mut().flatten() {
+            if licensed {
+                property.observed_datatypes = std::mem::take(&mut property.historical_datatypes);
+            } else {
+                property.observed_datatypes.clear();
+            }
+        }
+        for graph in stats.graphs.iter_mut().flatten() {
+            for property in graph.properties.make_mut() {
+                if licensed {
+                    property.observed_datatypes =
+                        std::mem::take(&mut property.historical_datatypes);
+                } else {
+                    property.observed_datatypes.clear();
+                }
+            }
+        }
+    }
+
+    let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
+    view.value_counts = binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
+    if let Some(source) =
+        binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))
+    {
+        view.types_per_subject_edge =
+            fluree_db_core::stats_view::TypesPerSubjectEdge::from_source(source);
+    }
+    // Per-(class, predicate) coverage counts may be consulted for semantic
+    // elision of redundant `rdf:type` filters — but only when they are
+    // exact for the current state. The query stats cache cannot resolve the
+    // classes of novel subjects (`BinaryStoreStatsLookup::lookup_subject_classes`
+    // errors), so with non-empty novelty the per-class counts can lag the
+    // novelty-merged property totals (a retracted `rdf:type` would not be
+    // reflected), which could make a stale equality falsely hold. A non-Novelty
+    // overlay means a policy/visibility layer that can hide `rdf:type` and the
+    // predicate differently. Trust the counts only when novelty is empty and
+    // there is no such overlay.
+    //
+    // `allow_semantic_elision` is the prepare-time vouch that this execution
+    // is current-state, single-stats-domain (one ledger, not a dataset) and
+    // root-policy — facts the stats builder cannot see here. It is folded
+    // into the cache key below, so a trusted view is never reused for a
+    // non-vouched (policy/dataset) execution at the same overlay epoch.
+    // The vouch admits `as_of` reads, whose class counts are still the
+    // published index's, so a read below the index `t` gets no proof.
+    view.class_coverage_trustworthy =
+        allow_semantic_elision && novelty.is_some_and(Novelty::is_empty) && db.t >= db.snapshot.t;
+    // `source` only serves the coverage proof. When that is off, `stats` may
+    // be a merged or time-travel copy the cache weight does not count, so
+    // do not keep it alive.
+    if !view.class_coverage_trustworthy {
+        view.source = None;
+    }
+    tracing::debug!(
+        stats_view_build_ms = started.elapsed().as_secs_f64() * 1000.0,
+        classes = view.classes.len(),
+        properties = view.properties.len(),
+        novelty_merged = novelty.is_some_and(|n| !n.is_empty()) && db.t > db.snapshot.t,
+        "built planner stats view"
+    );
+    Arc::new(view)
 }
 
 /// Tiny LRU for stats views of store-less (memory-mode) ledgers. A handful
