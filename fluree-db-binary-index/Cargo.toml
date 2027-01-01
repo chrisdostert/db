@@ -68,6 +68,8 @@ criterion = "0.5"
 crossbeam-epoch = "0.9"
 fluree-db-novelty = { path = "../fluree-db-novelty" }
 fluree-test-support = { path = "../fluree-test-support" }
+libc = "0.2"
+tempfile = "3"
 tracing-subscriber.workspace = true
 
 [[bench]]

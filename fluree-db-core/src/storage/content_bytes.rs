@@ -73,6 +73,24 @@ impl ContentBytes {
         return matches!(self, ContentBytes::Kept(_));
     }
 
+    /// Begin reading `range`, which is read soon, from disk, and wait for none
+    /// of it. A mapping's pages are otherwise read as they are touched, one
+    /// after another, each with many around it that no one asked for; begun
+    /// together, they arrive together, and alone. A hint: bytes on the heap,
+    /// pages already in memory and a system that takes no hint ignore it.
+    pub fn read_ahead(&self, range: std::ops::Range<u64>) {
+        #[cfg(unix)]
+        if let ContentBytes::Mapped(mmap) | ContentBytes::Kept(mmap) = self {
+            let end = range.end.min(mmap.len() as u64);
+            if range.start < end {
+                let (at, len) = (range.start as usize, (end - range.start) as usize);
+                let _ = mmap.advise_range(memmap2::Advice::WillNeed, at, len);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = range;
+    }
+
     /// Whether two handles share one backing allocation or mapping.
     pub fn ptr_eq(&self, other: &ContentBytes) -> bool {
         std::ptr::eq(self.as_ref().as_ptr(), other.as_ref().as_ptr()) && self.len() == other.len()

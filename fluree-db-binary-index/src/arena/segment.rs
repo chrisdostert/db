@@ -481,7 +481,28 @@ pub fn fetch_ahead<'a>(parts: impl IntoIterator<Item = Part<'a>>) {
     if runs.len() < 2 {
         return;
     }
-    let reads: Vec<_> = runs
+    // Those on this machine are all begun before the first is waited for; one
+    // whose store decrypts on read is read as it reads it.
+    let (mut here, mut away) = (Vec::new(), Vec::new());
+    for (cs, cid, cache, len, pages) in runs {
+        let local = (!cs.costly_local_reads()).then(|| cs.get_local(cid));
+        if let Some(Ok(Some(bytes))) = local {
+            bytes.read_ahead(pages.start * PAGE..pages.end * PAGE);
+            here.push((bytes, cid, cache, pages));
+        } else {
+            away.push((cs, cid, cache, len, pages));
+        }
+    }
+    for (bytes, cid, cache, pages) in here {
+        let of_run = bytes.chunks(PAGE as usize).skip(pages.start as usize);
+        for (page, bytes) in pages.zip(of_run) {
+            cache.insert_bm25_leaflet(page_key(cid, page), bytes.into());
+        }
+    }
+    if away.is_empty() {
+        return;
+    }
+    let reads: Vec<_> = away
         .into_iter()
         .map(|(cs, cid, cache, len, pages)| {
             let (cs, cid, cache) = (cs.clone(), cid.clone(), cache.clone());

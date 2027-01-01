@@ -2640,7 +2640,7 @@ impl BinaryIndexStore {
     }
 
     /// Fetch, side by side, what resolving the names of `subjects` and the
-    /// values of `strings` reads and is not on this machine: for a reader
+    /// values of `strings` reads and is not in memory: for a reader
     /// about to resolve many, one after another.
     pub fn fetch_names_ahead(
         &self,

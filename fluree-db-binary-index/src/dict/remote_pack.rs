@@ -169,6 +169,11 @@ impl RemotePack {
         Ok(true)
     }
 
+    /// All of it, once it is on this machine.
+    pub(super) fn whole(&self) -> Option<&ContentBytes> {
+        self.whole.get()
+    }
+
     /// Read it from this machine from here on, if it is here.
     pub(super) fn settle(&self) {
         if self.whole.get().is_none() {
@@ -261,7 +266,7 @@ impl RemotePack {
 }
 
 /// The page that holds `id`.
-fn page_of(meta: &ParsedPackMeta, id: u64) -> Option<&PageDirEntry> {
+pub(super) fn page_of(meta: &ParsedPackMeta, id: u64) -> Option<&PageDirEntry> {
     let held = (meta.first_id..=meta.last_id).contains(&id);
     let at = held.then(|| find_page_in_dir(&meta.directory, id))??;
     Some(&meta.directory[at])
@@ -269,7 +274,7 @@ fn page_of(meta: &ParsedPackMeta, id: u64) -> Option<&PageDirEntry> {
 
 /// What a lookup of `id` reads first: all of its `page`, or of a long one
 /// the id's two offsets.
-fn first_of(page: &PageDirEntry, id: u64) -> Range<u64> {
+pub(super) fn first_of(page: &PageDirEntry, id: u64) -> Range<u64> {
     if page.page_len <= PAGE {
         let at = u64::from(page.page_offset);
         return at..at + u64::from(page.page_len);
@@ -543,6 +548,85 @@ mod tests {
             assert_eq!(read.as_deref(), Some(&*name(id)));
         }
         assert_eq!(store.reads.load(Ordering::Relaxed), reads, "read ahead");
+    }
+
+    /// The pages of `of` in memory, by place. Asking brings none there.
+    #[cfg(unix)]
+    fn in_memory(of: &[u8]) -> Vec<bool> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut pages = vec![0; of.len().div_ceil(page)];
+        // SAFETY: a mapping's start, its length, and a byte for each page.
+        let told = unsafe {
+            libc::mincore(
+                of.as_ptr().cast_mut().cast(),
+                of.len(),
+                pages.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(told, 0, "{}", io::Error::last_os_error());
+        pages.into_iter().map(|p: u8| p & 1 == 1).collect()
+    }
+
+    /// Names in packs on this machine's disk and not in memory: what each
+    /// reads is on its way, and little else, before the first is looked up.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_on_disk_are_begun_together() {
+        use std::os::fd::AsRawFd;
+        const PACKS: u64 = 24;
+        let (store, reader, len) = stored(PACKS).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut mapped = Vec::new();
+        for (n, cid) in reader.cids().enumerate() {
+            let path = dir.path().join(n.to_string());
+            std::fs::write(&path, &*store.inner.get(cid).await.unwrap()).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            file.sync_all().unwrap();
+            let fd = file.as_raw_fd();
+            // SAFETY: nothing writes the file again.
+            let bytes = unsafe { ContentBytes::from_file(file.try_clone().unwrap(), len) }.unwrap();
+            // SAFETY: drops clean pages of a file this test wrote.
+            unsafe {
+                #[cfg(target_os = "linux")]
+                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = fd;
+                    let at = bytes.as_ptr().cast_mut().cast();
+                    libc::msync(at, bytes.len(), libc::MS_INVALIDATE | libc::MS_SYNC);
+                }
+            }
+            let local = (cid.to_string(), bytes.clone());
+            store.local.lock().unwrap().insert(local.0, local.1);
+            mapped.push(bytes);
+        }
+        if mapped.iter().any(|m| in_memory(m).contains(&true)) {
+            return; // A file system that is memory: nothing to wait for.
+        }
+        let asked: Vec<u64> = (0..PACKS).map(|p| p * NAMES + 731 * (p + 1)).collect();
+        ForwardPackReader::fetch_ahead(asked.iter().map(|&id| (&reader, id)));
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        for (pack, &id) in mapped.iter().zip(&asked) {
+            let meta = crate::dict::forward_pack::parse_pack_meta(pack).unwrap();
+            let reads = first_of(page_of(&meta, id).unwrap(), id);
+            let reads = (reads.start / page) as usize..reads.end.div_ceil(page) as usize;
+            let began = Instant::now();
+            while !in_memory(pack)[reads.clone()].iter().all(|here| *here) {
+                assert!(began.elapsed() < WAITED * 250, "{id} was not begun");
+                tokio::time::sleep(WAITED / 10).await;
+            }
+        }
+        let here: usize = mapped
+            .iter()
+            .map(|m| in_memory(m).iter().filter(|here| **here).count())
+            .sum();
+        let all = (PACKS * len / page) as usize;
+        assert!(here < all / 2, "{here} of {all} pages");
+        for id in asked {
+            let read = reader.forward_lookup_str(id).unwrap();
+            assert_eq!(read.as_deref(), Some(&*name(id)));
+        }
+        assert_eq!(store.reads.load(Ordering::Relaxed), 0, "all from disk");
     }
 
     #[tokio::test(flavor = "multi_thread")]

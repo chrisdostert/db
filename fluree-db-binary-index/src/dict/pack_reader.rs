@@ -19,7 +19,7 @@ use super::forward_pack::{
     find_page_in_dir, lookup_in_pack, page_dir_range, parse_pack_meta, parse_pack_meta_parts,
     PackHeader, PageDirEntry, ParsedPackMeta, PACK_HEADER_SIZE,
 };
-use super::remote_pack::{self, Opened, RemotePack};
+use super::remote_pack::{self, first_of, page_of, Opened, RemotePack};
 use crate::format::wire_helpers::PackBranchEntry;
 use crate::read::cached_units::{CachedUnits, MissMeter};
 use crate::read::leaflet_cache::LeafletCache;
@@ -302,6 +302,15 @@ pub(super) fn lookup_whole(
 }
 
 impl PackBacking {
+    /// All of the pack, when this machine has it as it is.
+    fn whole(&self) -> Option<&ContentBytes> {
+        match self {
+            PackBacking::Whole(bytes) => Some(bytes),
+            PackBacking::Remote(pack) => pack.whole(),
+            PackBacking::Adaptive(_) => None,
+        }
+    }
+
     /// Append `id`'s value bytes to `out`; `false` when the pack lacks it.
     fn lookup_into(&self, meta: &ParsedPackMeta, id: u64, out: &mut Vec<u8>) -> io::Result<bool> {
         match self {
@@ -312,7 +321,61 @@ impl PackBacking {
     }
 }
 
+/// Open `packs`, whose bytes are on this machine, each step of all of them
+/// begun before the first is waited for. What one that fails gives, its own
+/// lookup meets again.
+fn open_ahead(packs: Vec<(&PackHandle, &LoadContext, ContentBytes)>) {
+    for (.., pack) in &packs {
+        pack.read_ahead(0..PACK_HEADER_SIZE as u64);
+    }
+    for (.., pack) in &packs {
+        let directory =
+            PackHeader::decode(pack).and_then(|h| page_dir_range(&h, pack.len() as u64));
+        if let Ok(directory) = directory {
+            pack.read_ahead(directory);
+        }
+    }
+    for (handle, ctx, _) in packs {
+        let _ = handle.ensure_loaded(Some(ctx));
+    }
+}
+
+/// Begin reading what looking each id up in its page reads of a pack on this
+/// machine, all before any of it is waited for: what each reads first
+/// ([`first_of`]), then the values of long pages.
+fn from_disk_ahead<'p>(asked: impl Iterator<Item = (&'p ContentBytes, &'p PageDirEntry, u64)>) {
+    let asked: Vec<_> = asked.collect();
+    for (pack, page, id) in &asked {
+        pack.read_ahead(first_of(page, *id));
+    }
+    for (pack, page, id) in asked {
+        let first = first_of(page, id);
+        if first.end - first.start < u64::from(page.page_len) {
+            if let Ok(value) = value_range(pack, page, id, &mut Vec::new()) {
+                pack.read_ahead(value);
+            }
+        }
+    }
+}
+
+impl UnitRead for ContentBytes {
+    fn extend_into(&self, range: std::ops::Range<u64>, out: &mut Vec<u8>) -> io::Result<()> {
+        let (want, mark) = ((range.end - range.start) as usize, out.len());
+        let held = self.get(range.start as usize..range.end as usize);
+        out.extend_from_slice(held.unwrap_or_default());
+        exact(out, mark, want)
+    }
+}
+
 impl PackHandle {
+    /// Its metadata and backing, once it is open.
+    fn opened(&self) -> Option<(&ParsedPackMeta, &PackBacking)> {
+        match &self.inner {
+            PackInner::Loaded { meta, backing } => Some((meta, backing)),
+            PackInner::Lazy { loaded, .. } => loaded.get().map(|l| (&l.meta, &l.backing)),
+        }
+    }
+
     /// Get pre-parsed metadata and the pack's backing. For lazy packs,
     /// triggers fetch + load + parse on first call (subsequent calls return
     /// cached).
@@ -695,8 +758,9 @@ impl ForwardPackReader {
     }
 
     /// Read, side by side, what looking up each of `asked` reads and is not
-    /// on this machine: for a reader about to look up many, one after
-    /// another. What could not be read, its own lookup reads.
+    /// in memory, from storage or this machine's disk: for a reader about to
+    /// look up many, one after another. What could not be read, its own
+    /// lookup reads.
     pub(crate) fn fetch_ahead<'r>(asked: impl IntoIterator<Item = (&'r Self, u64)>) {
         let asked: Vec<(&PackHandle, &LoadContext, u64)> = asked
             .into_iter()
@@ -713,10 +777,19 @@ impl ForwardPackReader {
             .collect();
         closed.sort_unstable_by_key(|(handle, ..)| std::ptr::from_ref(*handle));
         closed.dedup_by_key(|(handle, ..)| std::ptr::from_ref(*handle));
+        let mut here = Vec::new();
         let (ranged, whole): (Vec<_>, Vec<_>) = closed
             .into_iter()
-            .filter(|(_, ctx, cid, _)| !matches!(ctx.cs.get_local(cid), Ok(Some(_)) | Err(_)))
+            .filter(|&(handle, ctx, cid, _)| match ctx.cs.get_local(cid) {
+                Ok(Some(bytes)) => {
+                    here.push((handle, ctx, bytes));
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            })
             .partition(|(_, ctx, ..)| ctx.reads_ranges().is_some());
+        open_ahead(here);
         if let Some((_, ctx, ..)) = whole.first() {
             let cids = whole.iter().map(|(_, _, cid, _)| (*cid).clone()).collect();
             crate::read::binary_index_store::fetch_side_by_side(&ctx.cs, cids, "names read ahead");
@@ -741,15 +814,9 @@ impl ForwardPackReader {
             }
             let remote: Vec<(&RemotePack, &ParsedPackMeta, u64)> = asked
                 .iter()
-                .filter_map(|&(handle, _, id)| match &handle.inner {
-                    PackInner::Lazy { loaded, .. } => match loaded.get()? {
-                        LazyLoaded {
-                            meta,
-                            backing: PackBacking::Remote(pack),
-                        } => Some((&**pack, meta, id)),
-                        _ => None,
-                    },
-                    PackInner::Loaded { .. } => None,
+                .filter_map(|&(handle, _, id)| match handle.opened()? {
+                    (meta, PackBacking::Remote(pack)) => Some((&**pack, meta, id)),
+                    _ => None,
                 })
                 .collect();
             remote_pack::fetch_ahead(&remote)
@@ -757,6 +824,10 @@ impl ForwardPackReader {
         if let Err(error) = read() {
             tracing::debug!(%error, "names not read ahead");
         }
+        from_disk_ahead(asked.iter().filter_map(|&(handle, _, id)| {
+            let (meta, backing) = handle.opened()?;
+            Some((backing.whole()?, page_of(meta, id)?, id))
+        }));
     }
 
     /// Binary search packs by ID to find the one containing `id`.
