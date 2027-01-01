@@ -51,6 +51,7 @@
 use crate::binary_scan::BinaryScanOperator;
 use crate::binding::{Batch, Binding};
 use crate::context::ExecutionContext;
+use crate::dataset::DataSet;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
 use crate::ir::respell::{can_respell, Respelling};
@@ -62,10 +63,11 @@ use crate::r2rml::{
 };
 use crate::seed::{BatchSeedOperator, SeedOperator};
 use crate::sort::SortSpec;
+use crate::stats_cache::cached_stats_view_for_db;
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
-use fluree_db_core::{FlakeValue, GraphId};
+use fluree_db_core::{FlakeValue, GraphDbRef, GraphId, StatsView};
 use fluree_db_r2rml::mapping::CompiledR2rmlMapping;
 use std::sync::Arc;
 // Note: tracing::debug removed to fix compilation - add tracing dependency if needed
@@ -154,7 +156,13 @@ pub struct GraphOperator {
     /// Whether the inner patterns can run in another ledger's own context
     /// ([`can_respell`]).
     can_respell: bool,
+    /// The statistics the subplan was last planned from, with the state they
+    /// describe: the subplan is planned again for each parent row or batch.
+    stats: Option<(StateKey, Option<Arc<StatsView>>)>,
 }
+
+/// A state a graph is read at: its snapshot and novelty, by address, and `t`.
+type StateKey = (usize, usize, i64);
 
 /// One queued inner execution: a parent row's subplan in one graph.
 struct GraphWork {
@@ -171,14 +179,16 @@ struct GraphWork {
 
 /// How a graph is read.
 enum Scope {
-    /// In the query's terms: a dataset of one ledger, or none.
+    /// In the query's terms: no dataset, or patterns that can't leave them
+    /// ([`can_respell`]) over one ledger's.
     Query,
-    /// A graph of a dataset that spans ledgers, in its ledger's own context
-    /// ([`ExecutionContext::within_member`]). What the subplan binds is stamped
-    /// with the ledger as it leaves.
-    Member(Arc<str>),
-    /// Such a graph under patterns that can't leave the query's terms
-    /// ([`can_respell`]), or a graph source: every scan stamps what it binds
+    /// A graph of the dataset, in its ledger's own context
+    /// ([`ExecutionContext::within_member`]), as a query of that ledger alone
+    /// runs. In a dataset that spans ledgers, what the subplan binds is
+    /// stamped with the ledger as it leaves.
+    Member(Option<Arc<str>>),
+    /// A graph of a dataset that spans ledgers under patterns that can't leave
+    /// the query's terms, or a graph source: every scan stamps what it binds
     /// with this ledger.
     Stamped(Arc<str>),
 }
@@ -213,7 +223,8 @@ impl Scope {
     fn stamp(&self) -> Option<&Arc<str>> {
         match self {
             Scope::Query => None,
-            Scope::Member(ledger_id) | Scope::Stamped(ledger_id) => Some(ledger_id),
+            Scope::Member(ledger_id) => ledger_id.as_ref(),
+            Scope::Stamped(ledger_id) => Some(ledger_id),
         }
     }
 }
@@ -312,6 +323,7 @@ impl GraphOperator {
             primed_hits: None,
             stream: None,
             can_respell,
+            stats: None,
         }
     }
 
@@ -487,6 +499,34 @@ impl GraphOperator {
         Ok(is_source.then_some(true))
     }
 
+    /// The statistics to plan a subplan that runs in `graph_ctx` from: those
+    /// of the ledger it reads, in whose terms it is spelled.
+    fn stats_of(&mut self, graph_ctx: &ExecutionContext<'_>) -> Option<Arc<StatsView>> {
+        let key = (
+            std::ptr::from_ref(graph_ctx.active_snapshot) as usize,
+            std::ptr::from_ref(graph_ctx.overlay()).cast::<()>() as usize,
+            graph_ctx.to_t,
+        );
+        if let Some((held, stats)) = &self.stats {
+            if *held == key {
+                return stats.clone();
+            }
+        }
+        let stats = cached_stats_view_for_db(
+            GraphDbRef::new(
+                graph_ctx.active_snapshot,
+                graph_ctx.binary_g_id,
+                graph_ctx.overlay(),
+                graph_ctx.to_t,
+            )
+            .with_runtime_small_dicts_opt(graph_ctx.runtime_small_dicts),
+            graph_ctx.terms().store(),
+            false,
+        );
+        self.stats = Some((key, stats.clone()));
+        stats
+    }
+
     /// Execute inner patterns in a specific graph, seeded with `row` of the
     /// parent batch, or with the whole batch when every row reads this graph.
     ///
@@ -524,25 +564,32 @@ impl GraphOperator {
         // its own ledger's table, so it leaves the scope stamped with that
         // ledger (`Binding::IriMatch`), as `DatasetOperator` binds the default
         // graph's: a bare `Sid` would be read through another ledger's.
+        let spans_ledgers = ctx.dataset.is_some_and(DataSet::spans_multiple_ledgers);
         let member = ctx
             .dataset
-            .filter(|ds| ds.spans_multiple_ledgers())
             .and_then(|ds| ds.named_graph(graph_iri.as_ref()));
         let scope = match member {
-            None => Scope::Query,
             Some(graph) if self.can_respell && !is_r2rml_gs => {
-                Scope::Member(Arc::clone(&graph.ledger_id))
+                Scope::Member(spans_ledgers.then(|| Arc::clone(&graph.ledger_id)))
             }
-            Some(graph) => Scope::Stamped(Arc::clone(&graph.ledger_id)),
+            Some(graph) if spans_ledgers => Scope::Stamped(Arc::clone(&graph.ledger_id)),
+            _ => Scope::Query,
         };
         let graph_ctx = scope.context(ctx, &graph_iri);
         crate::fast_path_outcome::stamp_index_scope("graph", &graph_ctx);
         let respelling = match scope {
-            Scope::Member(_) => Some(Respelling::new(
+            Scope::Member(Some(_)) => Some(Respelling::new(
                 ctx.original_snapshot,
                 graph_ctx.original_snapshot,
             )),
-            Scope::Query | Scope::Stamped(_) => None,
+            Scope::Query | Scope::Member(None) | Scope::Stamped(_) => None,
+        };
+        // A graph source has no statistics, and a block left in the query's
+        // terms is not spelled as the ledger it reads spells its own.
+        let stats = match scope {
+            _ if is_r2rml_gs => None,
+            Scope::Query | Scope::Member(_) => self.stats_of(&graph_ctx),
+            Scope::Stamped(_) => None,
         };
 
         // Determine which patterns to use (rewritten for R2RML or original)
@@ -599,8 +646,10 @@ impl GraphOperator {
         // Bindings cross to and from this graph encoded (an arena literal
         // carries its graph), unless one side cannot decode them.
         let crossing = match scope {
-            Scope::Member(_) => ScopeCrossing::across_ledgers(ctx, &graph_ctx),
-            Scope::Query | Scope::Stamped(_) => ScopeCrossing::between(ctx, &graph_ctx),
+            Scope::Member(Some(_)) => ScopeCrossing::across_ledgers(ctx, &graph_ctx),
+            Scope::Query | Scope::Member(None) | Scope::Stamped(_) => {
+                ScopeCrossing::between(ctx, &graph_ctx)
+            }
         };
         // Across a ledger boundary the parent's names are respelled for the
         // ledger they enter, or its raw `Sid`s stamped in the requester's (see
@@ -648,7 +697,7 @@ impl GraphOperator {
             Scope::Query | Scope::Stamped(_) => self.planning,
         };
         let mut inner = crate::analyze::adopt(
-            build_where_operators_seeded(Some(seed), &patterns_to_execute, None, None, &planning)?,
+            build_where_operators_seeded(Some(seed), &patterns_to_execute, stats, None, &planning)?,
             u32::from(row.is_none()),
         );
 

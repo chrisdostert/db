@@ -13,6 +13,7 @@ use super::triple::{Ref, Term, TriplePattern};
 use super::walk::{for_each_pattern_in, for_each_pattern_in_mut};
 use crate::binding::Binding;
 use crate::context::namespace_code_is_shared;
+use crate::parse::encode::IriEncoder;
 use fluree_db_core::{DatatypeConstraint, FlakeValue, LedgerSnapshot, Sid};
 use std::sync::Arc;
 
@@ -165,8 +166,9 @@ impl<'a> Respelling<'a> {
         self.reference(&mut triple.p);
         match &mut triple.o {
             Term::Sid(sid) => self.sid(sid),
+            Term::Iri(iri) => triple.o = self.to.encode_term(iri),
             Term::Value(value) => self.value(value),
-            Term::Var(_) | Term::Iri(_) => {}
+            Term::Var(_) => {}
         }
         triple.dtc.iter_mut().for_each(|dtc| self.datatype(dtc));
     }
@@ -183,8 +185,11 @@ impl<'a> Respelling<'a> {
     }
 
     fn reference(&self, reference: &mut Ref) {
-        if let Ref::Sid(sid) = reference {
-            self.sid(sid);
+        match reference {
+            Ref::Sid(sid) => self.sid(sid),
+            // A name the source's table has no prefix for: the target's may.
+            Ref::Iri(iri) => *reference = self.to.encode_ref(iri),
+            Ref::Var(_) => {}
         }
     }
 

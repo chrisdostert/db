@@ -240,3 +240,75 @@ async fn names_cross_into_the_other_ledger_and_back() {
         }
     }
 }
+
+/// The most rows an operator of a plan handed on, and how many of its joins
+/// read a batch of rows at a time, not one by one.
+async fn cost(fluree: &MemoryFluree, dataset: &DataSetDb, q: &str) -> (u64, usize) {
+    fn walk(node: &JsonValue, cost: &mut (u64, usize)) {
+        cost.0 = cost.0.max(node["actual"]["rows"].as_u64().unwrap_or(0));
+        let paths = node["fast-paths"].as_array().into_iter().flatten();
+        cost.1 += paths.filter(|p| p["site"] == "nested-loop-batched").count();
+        for child in node["children"].as_array().into_iter().flatten() {
+            walk(child, cost);
+        }
+    }
+    let profile = fluree_db_query::analyze::QueryProfile::new();
+    profile
+        .scope(fluree.query_dataset(dataset, q))
+        .await
+        .expect("query");
+    let mut cost = (0, 0);
+    for root in profile.report()["roots"].as_array().unwrap() {
+        walk(root, &mut cost);
+    }
+    cost
+}
+
+/// A block over a graph is planned and read as its ledger does alone: from
+/// that ledger's statistics, in its names, those the query's own ledger has no
+/// prefix for among them, and a batch of rows at a time over what was said
+/// since its index. So is a block over the query's own ledger.
+#[tokio::test]
+async fn another_ledgers_graph_is_read_the_way_that_ledger_reads_it() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let (own, world) = ("plans/own:main", "plans/world:main");
+    genesis_ledger(&fluree, own).await;
+    genesis_ledger(&fluree, world).await;
+    insert(&fluree, own, "o:mine o:name \"Mine\" .").await;
+    let fields: String = (0..400)
+        .map(|i| {
+            let role = if i % 40 == 0 {
+                "w:role w:label ;"
+            } else {
+                ""
+            };
+            format!("w:kind{} a w:Kind ; w:field w:f{i} . w:f{i} {role} w:path w:p{i} ; w:order {i} .\n", i % 20)
+        })
+        .collect();
+    insert(&fluree, world, &fields).await;
+    build_and_publish_index(&fluree, own).await;
+    build_and_publish_index(&fluree, world).await;
+    let since = "w:f0 w:order 400 . w:kind0 w:field w:f400 . w:f400 w:path w:p400 .";
+    insert(&fluree, world, since).await;
+    let alone = dataset(&fluree, world, None).await;
+    let others = dataset(&fluree, own, Some(world)).await;
+    let itself = dataset(&fluree, world, Some(world)).await;
+    for body in [
+        "?k w:field ?f . ?f w:path ?p ; w:role ?r",
+        "?f w:path ?p . ?k w:field ?f . ?f w:role ?r OPTIONAL { ?f w:order ?o }",
+        "VALUES ?c { w:Kind w:None } ?k a ?c ; w:field ?f . ?f w:path ?p ; w:role ?r",
+    ] {
+        let select = format!("{PREFIXES} SELECT ?k ?f ?p ?r WHERE");
+        let expected = cost(&fluree, &alone, &format!("{select} {{ {body} }}")).await;
+        let q = format!("{select} {{ GRAPH <{world}> {{ {body} }} }}");
+        assert!(expected.1 > 0, "{body}");
+        for beside in [&others, &itself] {
+            assert_eq!(cost(&fluree, beside, &q).await, expected, "{body}");
+            assert_eq!(
+                rows(&fluree, beside, &format!("GRAPH <{world}> {{ {body} }}")).await,
+                rows(&fluree, &alone, body).await,
+                "{body}"
+            );
+        }
+    }
+}

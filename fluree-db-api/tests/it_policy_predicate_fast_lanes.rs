@@ -817,13 +817,12 @@ async fn a_named_graph_policy_decides_probe_lanes_in_its_graph_scope() {
     let fluree = indexed_graph_with_own_policy().await;
     let (store, guard) = init_test_tracing();
     let member = format!("{GRAPH_LEDGER}#{HR_GRAPH}");
-    let join = "?s <http://example.org/ns/name> ?n . ?s <http://example.org/ns/ssn> ?v";
-    let jsonld = |from: Option<&str>| {
+    let jsonld = |from: Option<&str>, first: &str| {
         let mut q = json!({
             "@context": {"ex": EX},
             "fromNamed": {"hr": {"@id": GRAPH_LEDGER, "graph": HR_GRAPH}},
             "select": ["?n", "?v"],
-            "where": [["graph", "hr", {"@id": "?s", "ex:name": "?n", "ex:ssn": "?v"}]]
+            "where": [["graph", "hr", {"@id": "?s", first: "?n"}, {"@id": "?s", "ex:ssn": "?v"}]]
         });
         if let Some(from) = from {
             q["from"] = json!(from);
@@ -854,54 +853,45 @@ async fn a_named_graph_policy_decides_probe_lanes_in_its_graph_scope() {
             ));
         }
     }
-    for (label, sparql, jsonld) in [
-        (
-            "named graph alone",
-            format!("SELECT ?n ?v FROM NAMED <{member}> WHERE {{ GRAPH <{member}> {{ {join} }} }}"),
-            jsonld(None),
-        ),
-        (
-            "named graph beside the default graph",
-            format!(
-                "SELECT ?n ?v FROM <{GRAPH_LEDGER}> FROM NAMED <{member}> \
-                 WHERE {{ GRAPH <{member}> {{ {join} }} }}"
-            ),
-            jsonld(Some(GRAPH_LEDGER)),
-        ),
-    ] {
-        for surface in ["SPARQL", "JSON-LD"] {
-            let before = store.find_events("fast-path outcome").len();
-            let result = match surface {
-                "SPARQL" => {
-                    fluree
-                        .query_from()
-                        .sparql(&sparql)
-                        .execute_formatted()
-                        .await
+    // `ex:name` beside `ex:ssn`, whose own lane may proceed wherever the plan
+    // starts, and `ex:ssn` alone, for which none may.
+    for first in ["ex:name", "ex:ssn"] {
+        let join = format!(
+            "?s <{EX}{}> ?n . ?s <{EX}ssn> ?v",
+            first.trim_start_matches("ex:")
+        );
+        for (label, from) in [
+            ("named graph alone", None),
+            ("named graph beside the default graph", Some(GRAPH_LEDGER)),
+        ] {
+            let default = from.map_or(String::new(), |from| format!("FROM <{from}>"));
+            let sparql = format!(
+                "SELECT ?n ?v {default} FROM NAMED <{member}> WHERE {{ GRAPH <{member}> {{ {join} }} }}"
+            );
+            let jsonld = jsonld(from, first);
+            for surface in ["SPARQL", "JSON-LD"] {
+                let before = store.find_events("fast-path outcome").len();
+                let from = fluree.query_from();
+                let result = match surface {
+                    "SPARQL" => from.sparql(&sparql).execute_formatted().await,
+                    _ => from.jsonld(&jsonld).execute_formatted().await,
                 }
-                _ => {
-                    fluree
-                        .query_from()
-                        .jsonld(&jsonld)
-                        .execute_formatted()
-                        .await
+                .unwrap_or_else(|e| panic!("{label} {surface} {first}: {e}"));
+                let rows = result
+                    .pointer("/results/bindings")
+                    .map_or_else(|| row_count(&result), row_count);
+                let probe = outcomes(&store, before, PROBE_SITE);
+                if probe.is_empty() {
+                    wrong.push(format!(
+                        "{label} {surface} {first}: the probe lane was never consulted"
+                    ));
                 }
-            }
-            .unwrap_or_else(|e| panic!("{label} {surface}: {e}"));
-            let rows = result
-                .pointer("/results/bindings")
-                .map_or_else(|| row_count(&result), row_count);
-            let probe = outcomes(&store, before, PROBE_SITE);
-            if probe.is_empty() {
-                wrong.push(format!(
-                    "{label} {surface}: the probe lane was never consulted"
-                ));
-            }
-            if rows != 0 || probe.iter().any(|o| o == "proceed") {
-                wrong.push(format!(
-                    "{label} {surface}: {rows} rows with ex:ssn, probe-lane stamps \
-                     {probe:?}: {result}"
-                ));
+                if rows != 0 || (first == "ex:ssn" && probe.iter().any(|o| o == "proceed")) {
+                    wrong.push(format!(
+                        "{label} {surface} {first}: {rows} rows with ex:ssn, probe-lane stamps \
+                         {probe:?}: {result}"
+                    ));
+                }
             }
         }
     }
@@ -924,38 +914,37 @@ async fn a_named_graph_policy_decides_lanes_in_a_graph_scope_on_a_ledger_view() 
     let (store, guard) = init_test_tracing();
 
     let mut wrong = Vec::new();
-    let hidden: [(&str, QueryInput<'_>); 2] = [
-        (
-            "SPARQL",
-            QueryInput::Sparql(
-                "SELECT ?n ?v WHERE { GRAPH <http://example.org/hr> { \
-                 ?s <http://example.org/ns/name> ?n . ?s <http://example.org/ns/ssn> ?v } }",
-            ),
-        ),
-        (
-            "JSON-LD",
-            QueryInput::JsonLd(&json!({
-                "@context": {"ex": EX},
-                "select": ["?n", "?v"],
-                "where": [["graph", HR_GRAPH, {"@id": "?s", "ex:name": "?n", "ex:ssn": "?v"}]]
-            })),
-        ),
-    ];
-    for (surface, query) in hidden {
-        let before = store.find_events("fast-path outcome").len();
-        let result = fluree
-            .query(&view, query)
-            .await
-            .unwrap_or_else(|e| panic!("{surface}: {e}"));
-        let rows = row_count(&result.to_jsonld(&view.snapshot).expect("jsonld"));
-        let probe = outcomes(&store, before, PROBE_SITE);
-        if probe.is_empty() {
-            wrong.push(format!("{surface}: the probe lane was never consulted"));
-        }
-        if rows != 0 || probe.iter().any(|o| o == "proceed") {
-            wrong.push(format!(
-                "{surface}: {rows} rows with ex:ssn, probe-lane stamps {probe:?}"
-            ));
+    for first in ["ex:name", "ex:ssn"] {
+        let sparql = format!(
+            "SELECT ?n ?v WHERE {{ GRAPH <{HR_GRAPH}> {{ ?s <{EX}{}> ?n . ?s <{EX}ssn> ?v }} }}",
+            first.trim_start_matches("ex:")
+        );
+        let jsonld = json!({
+            "@context": {"ex": EX},
+            "select": ["?n", "?v"],
+            "where": [["graph", HR_GRAPH, {"@id": "?s", first: "?n"}, {"@id": "?s", "ex:ssn": "?v"}]]
+        });
+        for (surface, query) in [
+            ("SPARQL", QueryInput::Sparql(&sparql)),
+            ("JSON-LD", QueryInput::JsonLd(&jsonld)),
+        ] {
+            let before = store.find_events("fast-path outcome").len();
+            let result = fluree
+                .query(&view, query)
+                .await
+                .unwrap_or_else(|e| panic!("{surface} {first}: {e}"));
+            let rows = row_count(&result.to_jsonld(&view.snapshot).expect("jsonld"));
+            let probe = outcomes(&store, before, PROBE_SITE);
+            if probe.is_empty() {
+                wrong.push(format!(
+                    "{surface} {first}: the probe lane was never consulted"
+                ));
+            }
+            if rows != 0 || (first == "ex:ssn" && probe.iter().any(|o| o == "proceed")) {
+                wrong.push(format!(
+                    "{surface} {first}: {rows} rows with ex:ssn, probe-lane stamps {probe:?}"
+                ));
+            }
         }
     }
 

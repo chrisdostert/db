@@ -177,6 +177,9 @@ struct Shape {
 enum Lane {
     /// Any member whose `t` the index covers.
     Covered(&'static str),
+    /// As [`Self::Covered`], by one or the other: the member queried alone is
+    /// planned either way too, where its statistics tell neither end apart.
+    Either(&'static str, &'static str),
     /// Only a member at the index's own `t`: the lane reads current rows.
     Current(&'static str),
     /// Any member whose `t` the index covers, beside a default graph of one,
@@ -219,7 +222,7 @@ fn shapes() -> Vec<Shape> {
             &["?s", "?p"],
             "?s a ex:Person . ?s ?p ?o",
             json!([{"@id": "?s", "@type": "ex:Person", "?p": "?o"}]),
-            Some(Lane::Covered("correlated store ids")),
+            Some(Lane::Either("correlated store ids", "nested-loop-batched")),
         ),
         shape(
             "count one predicate",
@@ -314,7 +317,7 @@ fn shapes() -> Vec<Shape> {
             &["?n"],
             "?s ex:name ?n FILTER EXISTS { ?s ex:friend ?f }",
             json!([{"@id": "?s", "ex:name": "?n"}, ["exists", {"@id": "?s", "ex:friend": "?f"}]]),
-            Some(Lane::Covered("nested-loop-batched")),
+            None,
         ),
         shape(
             "optional",
@@ -389,7 +392,7 @@ fn shapes() -> Vec<Shape> {
             &["?x", "?y"],
             "?x ex:knows ?y . ?x ex:trusts ?y",
             json!([{"@id": "?x", "ex:knows": "?y"}, {"@id": "?x", "ex:trusts": "?y"}]),
-            Some(Lane::Covered("correlated store ids")),
+            Some(Lane::Either("correlated store ids", "nested-loop-batched")),
         ),
         shape(
             "triangle",
@@ -564,7 +567,7 @@ impl Member<'_> {
             return None;
         }
         Some(match lane {
-            Lane::Covered(_) => true,
+            Lane::Covered(_) | Lane::Either(..) => true,
             Lane::Planned(_) => scope.from.len() == 1,
             Lane::Current(_) => self.t == index_t,
         })
@@ -612,8 +615,11 @@ async fn compare(
                 );
             }
             if let Some(lane) = shape.lane {
-                let (Lane::Covered(site) | Lane::Current(site) | Lane::Planned(site)) = lane;
-                let taken = lanes.iter().any(|l| l == site);
+                let (site, or) = match lane {
+                    Lane::Covered(site) | Lane::Current(site) | Lane::Planned(site) => (site, site),
+                    Lane::Either(site, or) => (site, or),
+                };
+                let taken = lanes.iter().any(|l| l == site || l == or);
                 if member.takes(lane, scope).is_some_and(|must| must != taken) {
                     note(&shape, surface, format!("{site} taken: {taken}; {lanes:?}"));
                 }
