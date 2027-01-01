@@ -129,13 +129,16 @@ impl Endpoint {
     }
 }
 
+/// The ends of a path that are bound: its subject and its object.
+type Ends = (Option<Sid>, Option<Sid>);
+
 /// What the path was found to reach from the endpoints asked so far, so rows
 /// that ask the same again (`?thing a/rdfs:subClassOf* :Street`: many things, a
 /// handful of classes) read it once. Good for one opening of the operator,
 /// whose graphs do not change; holds no more than one traversal may visit.
 #[derive(Default)]
 struct Reached {
-    of: FxHashMap<(Option<Sid>, Option<Sid>), Arc<[Binding]>>,
+    of: FxHashMap<Ends, Arc<[Binding]>>,
     /// The nodes the rows named by their stored ids.
     nodes: FxHashMap<u64, Sid>,
     held: usize,
