@@ -3,7 +3,7 @@
 //! behave the same.
 
 use crate::binding::Batch;
-use crate::context::{ExecutionContext, FulltextProviders};
+use crate::context::ExecutionContext;
 use crate::dataset::{DataSet, MemberKind};
 use crate::error::{QueryError, Result};
 use crate::ir::triple::{Ref, Term, TriplePattern};
@@ -1063,10 +1063,6 @@ pub struct ContextConfig<'a, 'b> {
     pub binary_g_id: GraphId,
     /// Dictionary novelty layer for binary scan subject/string lookups.
     pub dict_novelty: Option<Arc<DictNovelty>>,
-    /// Fulltext arenas for `fulltext()` BM25 scoring.
-    /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
-    /// each property.
-    pub fulltext_providers: Option<&'a FulltextProviders>,
     /// The predicates the ledger's config full-text indexes
     /// ([`ExecutionContext::fulltext_configured`]).
     pub fulltext_configured: Option<Arc<rustc_hash::FxHashSet<u32>>>,
@@ -1315,9 +1311,6 @@ async fn execute_prepared_into<'a, S: BatchSink>(
     }
     if let Some(dn) = config.dict_novelty {
         ctx = ctx.with_dict_novelty(dn);
-    }
-    if let Some(providers) = config.fulltext_providers {
-        ctx = ctx.with_fulltext_providers(providers);
     }
     ctx.fulltext_configured = config.fulltext_configured.clone();
     ctx.english_lang_id = config.english_lang_id;

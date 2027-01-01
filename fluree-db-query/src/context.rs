@@ -24,7 +24,6 @@ use crate::term_source::{binary_range_provider, TermSource};
 use fluree_vocab::namespaces::{FLUREE_DB, JSON_LD, OGC_GEO, RDF, XSD};
 use fluree_vocab::{geo_names, xsd_names};
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
 
 /// [`ExecutionContext::checkpoint`] for code that holds only the query's
 /// cancellation handle, such as a table provider decoding files before its
@@ -178,10 +177,6 @@ pub type SubjectIriCache = Arc<Mutex<FxHashMap<(u64, u64), Arc<str>>>>;
 /// Shared handle to the per-query overlay-ops memo
 /// ([`OverlayOpsCache`](crate::fast_path_common::OverlayOpsCache)).
 pub type SharedOverlayOpsCache = Arc<crate::fast_path_common::OverlayOpsCache>;
-
-/// Map from `(graph_id, predicate_id, lang_id)` to fulltext arenas used
-/// by `fulltext()` BM25 scoring.
-pub type FulltextProviders = HashMap<(GraphId, u32, u16), Arc<FulltextArena>>;
 
 /// Per-query memo for overlay flake → V3 `OverlayOp` translation, keyed by
 /// `(overlay epoch, graph id, index)`.
@@ -399,15 +394,6 @@ pub struct ExecutionContext<'a> {
     pub binary_g_id: GraphId,
     /// Ledger-scoped runtime IDs for predicates and datatypes.
     pub runtime_small_dicts: Option<&'a RuntimeSmallDicts>,
-    /// Optional fulltext arenas for `fulltext()` function BM25 scoring.
-    ///
-    /// Keys are `(g_id, p_id, lang_id)` triples — one arena per language on
-    /// each property. `@fulltext`-datatype and configured-English content
-    /// share the same bucket under `"en"`'s dict-assigned lang_id.
-    /// When present, `eval_fulltext` uses arena-based BM25 scoring with
-    /// corpus-wide IDF and avgdl stats. When absent, falls back to
-    /// per-document TF-saturation scoring.
-    pub fulltext_providers: Option<&'a FulltextProviders>,
     /// The predicates the ledger's config full-text indexes in the graph
     /// the query reads (`f:fullTextDefaults`), by the query store's ids: a
     /// value of one that no arena holds yet (its property's or language's
@@ -742,7 +728,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -808,7 +793,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -878,7 +862,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: db.g_id,
             runtime_small_dicts,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -941,7 +924,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -1003,7 +985,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -1067,7 +1048,6 @@ impl<'a> ExecutionContext<'a> {
             terms: TermSource::without_index(snapshot),
             binary_g_id: 0,
             runtime_small_dicts: None,
-            fulltext_providers: None,
             fulltext_configured: None,
             english_lang_id: None,
             remote_service: None,
@@ -1127,12 +1107,6 @@ impl<'a> ExecutionContext<'a> {
     ) -> Self {
         self.r2rml_provider = Some(mapping_provider);
         self.r2rml_table_provider = Some(table_provider);
-        self
-    }
-
-    /// Attach fulltext arenas to this context (for `fulltext()` BM25 scoring).
-    pub fn with_fulltext_providers(mut self, providers: &'a FulltextProviders) -> Self {
-        self.fulltext_providers = Some(providers);
         self
     }
 
@@ -2015,8 +1989,7 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// Whether this context reads the index store the query was given, whose
-    /// arenas the provider map ([`Self::fulltext_providers`]) holds under that store's predicate ids. A
-    /// context derived for a graph read through another store (the ledger at
+    /// ids what the query was configured with is in. A context derived for a graph read through another store (the ledger at
     /// another time) does not.
     pub(crate) fn reads_query_store(&self) -> bool {
         std::ptr::eq(self.active_snapshot, self.original_snapshot)
@@ -2031,36 +2004,21 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// The full-text arena of `(g_id, p_id, lang_id)` in the store this
-    /// context reads: the query's map for the store it was built from, else
-    /// the store's own.
+    /// context reads. Without one, a value scores by its own words alone.
     pub(crate) fn fulltext_arena(
         &self,
         g_id: GraphId,
         p_id: u32,
         lang_id: u16,
     ) -> Option<&Arc<FulltextArena>> {
-        match self.fulltext_providers {
-            Some(map) if self.reads_query_store() => map.get(&(g_id, p_id, lang_id)),
-            _ => self.terms.store()?.fulltext_arena(g_id, p_id, lang_id),
-        }
+        self.terms.store()?.fulltext_arena(g_id, p_id, lang_id)
     }
 
     /// The languages `(g_id, p_id)` has a full-text arena in, in the store
     /// this context reads (as [`Self::fulltext_arena`] finds them), in order.
     pub(crate) fn fulltext_lang_ids(&self, g_id: GraphId, p_id: u32) -> Vec<u16> {
-        let mut ids = match self.fulltext_providers {
-            Some(map) if self.reads_query_store() => map
-                .keys()
-                .filter(|(g, p, _)| *g == g_id && *p == p_id)
-                .map(|(_, _, lang_id)| *lang_id)
-                .collect(),
-            _ => self
-                .terms
-                .store()
-                .map_or_else(Vec::new, |store| store.fulltext_lang_ids(g_id, p_id)),
-        };
-        ids.sort_unstable();
-        ids
+        let store = self.terms.store();
+        store.map_or_else(Vec::new, |store| store.fulltext_lang_ids(g_id, p_id))
     }
 
     /// Whether the ledger's config full-text indexes `p_id` (of the query's
@@ -2299,8 +2257,7 @@ impl<'a> ExecutionContext<'a> {
         // Its scans may bind ids: every reader inside decodes them.
         scope.eager_materialization = self.eager_materialization;
         if !scope.reads_query_store() {
-            // The full-text map holds the query's store's arenas.
-            scope.fulltext_providers = None;
+            // Both are ids of the query's store.
             scope.fulltext_configured = None;
             scope.english_lang_id = None;
         }
@@ -2361,7 +2318,6 @@ impl<'a> ExecutionContext<'a> {
             terms: self.terms.clone(),
             binary_g_id,
             runtime_small_dicts: self.runtime_small_dicts,
-            fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
             remote_service: self.remote_service,
@@ -2478,7 +2434,6 @@ impl<'a> ExecutionContext<'a> {
             terms,
             binary_g_id: graph.g_id,
             runtime_small_dicts,
-            fulltext_providers: self.fulltext_providers,
             fulltext_configured: self.fulltext_configured.clone(),
             english_lang_id: self.english_lang_id,
             remote_service: self.remote_service,

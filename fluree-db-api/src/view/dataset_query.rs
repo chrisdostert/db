@@ -863,7 +863,7 @@ impl Fluree {
             .await
             .map_err(|e| query_error_to_api_error(e.name_variables(vars)))?;
 
-        // Perf guardrail: skip fulltext arena map + `"en"` lang_id resolution
+        // Perf guardrail: skip `"en"` lang_id resolution
         // for queries that don't actually call `fulltext(...)`.
         let uses_fulltext = executable.uses_fulltext();
         let fulltext_configured = if uses_fulltext && is_single_ledger_dataset {
@@ -871,33 +871,23 @@ impl Fluree {
         } else {
             None
         };
-        let (binary_store, dict_novelty, fulltext_map, english_lang_id) =
-            if is_single_ledger_dataset {
-                let fulltext_map = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .map(|s| s.fulltext_provider_map())
-                } else {
-                    None
-                };
-                let english_lang_id = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .and_then(|s| s.resolve_lang_id("en"))
-                } else {
-                    None
-                };
-                (
-                    primary.binary_store.clone(),
-                    primary.dict_novelty.clone(),
-                    fulltext_map,
-                    english_lang_id,
-                )
+        let (binary_store, dict_novelty, english_lang_id) = if is_single_ledger_dataset {
+            let english_lang_id = if uses_fulltext {
+                primary
+                    .binary_store
+                    .as_ref()
+                    .and_then(|s| s.resolve_lang_id("en"))
             } else {
-                (None, None, None, None)
+                None
             };
+            (
+                primary.binary_store.clone(),
+                primary.dict_novelty.clone(),
+                english_lang_id,
+            )
+        } else {
+            (None, None, None)
+        };
 
         // Wire the BM25 index provider so embedded `f:searchText` graph-source
         // queries execute in-process over the standard query route.
@@ -937,7 +927,6 @@ impl Fluree {
             binary_g_id: primary.graph_id,
             binary_store,
             dict_novelty,
-            fulltext_providers: fulltext_map.as_ref(),
             fulltext_configured: fulltext_configured.clone(),
             english_lang_id,
             remote_service: self.remote_service_executor(),
@@ -1076,7 +1065,7 @@ impl Fluree {
         // the primary graph.
         super::query::name_reasoned_data_commit(primary, &mut prepared, tracker).await;
 
-        // Perf guardrail: skip fulltext arena map + `"en"` lang_id resolution
+        // Perf guardrail: skip `"en"` lang_id resolution
         // for queries that don't actually call `fulltext(...)`.
         let uses_fulltext = executable.uses_fulltext();
         let fulltext_configured = if uses_fulltext && is_single_ledger_dataset {
@@ -1084,33 +1073,23 @@ impl Fluree {
         } else {
             None
         };
-        let (binary_store, dict_novelty, fulltext_map, english_lang_id) =
-            if is_single_ledger_dataset {
-                let fulltext_map = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .map(|s| s.fulltext_provider_map())
-                } else {
-                    None
-                };
-                let english_lang_id = if uses_fulltext {
-                    primary
-                        .binary_store
-                        .as_ref()
-                        .and_then(|s| s.resolve_lang_id("en"))
-                } else {
-                    None
-                };
-                (
-                    primary.binary_store.clone(),
-                    primary.dict_novelty.clone(),
-                    fulltext_map,
-                    english_lang_id,
-                )
+        let (binary_store, dict_novelty, english_lang_id) = if is_single_ledger_dataset {
+            let english_lang_id = if uses_fulltext {
+                primary
+                    .binary_store
+                    .as_ref()
+                    .and_then(|s| s.resolve_lang_id("en"))
             } else {
-                (None, None, None, None)
+                None
             };
+            (
+                primary.binary_store.clone(),
+                primary.dict_novelty.clone(),
+                english_lang_id,
+            )
+        } else {
+            (None, None, None)
+        };
 
         // Wire the BM25 index provider so embedded `f:searchText` graph-source
         // queries execute in-process over the standard query route.
@@ -1145,7 +1124,6 @@ impl Fluree {
             binary_g_id: primary.graph_id,
             binary_store,
             dict_novelty,
-            fulltext_providers: fulltext_map.as_ref(),
             fulltext_configured: fulltext_configured.clone(),
             english_lang_id,
             remote_service: self.remote_service_executor(),

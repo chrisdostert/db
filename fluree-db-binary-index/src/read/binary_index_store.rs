@@ -5,7 +5,7 @@
 //! - `ColumnBatch` output
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -365,7 +365,7 @@ struct GraphIndex {
     /// Fulltext arenas keyed by `(p_id, lang_id)` — one arena per language
     /// on each property. `@fulltext`-datatype and configured-English content
     /// both resolve to the dict-assigned id for `"en"` and share a bucket.
-    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
+    fulltext: BTreeMap<(u32, u16), Arc<FulltextArena>>,
 }
 
 impl GraphIndex {
@@ -375,7 +375,7 @@ impl GraphIndex {
             order_cids: HashMap::new(),
             numbig: HashMap::new(),
             vectors: HashMap::new(),
-            fulltext: HashMap::new(),
+            fulltext: BTreeMap::new(),
         }
     }
 }
@@ -3489,7 +3489,7 @@ impl BinaryIndexStore {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                fulltext: HashMap::new(),
+                fulltext: BTreeMap::new(),
             })
         });
         Arc::get_mut(gi)
@@ -4099,25 +4099,9 @@ impl BinaryIndexStore {
         &self.o_type_table
     }
 
-    /// Fulltext provider map for query context configuration.
-    ///
-    /// Returns a map keyed by `(g_id, p_id, lang_id)` triple, matching the
-    /// `ContextConfig::fulltext_providers` expected type. Each arena is a
-    /// language's bucket — `@fulltext`-datatype and configured
-    /// English content share the same bucket under `"en"`'s dict-assigned
-    /// lang_id.
-    pub fn fulltext_provider_map(&self) -> HashMap<(GraphId, u32, u16), Arc<FulltextArena>> {
-        let mut map = HashMap::new();
-        for (g_id, gi) in &self.graph_indexes {
-            for (&(p_id, lang_id), arena) in &gi.fulltext {
-                map.insert((*g_id, p_id, lang_id), Arc::clone(arena));
-            }
-        }
-        map
-    }
-
-    /// The full-text arena of `(g_id, p_id, lang_id)`, as
-    /// [`Self::fulltext_provider_map`] keys it.
+    /// The full-text arena of `(g_id, p_id, lang_id)`: one language's bucket.
+    /// `@fulltext`-datatype and configured English content share the one under
+    /// `"en"`'s dict-assigned lang_id.
     pub fn fulltext_arena(
         &self,
         g_id: GraphId,
@@ -4130,14 +4114,11 @@ impl BinaryIndexStore {
             .get(&(p_id, lang_id))
     }
 
-    /// The languages `(g_id, p_id)` has a full-text arena in.
+    /// The languages `(g_id, p_id)` has a full-text arena in, in order.
     pub fn fulltext_lang_ids(&self, g_id: GraphId, p_id: u32) -> Vec<u16> {
         self.graph_indexes.get(&g_id).map_or_else(Vec::new, |gi| {
-            gi.fulltext
-                .keys()
-                .filter(|(p, _)| *p == p_id)
-                .map(|(_, lang_id)| *lang_id)
-                .collect()
+            let of_it = gi.fulltext.range((p_id, 0)..=(p_id, u16::MAX));
+            of_it.map(|(&(_, lang_id), _)| lang_id).collect()
         })
     }
 
@@ -5731,7 +5712,7 @@ struct LoadedArenas {
     numbig: HashMap<u32, crate::arena::numbig::NumBigArena>,
     vectors: HashMap<u32, crate::arena::vector::LazyVectorArena>,
     /// Keyed by `(p_id, lang_id)` — one bucket per language on each property.
-    fulltext: HashMap<(u32, u16), Arc<FulltextArena>>,
+    fulltext: BTreeMap<(u32, u16), Arc<FulltextArena>>,
 }
 
 /// Full-text segments opened at once by a load.
@@ -6280,7 +6261,7 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    fulltext: HashMap::new(),
+                    fulltext: BTreeMap::new(),
                 })
                 .vectors
                 .insert(p_id, arena);
@@ -7193,7 +7174,7 @@ pub(crate) mod tests {
                     order_cids: HashMap::new(),
                     numbig: HashMap::new(),
                     vectors: HashMap::new(),
-                    fulltext: HashMap::new(),
+                    fulltext: BTreeMap::new(),
                 }),
             );
         }
@@ -8170,7 +8151,7 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                fulltext: HashMap::new(),
+                fulltext: BTreeMap::new(),
             }),
         );
 
@@ -8232,7 +8213,7 @@ pub(crate) mod tests {
                 order_cids: HashMap::new(),
                 numbig: HashMap::new(),
                 vectors: HashMap::new(),
-                fulltext: HashMap::new(),
+                fulltext: BTreeMap::new(),
             }),
         );
 

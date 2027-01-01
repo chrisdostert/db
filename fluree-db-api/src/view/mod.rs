@@ -71,19 +71,8 @@
 macro_rules! view_context_config {
     ($cfg:ident, $self:expr, $db:expr, $executable:expr, $tracker:expr, $options:expr, $r2rml:expr $(,)?) => {
         let __db = $db;
-        // Perf guardrail: skip fulltext arena map + `"en"` lang_id resolution
-        // for queries that don't actually call `fulltext(...)`. The setup cost
-        // (HashMap clone over every (graph, predicate, language) arena plus one
-        // lang dict probe) is real on wide ledgers — an unrelated query
-        // shouldn't pay it.
+        // Only a query that calls `fulltext(...)` pays for resolving `"en"`.
         let __uses_fulltext = $executable.uses_fulltext();
-        let __fulltext_map = if __uses_fulltext {
-            __db.binary_store
-                .as_ref()
-                .map(|s| s.fulltext_provider_map())
-        } else {
-            None
-        };
         let __fulltext_configured = $executable.fulltext_configured.clone();
         let __english_lang_id = if __uses_fulltext {
             __db.binary_store
@@ -124,7 +113,6 @@ macro_rules! view_context_config {
             binary_store: __db.binary_store.clone(),
             binary_g_id: __db.graph_id,
             dict_novelty: __db.dict_novelty.clone(),
-            fulltext_providers: __fulltext_map.as_ref(),
             fulltext_configured: __fulltext_configured,
             english_lang_id: __english_lang_id,
             remote_service: $self.remote_service_executor(),
