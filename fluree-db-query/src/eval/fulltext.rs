@@ -160,11 +160,9 @@ fn compute_effective_stats(arena: &FulltextArena, novel: &Novel<'_>) -> Effectiv
     }
 }
 
-/// The facts that hold a query term, the arena's and novelty's.
-fn effective_df(term: &str, indexed: i64, novel: &Novel<'_>, n_prime: f64) -> f64 {
-    // Clamp to [0, N']
-    let df = (indexed + novel.df(term)).max(0) as f64;
-    df.min(n_prime)
+/// The facts a query term is weighed by, of the `n_prime` there are.
+fn effective_df(df: i64, n_prime: f64) -> f64 {
+    (df.max(0) as f64).min(n_prime)
 }
 
 /// Analyze query text with the caller-provided analyzer and deduplicate stems.
@@ -230,18 +228,23 @@ fn forms_of(analyzer: &Analyzer, prefix: String) -> Vec<String> {
 
 /// The query's terms: its words analyzed, and each prefix's terms, those of
 /// the arena and those only novelty holds, the most frequent first; in order,
-/// each with the arena's postings of it.
+/// each with the arena's postings of it and how many facts it is weighed by:
+/// those that hold it, or, of a prefix's, those that hold any the prefix
+/// begins. What was typed is one word, as common as all it may be (Lucene
+/// blends a fuzzy word's variants alike): else the rarest word a common
+/// beginning has ("of*", Offaly) outweighs the word that was meant.
 fn query_terms(
     analyzer: &Analyzer,
     arena: &FulltextArena,
     novel: &Novel<'_>,
     query_text: &str,
-) -> Result<Vec<(String, Term)>> {
+) -> Result<Vec<(String, Term, i64)>> {
     let (words, prefixes) = words_and_prefixes(query_text);
     let mut all = BTreeMap::new();
     for word in analyze_and_dedup_query_with(analyzer, &words) {
         let indexed = arena.term(&word).map_err(unread)?;
-        all.insert(word, indexed);
+        let df = indexed.df + novel.df(&word);
+        all.insert(word, (indexed, df));
     }
     for prefix in prefixes {
         let forms = forms_of(analyzer, prefix);
@@ -263,10 +266,19 @@ fn query_terms(
         }
         let mut terms: Vec<(String, (i64, Term))> = terms.into_iter().collect();
         terms.sort_by(|(a, (x, _)), (b, (y, _))| y.cmp(x).then_with(|| a.cmp(b)));
-        let kept = terms.into_iter().take(PREFIX_TERMS);
-        all.extend(kept.map(|(term, (_, indexed))| (term, indexed)));
+        terms.truncate(PREFIX_TERMS);
+        let held = |(term, (_, indexed)): &(String, (i64, Term))| indexed.df + novel.df(term);
+        let begun: i64 = terms.iter().map(|t| held(t).max(0)).sum();
+        for (term, (_, indexed)) in terms {
+            // A word asked too, or begun by another prefix: by the rarer.
+            let (_, df) = all.entry(term).or_insert((indexed, begun));
+            *df = begun.min(*df);
+        }
     }
-    Ok(all.into_iter().collect())
+    let all = all.into_iter();
+    Ok(all
+        .map(|(term, (indexed, df))| (term, indexed, df))
+        .collect())
 }
 
 /// A read of an arena that failed.
@@ -285,7 +297,8 @@ pub(crate) struct PreparedTerm {
     /// The arena's postings of the stem: none if it is not indexed.
     pub(crate) indexed: Term,
     /// Effective-IDF weight: `ln((N' - df' + 0.5) / (df' + 0.5) + 1)`,
-    /// where `N'`/`df'` are arena stats merged with what novelty changes.
+    /// where `N'`/`df'` are arena stats merged with what novelty changes, a
+    /// prefix's terms all weighed as one ([`query_terms`]).
     pub(crate) idf: f64,
 }
 
@@ -309,7 +322,7 @@ pub(crate) struct PreparedFulltextQuery {
 }
 
 impl PreparedFulltextQuery {
-    /// Compute prepared state for `terms`, each with `arena`'s postings of it.
+    /// Compute prepared state for `terms`, as [`query_terms`] gives them.
     ///
     /// Pure function of its inputs — the caching / context plumbing lives in
     /// [`get_or_prepare`].
@@ -317,13 +330,13 @@ impl PreparedFulltextQuery {
         arena: &FulltextArena,
         novel: &Novel<'_>,
         language: Language,
-        terms: Vec<(String, Term)>,
+        terms: Vec<(String, Term, i64)>,
     ) -> Self {
         let stats = compute_effective_stats(arena, novel);
         let terms = terms
             .into_iter()
-            .map(|(stem, indexed)| {
-                let df = effective_df(&stem, indexed.df, novel, stats.n);
+            .map(|(stem, indexed, df)| {
+                let df = effective_df(df, stats.n);
                 let idf = ((stats.n - df + 0.5) / (df + 0.5) + 1.0).ln();
                 PreparedTerm { stem, indexed, idf }
             })
@@ -1019,6 +1032,33 @@ mod tests {
         );
     }
 
+    /// What a prefix begins weighs as the one word typed: a rare word with a
+    /// common beginning no more than the others, and less than a rarer word.
+    #[test]
+    fn a_prefixs_words_weigh_as_one() {
+        let begun: Vec<String> = (0..20).map(|i| format!("ofa{i}")).collect();
+        let mut docs: Vec<(u32, &str)> = (0..).zip(begun.iter().map(String::as_str)).collect();
+        docs.push((100, "norway"));
+        let arena = build_test_arena(&docs);
+        for novel in [
+            Novel::default(),
+            Novel(vec![&Words::of_texts(&[(200, 1, "ofelia")])]),
+        ] {
+            let typed = prepare(&arena, &novel, "of* norway*");
+            assert!(indexed(&typed, &arena, 100) > indexed(&typed, &arena, 3));
+            assert_eq!(indexed(&typed, &arena, 3), indexed(&typed, &arena, 7));
+            // Asked as itself too, a word is as rare as it is.
+            let asked = prepare(&arena, &novel, "ofa3 of*");
+            assert!(indexed(&asked, &arena, 3) > indexed(&asked, &arena, 7));
+            // A prefix of one word is that word.
+            let (one, word) = (
+                prepare(&arena, &novel, "nor*"),
+                prepare(&arena, &novel, "norway"),
+            );
+            assert_eq!(indexed(&one, &arena, 100), indexed(&word, &arena, 100));
+        }
+    }
+
     #[test]
     fn test_effective_df_clamped() {
         let arena = build_test_arena(&[(10, "cargo nextest runner")]);
@@ -1027,7 +1067,7 @@ mod tests {
         let delta = Words::of_texts(&[(10, -100, "cargo")]);
 
         let stats = compute_effective_stats(&arena, &Novel(vec![&delta]));
-        let df = effective_df("cargo", 1, &Novel(vec![&delta]), stats.n);
+        let df = effective_df(1 + Novel(vec![&delta]).df("cargo"), stats.n);
 
         // df should be clamped to [0, N']
         assert!(df >= 0.0, "df should be >= 0, got {df}");
