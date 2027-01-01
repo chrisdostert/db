@@ -208,16 +208,16 @@ fn words_and_prefixes(query_text: &str) -> (String, Vec<String>) {
     (words, prefixes)
 }
 
-/// What `query_text` has looked up in an arena of `language`: its words
-/// analyzed, and each prefix, as [`query_terms`] does.
-pub(crate) fn looked_up(language: Language, query_text: &str) -> Vec<String> {
+/// What `query_text` has looked up in an arena of `language`, as
+/// [`query_terms`] does: its words analyzed, and the forms of each prefix.
+pub(crate) fn looked_up(language: Language, query_text: &str) -> (Vec<String>, Vec<String>) {
     let analyzer = Analyzer::shared(language);
     let (words, prefixes) = words_and_prefixes(query_text);
-    let mut terms = analyze_and_dedup_query_with(analyzer, &words);
-    for prefix in prefixes {
-        terms.extend(forms_of(analyzer, prefix));
-    }
-    terms
+    let forms = prefixes.into_iter().flat_map(|p| forms_of(analyzer, p));
+    (
+        analyze_and_dedup_query_with(analyzer, &words),
+        forms.collect(),
+    )
 }
 
 /// A prefix as typed, and as the language analyzes it.

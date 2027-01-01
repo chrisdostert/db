@@ -96,11 +96,16 @@ impl FulltextArena {
         self.each().map(|s| s.words).sum()
     }
 
-    /// What [`Self::term`] reads of `term`, and [`Self::begun`] first
-    /// ([`fetch_ahead`]).
+    /// What [`Self::term`] reads of `term` ([`fetch_ahead`]).
     pub fn parts_of<'a>(&'a self, term: &'a str) -> impl Iterator<Item = Part<'a>> + 'a {
+        let holding = self.each().filter(move |segment| segment.may_hold(term));
+        holding.map(move |segment| (&**segment, segment.part_of(term)))
+    }
+
+    /// What [`Self::begun`] reads first of what begins with `prefix`.
+    pub fn parts_begun<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = Part<'a>> + 'a {
         self.each()
-            .map(move |segment| (&**segment, segment.part_of(term)))
+            .map(move |segment| (&**segment, segment.part_of(prefix)))
     }
 
     /// The term `term`: held by no fact if it has none.

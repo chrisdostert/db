@@ -60,6 +60,7 @@ pub mod index_schema;
 pub mod index_stats;
 pub mod integer_summary;
 pub mod io_stats;
+pub mod key_filter;
 pub mod ledger_config;
 pub mod ledger_id;
 pub mod link;

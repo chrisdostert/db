@@ -17,7 +17,9 @@
 //! Header (52 bytes): "FTS1", directory length u32, facts i64, their words i64,
 //!   texts u32, then the lengths of the dictionary, postings and texts, u64
 //! Directory: the dictionary's blocks (first term, where the block starts,
-//!   where its first postings start) and the texts' (first text, where)
+//!   where its first postings start) and the texts' (first text, where), then
+//!   which terms it may hold ([`KeyFilter`]), of their xxh3 hashes: most of
+//!   the arenas a search looks a word up in do not hold it
 //! Dictionary: terms in order, in blocks of about 4 KB: each the bytes shared
 //!   with the term before, the rest, its frequency, and its postings' number,
 //!   length, and length of their blocks' bounds
@@ -35,6 +37,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use fluree_db_core::key_filter::KeyFilter;
 use fluree_db_core::{ContentId, ContentStore};
 
 use crate::dict::varint::{decode_varint, encode_varint};
@@ -168,6 +171,12 @@ struct Writer {
     block_at: usize,
     last: String,
     postings: Vec<u8>,
+    terms: Vec<u64>,
+}
+
+/// A term's hash, for the filter of those a segment holds.
+fn hashed(term: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(term.as_bytes())
 }
 
 impl Writer {
@@ -201,6 +210,7 @@ impl Writer {
         encode_varint(bounds as u64, entry);
         self.last.clear();
         self.last.push_str(term);
+        self.terms.push(hashed(term));
     }
 
     /// One term's postings, and the length of their blocks' bounds.
@@ -246,6 +256,7 @@ impl Writer {
                 before = t.id;
             }
         }
+        directory.extend(KeyFilter::of(self.terms).bytes());
         let facts: i64 = texts.iter().map(|t| t.count).sum();
         let words: i64 = texts.iter().map(|t| t.count * i64::from(t.len)).sum();
         let body = directory.len() + self.dictionary.len() + self.postings.len() + held.len();
@@ -550,6 +561,8 @@ pub struct Segment {
     pub words: i64,
     text_count: u32,
     dictionary: Vec<DictBlock>,
+    /// The terms it may hold: any, for one written before segments said.
+    terms: Option<KeyFilter>,
     /// Each block of texts: its first, and where it starts.
     texts: Vec<(u32, u64)>,
     /// Where the dictionary, the postings and the texts start, and the end.
@@ -625,12 +638,14 @@ impl Segment {
         for _ in 0..directory.u64()? {
             texts.push((directory.u32()?, directory.u64()?));
         }
+        let rest = &directory.0[directory.1..];
         Ok(Self {
             source,
             facts,
             words,
             text_count: text_count as u32,
             dictionary,
+            terms: KeyFilter::from_bytes(rest),
             texts,
             parts,
         })
@@ -657,8 +672,17 @@ impl Segment {
         at(after.saturating_sub(1))..at(after.max(1))
     }
 
+    /// False only when it does not hold `term`.
+    pub(crate) fn may_hold(&self, term: &str) -> bool {
+        let terms = self.terms.as_ref();
+        terms.is_none_or(|terms| terms.may_hold(hashed(term)))
+    }
+
     /// `term`'s postings, and how many more facts hold it.
     pub(crate) fn find(self: &Arc<Self>, term: &str) -> io::Result<Option<(i64, List)>> {
+        if !self.may_hold(term) {
+            return Ok(None);
+        }
         let after = self.dictionary.partition_point(|b| &*b.first <= term);
         let Some(block) = after.checked_sub(1) else {
             return Ok(None);
@@ -1069,6 +1093,8 @@ mod tests {
         }
         let segment = Arc::new(Segment::held(out.finish(&[])).unwrap());
         assert!(segment.dictionary.len() > 3);
+        let others = (0..1000).filter(|n| segment.may_hold(&format!("other{n}")));
+        assert!(others.count() < 30);
         for (n, term) in terms.keys().enumerate() {
             let (_, list) = segment.find(term).unwrap().unwrap();
             assert_eq!(list.block(0).unwrap()[0].id, n as u32, "{term}");
@@ -1144,6 +1170,23 @@ mod tests {
         }
         assert!(sizes.len() <= 10, "{sizes:?}");
         assert!(written <= 1000 * 11, "{written}");
+    }
+
+    /// A segment from before they said which terms they may hold is read.
+    #[test]
+    fn a_segment_that_does_not_say_what_it_may_hold_is_read() {
+        let mut bytes = segment(&[(1, 1, "one two three")]);
+        let (parts, _) = parts_of(&bytes).unwrap();
+        let filter = KeyFilter::of(["one", "two", "three"].map(hashed).to_vec());
+        let filter: Vec<u8> = filter.bytes().collect();
+        let end = parts[0] as usize;
+        let from = end - filter.len();
+        assert_eq!(bytes.drain(from..end).collect::<Vec<_>>(), filter);
+        bytes[4..8].copy_from_slice(&((from - HEADER) as u32).to_le_bytes());
+        let segment = Arc::new(Segment::held(bytes).unwrap());
+        assert!(segment.terms.is_none());
+        assert!(segment.find("two").unwrap().is_some());
+        assert!(segment.find("four").unwrap().is_none());
     }
 
     #[test]

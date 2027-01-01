@@ -353,8 +353,9 @@ fn search(
             .iter()
             .filter_map(|b| Some((arena_of(*p_id, b)?, b)));
         arenas.flat_map(|(arena, bucket)| {
-            let terms = terms[&bucket.language()].iter();
-            terms.flat_map(move |term| arena.parts_of(term))
+            let (words, prefixes) = &terms[&bucket.language()];
+            let words = words.iter().flat_map(|word| arena.parts_of(word));
+            words.chain(prefixes.iter().flat_map(|p| arena.parts_begun(p)))
         })
     }));
     let mut found = Vec::new();

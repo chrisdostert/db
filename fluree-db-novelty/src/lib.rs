@@ -69,6 +69,7 @@ pub use runtime_stats::{
 };
 pub use stats::current_stats;
 
+use fluree_db_core::key_filter::KeyFilter;
 use fluree_db_core::same_t::supersedes;
 use fluree_db_core::{Flake, GraphId, IndexType, Sid, CONFIG_GRAPH_ID};
 use std::cmp::Ordering;
@@ -258,18 +259,11 @@ fn next_seg_id() -> u64 {
 /// Bloom filter. A read of one subject's flakes, of one predicate's, or of
 /// the flakes that point at one subject, finds none in most segments; the
 /// filter says so without the two binary searches of the segment that would.
-struct TermFilter {
-    words: Box<[u64]>,
-    /// Bit count less one; the bit count is a power of two.
-    mask: u64,
-}
+struct TermFilter(KeyFilter);
 
 impl TermFilter {
-    const PROBES: u64 = 4;
-    const BITS_PER_TERM: usize = 12;
-
     fn of(flakes: &[Flake]) -> Self {
-        let mut keys: Vec<u64> = Vec::with_capacity(flakes.len());
+        let mut keys: Vec<u64> = Vec::with_capacity(flakes.len() * 2);
         for flake in flakes {
             keys.push(Self::key(&flake.s));
             keys.push(Self::key(&flake.p));
@@ -277,35 +271,17 @@ impl TermFilter {
                 keys.push(Self::key(o));
             }
         }
-        keys.sort_unstable();
-        keys.dedup();
-        let bits = (keys.len() * Self::BITS_PER_TERM)
-            .next_power_of_two()
-            .max(64);
-        let mask = bits as u64 - 1;
-        let mut words = vec![0u64; bits / 64].into_boxed_slice();
-        for key in keys {
-            for bit in Self::bits(key, mask) {
-                words[(bit / 64) as usize] |= 1 << (bit % 64);
-            }
-        }
-        Self { words, mask }
+        Self(KeyFilter::of(keys))
     }
 
     fn key(term: &Sid) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = rustc_hash::FxHasher::default();
         term.hash(&mut hasher);
-        // The probes read the low bits and step by the high ones.
         let mut key = hasher.finish();
         key ^= key >> 33;
         key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
         key ^ (key >> 33)
-    }
-
-    fn bits(key: u64, mask: u64) -> impl Iterator<Item = u64> {
-        let step = (key >> 32) | 1;
-        (0..Self::PROBES).map(move |i| key.wrapping_add(i.wrapping_mul(step)) & mask)
     }
 
     /// False only when no flake has `term` as its subject, predicate or
@@ -316,8 +292,7 @@ impl TermFilter {
 
     /// [`Self::may_hold`], for a term asked of many segments.
     fn may_hold_key(&self, key: u64) -> bool {
-        Self::bits(key, self.mask)
-            .all(|bit| self.words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
+        self.0.may_hold(key)
     }
 }
 
