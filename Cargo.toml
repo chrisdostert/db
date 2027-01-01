@@ -152,7 +152,8 @@ chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 rand = "0.8"
 
 # System info for memory detection (cache sizing)
-sysinfo = "0.32"
+# What memory and processes there are, and no more: its network part builds for no iPhone.
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 
 # Fast hash map with raw_entry API for efficient lookups
 hashbrown = "0.16"
