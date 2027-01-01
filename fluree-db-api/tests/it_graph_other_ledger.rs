@@ -312,3 +312,47 @@ async fn another_ledgers_graph_is_read_the_way_that_ledger_reads_it() {
         }
     }
 }
+
+/// Of another ledger's graph, what a list of names leads to is looked up by
+/// them, an OPTIONAL in the block or none: it reads as much of four hundred
+/// cities as of forty.
+#[tokio::test]
+async fn a_list_is_looked_up_in_another_ledgers_graph_beside_an_optional() {
+    const LISTED: &str = "VALUES ?s { w:city1 w:city4 w:city7 o:mine }";
+    const BLOCKS: &[&str] = &[
+        "?s a ?c OPTIONAL { ?s ?p ?o FILTER(?p != rdf:type) }",
+        "?s a ?c FILTER(isIRI(?s)) OPTIONAL { ?s w:in ?l OPTIONAL { ?l w:name ?n } }",
+    ];
+    let mut read = vec![vec![]; BLOCKS.len()];
+    for cities in [40, 400] {
+        let fluree = FlureeBuilder::memory().build_memory();
+        let (own, world) = ("other/own:main", "other/world:main");
+        genesis_ledger(&fluree, own).await;
+        genesis_ledger(&fluree, world).await;
+        insert(&fluree, own, "o:mine o:name \"Mine\" .").await;
+        insert(&fluree, world, "w:land1 w:name \"Land 1\" .").await;
+        insert(&fluree, world, &(0..cities).map(city).collect::<String>()).await;
+        build_and_publish_index(&fluree, own).await;
+        build_and_publish_index(&fluree, world).await;
+        let both = dataset(&fluree, own, Some(world)).await;
+        for (i, block) in BLOCKS.iter().enumerate() {
+            let graph = format!("GRAPH <{world}> {{ {block} }}");
+            let within = format!("GRAPH <{world}> {{ {LISTED} {block} }}");
+            let expected = rows(&fluree, &both, &within).await;
+            assert!(!expected.is_empty(), "{block} tells nothing");
+            for listed in [format!("{LISTED} {graph}"), format!("{graph} {LISTED}")] {
+                assert_eq!(rows(&fluree, &both, &listed).await, expected, "{listed}");
+                let q = format!("{PREFIXES} SELECT * WHERE {{ {listed} }}");
+                let tracked = both.query(&fluree).sparql(&q).execute_tracked().await;
+                read[i].push(tracked.expect("tracked").fuel.expect("fuel"));
+            }
+        }
+    }
+    for (block, fuel) in BLOCKS.iter().zip(read) {
+        // Written before the block and after it, of forty and of four hundred.
+        assert!(
+            fuel[2] < fuel[0] * 1.5 && fuel[3] < fuel[1] * 1.5,
+            "{block}: {fuel:?}"
+        );
+    }
+}

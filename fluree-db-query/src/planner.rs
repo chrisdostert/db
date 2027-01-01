@@ -1511,34 +1511,50 @@ fn ordering_stats<'a>(patterns: &[Pattern], stats: Option<&'a StatsView>) -> Opt
 ///
 /// A `GRAPH` block runs correlated with the rows before it, so it commutes
 /// with them only when it binds every variable it reads on every row: a BIND
-/// or FILTER reading an outer variable, an OPTIONAL, MINUS or sub-SELECT
-/// inside the block, or a path that can match at zero length, answers by what
-/// is bound when it runs. So a block qualifies only as triples, with FILTERs
-/// over the variables those triples bind. Beside it, only what commutes with
+/// or FILTER reading an outer variable, a MINUS or sub-SELECT inside the
+/// block, or a path that can match at zero length, answers by what is bound
+/// when it runs. So a block qualifies only as triples, with FILTERs over the
+/// variables those triples bind and OPTIONALs that share no other variable
+/// with the rest of the group ([`optional_commutes`]). Beside it, only what commutes with
 /// it by itself (triples, VALUES without UNDEF) or is placed by the written
 /// order or by variable readiness whatever the estimates are (FILTER, BIND,
 /// OPTIONAL, MINUS, EXISTS) qualifies.
 fn order_is_free(patterns: &[Pattern]) -> bool {
-    patterns.iter().all(|pattern| match pattern {
-        Pattern::Triple(_)
-        | Pattern::Filter(_)
-        | Pattern::Bind { .. }
-        | Pattern::Optional(_)
-        | Pattern::Minus(_)
-        | Pattern::Exists(_)
-        | Pattern::NotExists(_) => true,
-        Pattern::Values { vars, rows } => {
-            let bound: HashSet<VarId> =
-                crate::ir::pattern::values_bound_in_every_row(vars, rows).collect();
-            vars.iter().all(|v| bound.contains(v))
-        }
-        Pattern::Graph { patterns, .. } => graph_block_commutes(patterns),
-        _ => false,
-    })
+    patterns
+        .iter()
+        .enumerate()
+        .all(|(i, pattern)| match pattern {
+            Pattern::Triple(_)
+            | Pattern::Filter(_)
+            | Pattern::Bind { .. }
+            | Pattern::Optional(_)
+            | Pattern::Minus(_)
+            | Pattern::Exists(_)
+            | Pattern::NotExists(_) => true,
+            Pattern::Values { vars, rows } => {
+                let bound: HashSet<VarId> =
+                    crate::ir::pattern::values_bound_in_every_row(vars, rows).collect();
+                vars.iter().all(|v| bound.contains(v))
+            }
+            Pattern::Graph {
+                patterns: inner, ..
+            } => {
+                // A FILTER binds nothing, whatever it reads.
+                let beside: HashSet<VarId> = patterns
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, p)| *j != i && !matches!(p, Pattern::Filter(_)))
+                    .flat_map(|(_, p)| p.referenced_vars())
+                    .collect();
+                graph_block_commutes(inner, &beside)
+            }
+            _ => false,
+        })
 }
 
-/// [`order_is_free`] for a `GRAPH` block's own patterns.
-fn graph_block_commutes(patterns: &[Pattern]) -> bool {
+/// [`order_is_free`] for a `GRAPH` block's own patterns, `beside` the
+/// variables of the patterns it is grouped with.
+fn graph_block_commutes(patterns: &[Pattern], beside: &HashSet<VarId>) -> bool {
     let bound: HashSet<VarId> = patterns
         .iter()
         .filter(|p| matches!(p, Pattern::Triple(_)))
@@ -1551,6 +1567,29 @@ fn graph_block_commutes(patterns: &[Pattern]) -> bool {
             expr.for_each_embedded_patterns(&mut |_| embeds_patterns = true);
             !embeds_patterns && expr.referenced_vars().iter().all(|v| bound.contains(v))
         }
+        Pattern::Optional(inner) => optional_commutes(inner, &bound, beside),
+        _ => false,
+    })
+}
+
+/// Whether an OPTIONAL of a `GRAPH` block extends the block's rows alike
+/// whenever the block runs: each variable it names is one the block's triples
+/// bind on every row, or one nothing `beside` the block names, so that no
+/// order binds it first. Of triples and FILTERs, and OPTIONALs of the same.
+fn optional_commutes(
+    patterns: &[Pattern],
+    bound: &HashSet<VarId>,
+    beside: &HashSet<VarId>,
+) -> bool {
+    let own = |v: &VarId| bound.contains(v) || !beside.contains(v);
+    patterns.iter().all(|pattern| match pattern {
+        Pattern::Triple(tp) => tp.referenced_vars().iter().all(own),
+        Pattern::Filter(expr) => {
+            let mut embeds_patterns = false;
+            expr.for_each_embedded_patterns(&mut |_| embeds_patterns = true);
+            !embeds_patterns && expr.referenced_vars().iter().all(own)
+        }
+        Pattern::Optional(inner) => optional_commutes(inner, bound, beside),
         _ => false,
     })
 }
@@ -1686,8 +1725,10 @@ pub(crate) fn estimate_branch_cardinality_from(
                         has_sized_source = true;
                     }
                 }
-                for v in other.produced_vars() {
-                    bound_vars.insert(v);
+                // An OPTIONAL extends the rows the triples find: it gives them
+                // no subject to look up.
+                if !matches!(other, Pattern::Optional(_)) {
+                    bound_vars.extend(other.produced_vars());
                 }
             }
         }
@@ -2254,7 +2295,9 @@ pub fn joins_in_place(patterns: &[Pattern]) -> bool {
 /// Variables a **left join** inside `pattern` can introduce — bound in some of
 /// its solutions and left UNBOUND in others because an `OPTIONAL` produced them.
 /// Recurses through every container that shares the enclosing solution pipeline,
-/// so an OPTIONAL nested in a preceding `GRAPH`/`SERVICE`/`UNION` counts too.
+/// so an OPTIONAL nested in a preceding `GRAPH`/`SERVICE`/`UNION` counts too,
+/// but for what that container binds in every solution ahead of it: there it
+/// only restricts, as beside it in one group.
 ///
 /// A `UNION` that merely binds a variable on one branch is deliberately NOT
 /// included. `Join` is commutative, so a VALUES hoisted past a UNION still meets
@@ -2266,6 +2309,15 @@ pub fn joins_in_place(patterns: &[Pattern]) -> bool {
 /// unconditionally: the same conditional-output shape reached through the
 /// subquery's outward schema.
 fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
+    let mut within = |patterns: &[Pattern]| {
+        let mut ahead: HashSet<VarId> = HashSet::new();
+        for p in patterns {
+            let mut introduced = HashSet::new();
+            left_join_introduced_vars(p, &mut introduced);
+            out.extend(introduced.difference(&ahead));
+            ahead.extend(must_bind_vars(p, BindTargets::Bound));
+        }
+    };
     match pattern {
         Pattern::Optional(inner) => {
             // `produced_vars` recurses, so nested containers inside the OPTIONAL
@@ -2273,28 +2325,22 @@ fn left_join_introduced_vars(pattern: &Pattern, out: &mut HashSet<VarId>) {
             out.extend(inner.iter().flat_map(super::ir::Pattern::produced_vars));
         }
         Pattern::Union(branches) => {
-            for p in branches.iter().flatten() {
-                left_join_introduced_vars(p, out);
+            for branch in branches {
+                within(branch);
             }
         }
         Pattern::Graph { patterns, .. } | Pattern::DefaultGraphSource { patterns } => {
-            for p in patterns {
-                left_join_introduced_vars(p, out);
-            }
+            within(patterns);
         }
         Pattern::Service(sp) => {
-            for p in &sp.patterns {
-                left_join_introduced_vars(p, out);
-            }
+            within(&sp.patterns);
         }
         Pattern::Subquery(sq) => {
             let body = must_bind_vars(pattern, BindTargets::Bound);
             out.extend(sq.select.iter().copied().filter(|v| !body.contains(v)));
         }
         Pattern::EdgeAnnotation { body, .. } => {
-            for p in body {
-                left_join_introduced_vars(p, out);
-            }
+            within(body);
         }
         // These bind nothing in the enclosing pipeline, whatever they hold.
         Pattern::Filter(_) | Pattern::Minus(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {}
@@ -6222,11 +6268,52 @@ mod tests {
                 "{what}: the outer triple binds what the block reads"
             );
         }
+        // An OPTIONAL that shares only what the block's triples bind extends
+        // its rows alike whenever it runs.
+        assert!(matches!(
+            order(vec![rank(), optional(o, "label", x)])[0],
+            Pattern::Graph { .. }
+        ));
         // Reading only what its own triples bind, a FILTER changes nothing.
         assert!(matches!(
             order(vec![rank(), not_equal(VarId(4))])[0],
             Pattern::Graph { .. }
         ));
+    }
+
+    /// An OPTIONAL over what a block's triples find leaves the block as many
+    /// rows as they are, so a list they share a subject with seeds it.
+    #[test]
+    fn a_list_seeds_a_graph_block_of_an_optional() {
+        let (s, name, o) = (VarId(0), VarId(1), VarId(2));
+        let world = stats_with(&[("name", 20_000, 20_000), ("in", 20_000, 20_000)]);
+        let dataset = spanning(
+            stats_with(&[("name", 1, 1)]),
+            vec![(LABELS, world.clone())],
+            Some(world),
+        );
+        let block = vec![triple(s, "name", name), optional(s, "in", o)];
+        assert_eq!(
+            estimate_branch_cardinality(
+                &block,
+                dataset.graph_scopes.as_ref().unwrap().any_named.as_deref()
+            ),
+            20_000.0
+        );
+        let list = Pattern::Values {
+            vars: vec![s],
+            rows: (0..40)
+                .map(|i| vec![Binding::sid(Sid::new(100, format!("s{i}")))])
+                .collect(),
+        };
+        let graph = Pattern::Graph {
+            name: GraphName::Iri(Arc::from(LABELS)),
+            patterns: block,
+        };
+        for group in [[list.clone(), graph.clone()], [graph, list]] {
+            let ordered = reorder_patterns(&group, Some(&dataset), &HashSet::new());
+            assert!(matches!(ordered[0], Pattern::Values { .. }), "{ordered:?}");
+        }
     }
 
     /// The named graphs' statistics say "empty" of a predicate none of them
