@@ -283,6 +283,20 @@ impl SequentialStager {
         links.map(|f| &f.s).collect()
     }
 
+    /// Of [`Self::reifiers`], those the same operation asserts nothing of by a
+    /// predicate `says` takes.
+    pub(crate) fn reifiers_unsaid(&self, mut says: impl FnMut(&Sid) -> bool) -> FxHashSet<&Sid> {
+        let mut unsaid = self.reifiers();
+        if let (false, Some(last)) = (unsaid.is_empty(), &self.deferred) {
+            for flake in last.flakes.iter().filter(|f| f.op && f.g.is_none()) {
+                if unsaid.contains(&flake.s) && says(&flake.p) {
+                    unsaid.remove(&flake.s);
+                }
+            }
+        }
+        unsaid
+    }
+
     /// The default graph's facts the last operation of
     /// [`Self::stage_deferred`] changed that no reifier it asserted, and
     /// `counts` takes, names: see [`crate::Transaction::unreified`].

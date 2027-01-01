@@ -436,13 +436,17 @@ impl Transaction {
     }
 
     /// The reifiers the last operation linked triples of the default graph to
-    /// (`rdf:reifies`): what a caller looks at to say which count
-    /// ([`Self::unreified`]). It counts as reading the transaction.
-    pub async fn reifiers(&mut self) -> Result<Vec<Arc<str>>> {
+    /// (`rdf:reifies`) and asserted nothing of by a predicate `says` takes:
+    /// what a caller has still to look up to say which count
+    /// ([`Self::unreified`]), where what the operation says of one answers it.
+    /// It counts as reading the transaction, but builds no view of it.
+    pub async fn reifiers_unsaid(&mut self, says: impl Fn(&str) -> bool) -> Result<Vec<Arc<str>>> {
         self.read.store(true, Ordering::Relaxed);
         self.settle().await?;
-        let compactor = IriCompactor::from_namespaces(self.stager.namespaces());
-        let named = self.stager.reifiers().into_iter().map(|sid| {
+        let namespaces = self.stager.namespaces();
+        let says = counted(&namespaces, says);
+        let compactor = IriCompactor::from_namespaces(Arc::clone(&namespaces));
+        let named = self.stager.reifiers_unsaid(says).into_iter().map(|sid| {
             compactor
                 .decode_sid_shared(sid)
                 .map_err(|e| ApiError::internal(format!("Failed to resolve a reifier's IRI: {e}")))
@@ -688,7 +692,7 @@ async fn stage_one(
     }
 }
 
-/// `counts`, asked of a reifier's IRI, as it is asked of its id.
+/// `counts`, asked of an IRI, as it is asked of its id.
 fn counted(
     namespaces: &Arc<NamespaceTable>,
     counts: impl Fn(&str) -> bool,

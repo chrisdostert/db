@@ -869,11 +869,17 @@ async fn reify_links_what_an_operation_left_unlinked() {
     ))
     .await
     .unwrap();
-    let mut reifiers = txn.reifiers().await.unwrap();
-    reifiers.sort();
+    let mut unsaid = txn.reifiers_unsaid(|_| false).await.unwrap();
+    unsaid.sort();
     assert_eq!(
-        reifiers.iter().map(|r| &**r).collect::<Vec<_>>(),
+        unsaid.iter().map(|r| &**r).collect::<Vec<_>>(),
         ["http://example.org/me", "http://example.org/note"]
+    );
+    let unsaid = txn.reifiers_unsaid(|p| p.ends_with("/when")).await.unwrap();
+    assert_eq!(
+        unsaid.iter().map(|r| &**r).collect::<Vec<_>>(),
+        ["http://example.org/note"],
+        "the operation says so of the other"
     );
     let mut left: Vec<_> = (txn.unreified(counts).await.unwrap().into_iter())
         .map(|c| (c.p.rsplit('/').next().unwrap().to_string(), c.asserted))
