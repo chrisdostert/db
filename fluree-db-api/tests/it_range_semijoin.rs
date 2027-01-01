@@ -483,14 +483,14 @@ fn semijoin_outcomes(store: &span_capture::SpanStore, before: usize) -> Vec<Stri
         .collect()
 }
 
-/// How each assembly of a predicate's novelty ops since `before` went: the
-/// segments whose kept ops it reused, and the ops it merged into them.
-fn assemblies(store: &span_capture::SpanStore, before: usize) -> Vec<(usize, usize)> {
+/// How each assembly of a predicate's novelty ops since `before` went: whether
+/// it began from kept ops, and how many it merged into them.
+fn assemblies(store: &span_capture::SpanStore, before: usize) -> Vec<(bool, usize)> {
     store.find_events("overlay ops: assembled from segments")[before..]
         .iter()
         .map(|e| {
-            let field = |name: &str| e.fields[name].parse().expect("a count");
-            (field("reused"), field("merged"))
+            let reused = e.fields["reused"] == "true";
+            (reused, e.fields["merged"].parse().expect("a count"))
         })
         .collect()
 }
@@ -841,7 +841,7 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
     assert!(
         assemblies_after_update
             .iter()
-            .any(|&(reused, merged)| reused > 0 && merged > 0),
+            .any(|&(reused, merged)| reused && merged > 0),
         "a commit's ops are merged into the kept ones: {assemblies_after_update:?}"
     );
     let outcomes = semijoin_outcomes(&events, before);
@@ -877,7 +877,7 @@ async fn correlated_range_probes_fold_into_a_semijoin_with_exact_rows() {
     assert!(
         assemblies_after_insert
             .iter()
-            .any(|&(reused, merged)| reused > 0 && merged == 0),
+            .any(|&(reused, merged)| reused && merged == 0),
         "a commit that wrote none of a predicate leaves its ops: {assemblies_after_insert:?}"
     );
     let outcomes = semijoin_outcomes(&events, before);

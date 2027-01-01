@@ -2592,11 +2592,11 @@ fn walk_predicate_overlay_ops(
 /// for the store instance. A predicate the store has no id for is left out:
 /// its id depends on the runtime dictionaries the context carries.
 ///
-/// The assembled ops are kept too, with the segments they cover. A commit
-/// appends segments, so the next read merges in the ops of those alone, and
-/// returns the kept ops as they are when the commit wrote none of the
-/// predicate. Compaction replaces segments, and the read after one assembles
-/// from every segment again.
+/// The assembled ops are kept too, with the commit they go up to
+/// ([`overlay_through`](fluree_db_core::OverlayProvider::overlay_through)).
+/// The next read merges in those of the commits since alone, whatever
+/// segments have merged, and returns the kept ops as they are when those
+/// wrote none of the predicate.
 fn predicate_ops_by_segment(
     ctx: &ExecutionContext<'_>,
     store: &Arc<BinaryIndexStore>,
@@ -2649,55 +2649,56 @@ fn predicate_ops_by_segment(
     let (first, rhs) = predicate_walk_bounds(pred_sid);
 
     // The predicate's ops of one segment, unsorted, and what has none.
-    let translate =
-        |seg_idx: usize,
-         segment: &fluree_db_core::OverlaySegmentMeta,
-         dictionary: &Arc<fluree_db_core::dict_novelty::DictNovelty>| {
-            let mut segment_ops = Vec::new();
-            let mut untranslated = Vec::new();
-            let mut unreadable = false;
-            let mut ephemeral_preds = std::collections::HashMap::new();
-            let mut next_ephemeral = store.predicate_count();
-            overlay.for_each_overlay_segment_range_flake(
-                g_id,
-                segment.seg_id,
-                seg_idx,
-                index,
-                &first,
-                &rhs,
-                &mut |flake| {
-                    if unreadable || flake.p != *pred_sid {
-                        return;
+    let translate = |seg_idx: usize,
+                     segment: &fluree_db_core::OverlaySegmentMeta,
+                     dictionary: &Arc<fluree_db_core::dict_novelty::DictNovelty>,
+                     since: i64| {
+        let mut segment_ops = Vec::new();
+        let mut untranslated = Vec::new();
+        let mut unreadable = false;
+        let mut ephemeral_preds = std::collections::HashMap::new();
+        let mut next_ephemeral = store.predicate_count();
+        overlay.for_each_overlay_segment_range_flake(
+            g_id,
+            segment.seg_id,
+            seg_idx,
+            index,
+            &first,
+            &rhs,
+            &mut |flake| {
+                if unreadable || flake.p != *pred_sid || flake.t <= since {
+                    return;
+                }
+                match crate::binary_scan::translate_one_flake_v3_pub(
+                    flake,
+                    store,
+                    Some(dictionary),
+                    ctx.runtime_small_dicts,
+                    &mut ephemeral_preds,
+                    &mut next_ephemeral,
+                    g_id,
+                ) {
+                    Ok(op) => segment_ops.push(op),
+                    // A value the encoding can't hold stays that way
+                    // for the store, so the segment keeps the flake.
+                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                        untranslated.push(flake.clone());
                     }
-                    match crate::binary_scan::translate_one_flake_v3_pub(
-                        flake,
-                        store,
-                        Some(dictionary),
-                        ctx.runtime_small_dicts,
-                        &mut ephemeral_preds,
-                        &mut next_ephemeral,
-                        g_id,
-                    ) {
-                        Ok(op) => segment_ops.push(op),
-                        // A value the encoding can't hold stays that way
-                        // for the store, so the segment keeps the flake.
-                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                            untranslated.push(flake.clone());
-                        }
-                        // Any other failure may be this context's
-                        // dictionaries.
-                        Err(_) => unreadable = true,
-                    }
-                },
-            );
-            (!unreadable).then_some((segment_ops, untranslated))
-        };
+                    // Any other failure may be this context's
+                    // dictionaries.
+                    Err(_) => unreadable = true,
+                }
+            },
+        );
+        (!unreadable).then_some((segment_ops, untranslated))
+    };
 
     // What the view stages goes over what is committed.
     let over = |base: TranslatedOverlay| -> Option<TranslatedOverlay> {
         let (mut fresh, mut raw) = (Vec::new(), Vec::new());
         for (at, segment) in staged.iter().enumerate() {
-            let (ops, untranslated) = translate(segments.len() + at, segment, dict_novelty)?;
+            let (ops, untranslated) =
+                translate(segments.len() + at, segment, dict_novelty, i64::MIN)?;
             fresh.extend(ops.into_iter().filter(|op| op.t <= ctx.to_t));
             raw.extend(untranslated.into_iter().filter(|flake| flake.t <= ctx.to_t));
         }
@@ -2715,7 +2716,8 @@ fn predicate_ops_by_segment(
     // Ops assembled for a read of every segment hold at any `to_t` that
     // covers them all.
     let whole = segments.iter().all(|segment| segment.max_t <= ctx.to_t);
-    let ids: Vec<u64> = segments.iter().map(|segment| segment.seg_id).collect();
+    let last = segments.iter().map(|segment| segment.max_t).max();
+    let through = last.and_then(|t| Some((t, overlay.overlay_through(g_id, t)?)));
     let assembled_key = LeafletCache::segment_predicate_ops_key(
         store.store_id(),
         ASSEMBLED | u64::from(g_id),
@@ -2726,11 +2728,14 @@ fn predicate_ops_by_segment(
         .then(|| cache.get_segment_ops(assembled_key))
         .flatten()
         .filter(|kept| {
-            ids.starts_with(&kept.segments)
+            kept.through
+                .is_some_and(|(t, stamp)| overlay.overlay_through(g_id, t) == Some(stamp))
                 && kept.dictionary.iter().zip(dictionary).all(|(&k, d)| k <= d)
         });
-    let covered = base.as_ref().map_or(0, |base| base.segments.len());
-    if let Some(base) = base.as_ref().filter(|_| covered == ids.len()) {
+    // Up to which commit that is.
+    let since = base.as_ref().and_then(|base| Some(base.through?.0));
+    let since = since.unwrap_or(i64::MIN);
+    if let Some(base) = base.as_ref().filter(|_| last == Some(since)) {
         return over(TranslatedOverlay {
             ops: Arc::clone(&base.ops),
             untranslated: Arc::clone(&base.untranslated),
@@ -2755,7 +2760,7 @@ fn predicate_ops_by_segment(
             untranslated: Arc::clone(&twin.untranslated),
             ephemeral_preds: Default::default(),
             dictionary: twin.dictionary,
-            segments: Arc::from([]),
+            through: None,
         });
         cache.insert_segment_ops(key, Arc::clone(&kept));
         reordered.set(reordered.get() + 1);
@@ -2764,8 +2769,8 @@ fn predicate_ops_by_segment(
 
     let mut runs: Vec<Arc<CachedOverlaySegment>> = Vec::new();
     let mut translated = 0usize;
-    for (seg_idx, segment) in segments.iter().enumerate().skip(covered) {
-        if segment.min_t > ctx.to_t {
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        if segment.min_t > ctx.to_t || segment.max_t <= since {
             continue;
         }
         let key = LeafletCache::segment_predicate_ops_key(
@@ -2784,7 +2789,8 @@ fn predicate_ops_by_segment(
             }
             Some(kept) => kept,
             None => {
-                let (mut segment_ops, untranslated) = translate(seg_idx, segment, committed)?;
+                let (mut segment_ops, untranslated) =
+                    translate(seg_idx, segment, committed, since)?;
                 if segment_ops.is_empty() && untranslated.is_empty() {
                     continue;
                 }
@@ -2795,23 +2801,29 @@ fn predicate_ops_by_segment(
                     untranslated: untranslated.into(),
                     ephemeral_preds: Default::default(),
                     dictionary,
-                    segments: Arc::from([]),
+                    through: None,
                 });
-                cache.insert_segment_ops(key, Arc::clone(&kept));
+                // All the segment holds of it, not what is new alone.
+                if segment.min_t > since {
+                    cache.insert_segment_ops(key, Arc::clone(&kept));
+                }
                 kept
             }
         };
         runs.push(kept);
     }
-    let added: usize = runs.iter().map(|kept| kept.ops.len()).sum();
+    let new = |t: i64| t > since && t <= ctx.to_t;
+    let added = runs.iter().flat_map(|run| run.ops.iter());
+    let added = added.filter(|op| new(op.t)).count();
     let ops: SharedOverlayOps = match &base {
         // The segments since wrote none of the predicate.
         Some(base) if added == 0 => Arc::clone(&base.ops),
         _ => {
             let mut fresh = Vec::with_capacity(added);
             for run in &runs {
-                // A segment past `to_t` in part is read up to it.
-                fresh.extend(run.ops.iter().filter(|op| op.t <= ctx.to_t).copied());
+                // A segment past `to_t` in part is read up to it, and one
+                // merged with what was read before, after that.
+                fresh.extend(run.ops.iter().filter(|op| new(op.t)).copied());
             }
             // Each segment's ops are a sorted run.
             sort_overlay_ops_stable(&mut fresh, order);
@@ -2824,27 +2836,30 @@ fn predicate_ops_by_segment(
     };
     // Kept as novelty holds them, every op: what resolves them is their
     // identity, which has no key.
-    let raw = || runs.iter().flat_map(|run| run.untranslated.iter());
+    let raw = || {
+        let raw = runs.iter().flat_map(|run| run.untranslated.iter());
+        raw.filter(|flake| new(flake.t))
+    };
     let untranslated: Arc<[fluree_db_core::Flake]> = match &base {
         Some(base) if raw().next().is_none() => Arc::clone(&base.untranslated),
         _ => base
             .iter()
             .flat_map(|base| base.untranslated.iter())
-            .chain(raw().filter(|flake| flake.t <= ctx.to_t))
+            .chain(raw())
             .cloned()
             .collect(),
     };
     tracing::debug!(
         ?order,
         segments = segments.len(),
-        reused = covered,
+        reused = base.is_some(),
         translated,
         reordered = reordered.get(),
         merged = added,
         ops = ops.len(),
         "overlay ops: assembled from segments"
     );
-    if whole {
+    if let Some(through) = through.filter(|_| whole) {
         cache.insert_segment_ops(
             assembled_key,
             Arc::new(CachedOverlaySegment {
@@ -2852,7 +2867,7 @@ fn predicate_ops_by_segment(
                 untranslated: Arc::clone(&untranslated),
                 ephemeral_preds: Default::default(),
                 dictionary,
-                segments: ids.into(),
+                through: Some(through),
             }),
         );
     }

@@ -273,6 +273,10 @@ impl<O: OverlayProvider + ?Sized> OverlayProvider for SizedOverlayRef<'_, O> {
         self.0.overlay_segments(g_id)
     }
 
+    fn overlay_through(&self, g_id: GraphId, to_t: i64) -> Option<u64> {
+        self.0.overlay_through(g_id, to_t)
+    }
+
     fn for_each_overlay_segment_flake(
         &self,
         g_id: GraphId,

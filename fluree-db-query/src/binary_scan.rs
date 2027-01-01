@@ -4418,7 +4418,7 @@ fn translate_segment_cached(
             untranslated: untranslated.into(),
             ephemeral_preds: Arc::clone(&by_subject.ephemeral_preds),
             dictionary: by_subject.dictionary,
-            segments: Arc::from([]),
+            through: None,
         }))
     })
 }
@@ -4480,7 +4480,7 @@ fn translate_segment(
         untranslated: untranslated.into(),
         ephemeral_preds: Arc::new(ephemeral_preds),
         dictionary: dictionary_of(dict_novelty),
-        segments: Arc::from([]),
+        through: None,
     }))
 }
 

@@ -250,10 +250,14 @@ pub const DEFAULT_TIER_WIDTH: usize = 16;
 /// not part of the observable novelty contract.
 static NEXT_SEG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The subjects and reference objects of a segment's flakes, as a Bloom
-/// filter. A read of one subject's flakes, or of the flakes that point at one
-/// subject, finds none in most segments; the filter says so without the two
-/// binary searches of the segment that would.
+fn next_seg_id() -> u64 {
+    NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The subjects, predicates and reference objects of a segment's flakes, as a
+/// Bloom filter. A read of one subject's flakes, of one predicate's, or of
+/// the flakes that point at one subject, finds none in most segments; the
+/// filter says so without the two binary searches of the segment that would.
 struct TermFilter {
     words: Box<[u64]>,
     /// Bit count less one; the bit count is a power of two.
@@ -268,6 +272,7 @@ impl TermFilter {
         let mut keys: Vec<u64> = Vec::with_capacity(flakes.len());
         for flake in flakes {
             keys.push(Self::key(&flake.s));
+            keys.push(Self::key(&flake.p));
             if let fluree_db_core::FlakeValue::Ref(o) = &flake.o {
                 keys.push(Self::key(o));
             }
@@ -303,7 +308,8 @@ impl TermFilter {
         (0..Self::PROBES).map(move |i| key.wrapping_add(i.wrapping_mul(step)) & mask)
     }
 
-    /// False only when no flake has `term` as its subject or reference object.
+    /// False only when no flake has `term` as its subject, predicate or
+    /// reference object.
     fn may_hold(&self, term: &Sid) -> bool {
         self.may_hold_key(Self::key(term))
     }
@@ -315,21 +321,21 @@ impl TermFilter {
     }
 }
 
-/// The one term every flake in `(first, rhs]` of `index` shares as its
-/// subject or its reference object, when the bounds pin one: a subject in
-/// SPOT order, a reference object in OPST order or under one predicate in
-/// POST order.
+/// A term every flake in `(first, rhs]` of `index` shares, when the bounds
+/// pin one: the subject in SPOT order, the predicate in PSOT, the reference
+/// object in OPST, and in POST that under one predicate, or the predicate.
 fn bracketed_term<'a>(index: IndexType, first: &'a Flake, rhs: &Flake) -> Option<&'a Sid> {
     use fluree_db_core::FlakeValue::Ref;
     match index {
         IndexType::Spot => (first.s == rhs.s).then_some(&first.s),
-        IndexType::Post | IndexType::Opst => match (&first.o, &rhs.o) {
-            (Ref(lo), Ref(hi)) if lo == hi && (index == IndexType::Opst || first.p == rhs.p) => {
-                Some(lo)
+        IndexType::Opst | IndexType::Post | IndexType::Psot => {
+            let of_one = first.p == rhs.p;
+            match (&first.o, &rhs.o) {
+                (Ref(lo), Ref(hi)) if lo == hi && index == IndexType::Opst => Some(lo),
+                (Ref(lo), Ref(hi)) if lo == hi && index == IndexType::Post && of_one => Some(lo),
+                _ => (of_one && index != IndexType::Opst).then_some(&first.p),
             }
-            _ => None,
-        },
-        IndexType::Psot => None,
+        }
     }
 }
 
@@ -456,7 +462,7 @@ impl Segment {
         }
 
         Segment {
-            seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            seg_id: next_seg_id(),
             planner_sums: Default::default(),
             terms: TermFilter::of(&flakes),
             flakes,
@@ -536,7 +542,7 @@ impl Segment {
             }
         }
         Segment {
-            seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            seg_id: next_seg_id(),
             planner_sums: Default::default(),
             terms: TermFilter::of(&flakes),
             flakes,
@@ -584,7 +590,7 @@ impl Segment {
             out
         };
         Some(Segment {
-            seg_id: NEXT_SEG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            seg_id: next_seg_id(),
             planner_sums: Default::default(),
             terms: TermFilter::of(&flakes),
             spot: filter(&self.spot),
@@ -857,6 +863,12 @@ pub struct Novelty {
     /// Per-graph append-only segment lists.
     graphs: GraphSlots,
 
+    /// Per graph, each commit it holds flakes of and the id of the segment
+    /// that came of it: its state up to there, whatever segments have merged
+    /// since (see [`OverlayProvider::overlay_through`]). Begun anew when
+    /// anything but a later commit changes what the graph holds.
+    history: HashMap<GraphId, Vec<(i64, u64)>>,
+
     /// Total live size in bytes (for backpressure)
     pub size: usize,
 
@@ -987,6 +999,7 @@ impl Novelty {
     pub fn new(t: i64) -> Self {
         Self {
             graphs: GraphSlots::default(),
+            history: HashMap::new(),
             size: 0,
             flake_count: 0,
             t,
@@ -1057,10 +1070,25 @@ impl Novelty {
     fn push_segment(&mut self, g_id: GraphId, seg: Segment) {
         self.size += seg.size;
         self.flake_count += seg.flakes.len();
+        let history = self.history.entry(g_id).or_default();
+        let later = history.last().is_none_or(|&(t, _)| t < seg.min_t);
+        history.push((seg.max_t, seg.seg_id));
         self.graphs
             .entry(g_id)
             .get_or_insert_with(Vec::new)
             .push(Arc::new(seg));
+        if !later {
+            self.begin_history(g_id);
+        }
+    }
+
+    /// Note that `g_id` holds something else than its commits so far gave it.
+    fn begin_history(&mut self, g_id: GraphId) {
+        let segs = self.graphs.get(g_id).and_then(Option::as_ref);
+        match segs.and_then(|segs| segs.iter().map(|s| s.max_t).max()) {
+            Some(max_t) => self.history.insert(g_id, vec![(max_t, next_seg_id())]),
+            None => self.history.remove(&g_id),
+        };
     }
 
     /// Ensure appending one more segment to `g_id` won't overflow the packed
@@ -1095,6 +1123,7 @@ impl Novelty {
             if let Some(segs) = self.graphs.get_mut(g_id) {
                 *segs = None;
             }
+            self.begin_history(g_id);
             return;
         }
         let mut segs: Vec<Arc<Segment>> = Vec::new();
@@ -1105,6 +1134,7 @@ impl Novelty {
         }
         segs.push(Arc::new(Segment::build(flakes, parallel)));
         *self.graphs.entry(g_id) = Some(segs);
+        self.begin_history(g_id);
     }
 
     /// Recompute `size` / `flake_count` from the current segments. Used by the
@@ -1684,6 +1714,9 @@ impl Novelty {
         self.recompute_totals();
 
         self.graphs.compact();
+        for g_id in std::mem::take(&mut self.history).into_keys() {
+            self.begin_history(g_id);
+        }
         self.epoch += 1;
         self.refresh_content_version();
     }
@@ -1718,6 +1751,7 @@ impl Novelty {
             if let Some(slot) = self.graphs.get_mut(g_id) {
                 dropped_any |= slot.take().is_some();
             }
+            self.begin_history(g_id);
         }
         if dropped_any {
             self.recompute_totals();
@@ -2083,6 +2117,12 @@ impl OverlayProvider for Novelty {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    fn overlay_through(&self, g_id: GraphId, to_t: i64) -> Option<u64> {
+        let history = self.history.get(&g_id)?;
+        let after = history.partition_point(|&(t, _)| t <= to_t);
+        Some(history[after.checked_sub(1)?].1)
     }
 
     fn for_each_overlay_segment_flake(
@@ -3542,6 +3582,51 @@ mod tests {
         assert_eq!((kept.flakes.len(), kept.flakes.capacity()), (70, 70));
         for order in [&kept.spot, &kept.psot, &kept.post, &kept.opst] {
             assert_eq!((order.len(), order.capacity()), (70, 70));
+        }
+    }
+
+    /// What was read up to a commit holds for every state later commits or
+    /// merges make of that one, and for no other.
+    #[test]
+    fn a_state_is_told_by_the_commits_it_grew_from() {
+        let rg = no_graphs();
+        let commit = |n: &mut Novelty, s: u16, t: i64| {
+            n.apply_commit(vec![make_flake(s, 1, 0, t, true)], t, &rg)
+                .unwrap();
+        };
+        let mut n = Novelty::new(0);
+        assert_eq!(n.overlay_through(0, 9), None);
+        for t in 1..=3 {
+            commit(&mut n, t as u16, t);
+        }
+        let at = [1, 2, 3].map(|t| n.overlay_through(0, t));
+        assert!(at.iter().all(Option::is_some) && at[0] != at[1] && at[1] != at[2]);
+        assert_eq!(n.overlay_through(0, 0), None);
+
+        // Another fourth commit makes another state of the same three.
+        let mut other = n.clone();
+        commit(&mut n, 4, 4);
+        commit(&mut other, 5, 4);
+        assert_ne!(n.overlay_through(0, 4), other.overlay_through(0, 4));
+        assert!(n.tier_compact(2) > 0);
+        for novelty in [&n, &other] {
+            assert_eq!([1, 2, 3].map(|t| novelty.overlay_through(0, t)), at);
+        }
+
+        // Trimmed, rebuilt or dropped, it holds something else.
+        let mut trimmed = n.clone();
+        trimmed.clear_up_to(1);
+        let mut rebuilt = n.clone();
+        let more = vec![(vec![make_flake(6, 1, 0, 5, true)], 5)];
+        rebuilt.bulk_apply_commits(more, &rg).unwrap();
+        n.drop_graphs(&[0]);
+        assert_eq!(n.overlay_through(0, 9), None);
+        for novelty in [&trimmed, &rebuilt] {
+            assert!(novelty.overlay_through(0, 9).is_some());
+            for t in 1..=9 {
+                let now = novelty.overlay_through(0, t);
+                assert!(now.is_none() || !at.contains(&now));
+            }
         }
     }
 

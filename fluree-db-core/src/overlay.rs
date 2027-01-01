@@ -239,6 +239,14 @@ pub trait OverlayProvider: Send + Sync {
         }]
     }
 
+    /// What `g_id` holds of the commits up to `to_t`, as a stamp it shares
+    /// with every state that only later commits tell apart from it: what was
+    /// read of it holds for those too, and only the commits since are left to
+    /// read, however segments have merged. None when that is not tracked.
+    fn overlay_through(&self, _g_id: GraphId, _to_t: i64) -> Option<u64> {
+        None
+    }
+
     /// Push the flakes of segment `seg_id` for `(g_id, index)` in comparator
     /// order, **without** a `to_t` filter (the query layer caches the whole
     /// segment's translation and applies `to_t` + the cursor key window after

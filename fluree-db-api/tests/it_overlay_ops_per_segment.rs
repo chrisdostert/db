@@ -145,10 +145,28 @@ async fn a_commit_translates_only_its_own_segment() {
         "an earlier commit's segment was translated again: {second:?}"
     );
 
+    // Nor are they once segments merge: what was read holds, and only the
+    // commit since is read.
+    let mut merged = false;
+    let mut changed = vec![(2, 200), (3, 300)];
+    let mut had = handle.snapshot().await.novelty.segment_count(0);
+    for item in 4..24 {
+        set_rank(&fluree, &handle, item, 1000).await;
+        changed.push((item, 1000));
+        let mark = store.find_events(ASSEMBLED).len();
+        assert_eq!(ranks(&fluree, &handle).await, expected(&changed));
+        for event in &store.find_events(ASSEMBLED)[mark..] {
+            let read: usize = event.fields["merged"].parse().expect("count");
+            assert!(read <= 2, "{read} ops read for a commit of 2: {event:?}");
+        }
+        let has = handle.snapshot().await.novelty.segment_count(0);
+        merged |= has < had;
+        had = has;
+    }
+    assert!(merged, "no segments merged");
+
     // A retraction of a novelty value across segments still resolves.
     set_rank(&fluree, &handle, 2, 201).await;
-    assert_eq!(
-        ranks(&fluree, &handle).await,
-        expected(&[(2, 201), (3, 300)])
-    );
+    changed[0].1 = 201;
+    assert_eq!(ranks(&fluree, &handle).await, expected(&changed));
 }

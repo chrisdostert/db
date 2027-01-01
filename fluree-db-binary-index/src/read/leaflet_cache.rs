@@ -193,9 +193,10 @@ pub struct CachedOverlaySegment {
     /// some commit writes it as a string), which a reader on an earlier
     /// dictionary cannot decode.
     pub dictionary: [usize; 3],
-    /// For ops assembled from several segments, their ids in overlay order;
-    /// empty for one segment's own.
-    pub segments: Arc<[u64]>,
+    /// For ops assembled of every commit up to one, that one and the
+    /// [`overlay_through`](fluree_db_core::OverlayProvider::overlay_through)
+    /// it; None for one segment's own.
+    pub through: Option<(i64, u64)>,
 }
 
 impl CachedOverlaySegment {
@@ -214,8 +215,7 @@ impl CachedOverlaySegment {
                 .keys()
                 .map(|s| s.name_str().len())
                 .sum::<usize>();
-        let segments = std::mem::size_of_val::<[u64]>(&self.segments);
-        std::mem::size_of::<Self>() + ARC_SLICE_OVERHEAD + ops + untranslated + eph + segments
+        std::mem::size_of::<Self>() + ARC_SLICE_OVERHEAD + ops + untranslated + eph
     }
 }
 
@@ -1634,20 +1634,24 @@ mod tests {
             untranslated: Arc::from([]),
             ephemeral_preds: Arc::default(),
             dictionary: [0; 3],
-            segments: vec![0u64; 6 * mib / 8].into(),
+            through: None,
         };
         cache.insert_segment_ops(1, Arc::new(segment.clone()));
         cache.run_pending_tasks();
         assert!(cache.get_segment_ops(1).is_some());
         // As is one heavier than all of its pool.
-        let segments = vec![0u64; 80 * mib / 8].into();
-        cache.insert_segment_ops(
-            2,
-            Arc::new(CachedOverlaySegment {
-                segments,
-                ..segment
-            }),
-        );
+        let op = OverlayOp {
+            s_id: 0,
+            p_id: 0,
+            o_type: 0,
+            o_key: 0,
+            o_i: 0,
+            t: 0,
+            op: true,
+            g_id: 0,
+        };
+        let ops = vec![op; 80 * mib / std::mem::size_of::<OverlayOp>()].into();
+        cache.insert_segment_ops(2, Arc::new(CachedOverlaySegment { ops, ..segment }));
         cache.run_pending_tasks();
         assert!(cache.get_segment_ops(2).is_some());
     }
