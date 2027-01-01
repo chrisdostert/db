@@ -115,7 +115,7 @@ async fn imported_reifiers_carry_a_decodable_triple_term_link() {
     assert!(
         preds
             .iter()
-            .any(|p| p.ends_with("#reifies") || p == "rdf:reifies"),
+            .any(|p| p.ends_with("reifies") || p == "rdf:reifies"),
         "the wildcard scan returns the link: {preds:?}"
     );
     assert!(
@@ -1575,6 +1575,10 @@ fn link_counts(ledger: &LedgerState) -> Option<Vec<(String, u64)>> {
     Some(links.iter().map(|l| (l.sid.1.clone(), l.count)).collect())
 }
 
+/// What the planner adds to an indexed count for links the index has yet to
+/// take in.
+const UNINDEXED: i64 = 100;
+
 /// The link scan's planner estimate, read from the explain plan.
 async fn link_scan_estimate(fluree: &fluree_db_api::Fluree, ledger: &LedgerState) -> i64 {
     let db = fluree_db_api::GraphDb::from_ledger_state(ledger);
@@ -1582,7 +1586,8 @@ async fn link_scan_estimate(fluree: &fluree_db_api::Fluree, ledger: &LedgerState
         .explain_sparql(
             &db,
             "PREFIX ex: <http://example.org/>\n\
-             SELECT ?src WHERE { << ?s ex:knows ?o >> ex:source ?src }",
+             PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
+             SELECT ?r WHERE { ?r rdf:reifies <<( ?s ex:knows ?o )>> }",
         )
         .await
         .expect("explain");
@@ -1593,7 +1598,7 @@ async fn link_scan_estimate(fluree: &fluree_db_api::Fluree, ledger: &LedgerState
         .find(|n| {
             n["pattern"]["property"]
                 .as_str()
-                .is_some_and(|p| p.ends_with("#reifies"))
+                .is_some_and(|p| p.ends_with("reifies"))
         })
         .unwrap_or_else(|| panic!("no link scan: {plan:#}"))["estimate"]["row-count"]
         .as_i64()
@@ -1616,7 +1621,7 @@ async fn link_counts_follow_every_build() {
                     ex:alice ex:knows ex:bob ~ ex:claim1 .\n";
     let (fluree, ledger) = import(&[("a.ttl", CLAIMS), ("b.ttl", restated)], alias).await;
     assert_eq!(link_counts(&ledger), expected(3));
-    assert_eq!(link_scan_estimate(&fluree, &ledger).await, 3);
+    assert_eq!(link_scan_estimate(&fluree, &ledger).await, 3 + UNINDEXED);
     fluree
         .reindex(alias, fluree_db_api::ReindexOptions::default())
         .await
@@ -1650,7 +1655,7 @@ async fn link_counts_follow_every_build() {
             let ledger = fluree.ledger(ledger_id).await.expect("reload");
             assert_eq!(ledger.index_t(), t);
             assert_eq!(link_counts(&ledger), expected(4));
-            assert_eq!(link_scan_estimate(&fluree, &ledger).await, 4);
+            assert_eq!(link_scan_estimate(&fluree, &ledger).await, 4 + UNINDEXED);
         })
         .await;
 }
@@ -3959,4 +3964,58 @@ async fn construct_templates_write_triple_terms_as_values() {
         .await
         .expect("JSON-LD construct");
     assert_eq!(lines(&result), nested);
+}
+
+/// What a known subject states that no reifier vouches for, asked in a branch
+/// of a `UNION`: the branch starts from the subject it is given, so only that
+/// subject's links are looked up, as when it is asked outside one, never every
+/// link of the ledger.
+#[tokio::test(flavor = "current_thread")]
+async fn a_union_branch_looks_up_only_its_subjects_links() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/triple-term-links:union-unvouched";
+    let claims: String = (0..3000)
+        .map(|i| format!("ex:s{i} ex:p{} ex:o{i} ~ ex:c{i} .\n", i % 3))
+        .collect();
+    fluree
+        .insert_turtle(
+            support::genesis_ledger(&fluree, ledger_id).await,
+            &format!(
+                "VERSION \"1.2\"\n@prefix ex: <http://example.org/> .\n{claims}\
+                 ex:alice ex:p0 ex:vouched ~ ex:claim ; ex:p1 ex:bare ; ex:p2 \"bare\" .\n"
+            ),
+        )
+        .await
+        .expect("insert");
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let ledger = fluree.ledger(ledger_id).await.expect("load");
+
+    let unvouched = "?s ?p ?o . FILTER NOT EXISTS { ?any rdf:reifies <<( ?s ?p ?o )>> }";
+    for group in [
+        unvouched.to_string(),
+        format!("{{ {unvouched} }} UNION {{ ?s ex:none ?o }}"),
+    ] {
+        let (store, _guard) = support::span_capture::init_test_tracing();
+        let got = run_link_query(
+            &fluree,
+            &ledger,
+            format!("SELECT ?p ?o WHERE {{ VALUES ?s {{ ex:alice }} {group} }} ORDER BY ?p"),
+        )
+        .await;
+        assert_eq!(
+            got,
+            strings(&[&["ex:p1", "ex:bare"], &["ex:p2", "bare"]]),
+            "{group}"
+        );
+        let builds = store.find_events("semijoin build");
+        assert!(!builds.is_empty(), "{group}: a semijoin answers it");
+        for build in builds {
+            assert_eq!(
+                build.fields.get("seeded").map(String::as_str),
+                Some("true"),
+                "{group}: {:?}",
+                build.fields
+            );
+        }
+    }
 }

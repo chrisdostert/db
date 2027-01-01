@@ -533,6 +533,14 @@ pub(crate) fn choose_exists_strategy(
     }
 }
 
+/// The rows a group begins with: how many, and the variables they bind. A
+/// group estimated without them is estimated as if it read the whole graph,
+/// where a branch of a `UNION` may look up a single subject.
+struct SeedRows {
+    rows: f64,
+    bound: HashSet<VarId>,
+}
+
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
@@ -542,11 +550,11 @@ pub(crate) fn choose_exists_strategy(
 /// rewrite — the latter relied on `ExistsOperator` unconditionally before this
 /// helper existed, which timed out on large outer streams.
 ///
-/// `outer_patterns` are the patterns the child evaluates, whose estimate
-/// against the inner body's lets the semijoin choose a seeded build.
+/// `outer` are the patterns the child evaluates and what they began with, whose
+/// estimate against the inner body's lets the semijoin choose a seeded build.
 fn build_exists_strategy(
     child: BoxedOperator,
-    outer_patterns: &[Pattern],
+    outer: (&[Pattern], &SeedRows),
     inner_patterns: &[Pattern],
     negated: bool,
     stats: Option<Arc<StatsView>>,
@@ -564,7 +572,12 @@ fn build_exists_strategy(
             );
             let estimates = stats.as_deref().map(|s| {
                 (
-                    crate::planner::estimate_branch_cardinality(outer_patterns, Some(s)),
+                    outer.1.rows
+                        * crate::planner::estimate_branch_cardinality_from(
+                            outer.0,
+                            &outer.1.bound,
+                            Some(s),
+                        ),
                     crate::planner::estimate_branch_cardinality(inner_patterns, Some(s)),
                 )
             });
@@ -2756,6 +2769,13 @@ pub fn build_where_operators_seeded_with_needed(
     let patterns: &[Pattern] = inlined_storage.as_deref().unwrap_or(patterns);
 
     let seed_vars = seed.as_deref().map(|op| seed_vars(op)).unwrap_or_default();
+    let seed_rows = SeedRows {
+        rows: seed
+            .as_deref()
+            .and_then(|op| op.estimated_rows())
+            .map_or(1.0, |n| n as f64),
+        bound: seed_vars.bound_in_every_row.clone(),
+    };
 
     // A reified-edge position nobody reads costs a dictionary lookup per row
     // and removes none; the link lowering relates every variable position.
@@ -3233,7 +3253,7 @@ pub fn build_where_operators_seeded_with_needed(
                             if !v_bound_in_outer && !v_appears_later && v_bound_by_inner {
                                 operator = Some(build_exists_strategy(
                                     child,
-                                    &patterns[..i],
+                                    (&patterns[..i], &seed_rows),
                                     inner_patterns,
                                     true,
                                     stats.clone(),
@@ -3360,7 +3380,7 @@ pub fn build_where_operators_seeded_with_needed(
                 let negated = matches!(&patterns[i], Pattern::NotExists(_));
                 operator = Some(build_exists_strategy(
                     child,
-                    &patterns[..i],
+                    (&patterns[..i], &seed_rows),
                     inner_patterns,
                     negated,
                     stats.clone(),

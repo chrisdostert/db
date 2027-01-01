@@ -41,6 +41,10 @@ pub enum PatternType {
 const HIGHLY_SELECTIVE: f64 = 1.0;
 /// Medium selectivity - fallback for bound-subject patterns
 const MODERATELY_SELECTIVE: f64 = 10.0;
+/// Links a pinned scan is taken to read in novelty, whose number the statistics
+/// don't hold: more than a lookup of a known subject's own terms finds, however
+/// few links of the predicate are indexed.
+const UNINDEXED_LINKS: f64 = 100.0;
 /// Fallback for bound-object patterns (`?s <p> <o>`).
 ///
 /// With no statistics, we still treat a bound object as more selective than a
@@ -1934,6 +1938,9 @@ impl RankedPattern {
 /// [`estimate_pattern`], except that a link scan `?r rdf:reifies ?t` whose
 /// term a filter pins to inner predicate `pin` reads only that predicate's
 /// handle interval: its live links, not every link.
+///
+/// It also reads the links of every predicate in novelty, which no statistics
+/// count ([`UNINDEXED_LINKS`]).
 fn estimate_pinned(
     pattern: &Pattern,
     pin: Option<&Sid>,
@@ -1944,7 +1951,7 @@ fn estimate_pinned(
         if classify_pattern(tp, bound_vars) == PatternType::PropertyScan {
             if let Some(links) = stats.link_count(pin) {
                 return PatternEstimate::Source {
-                    row_count: links as f64,
+                    row_count: links as f64 + UNINDEXED_LINKS,
                 };
             }
         }
@@ -1980,7 +1987,7 @@ pub fn estimate_in_group(
 
 /// The inner predicate `sameTerm(PREDICATE(?t), <p>)` pins on term variable
 /// `?t`, as the link lowering writes it.
-fn term_predicate_pin(filter: &Expression) -> Option<(VarId, Sid)> {
+pub(crate) fn term_predicate_pin(filter: &Expression) -> Option<(VarId, Sid)> {
     let Expression::Call { args, .. } = filter else {
         return None;
     };
@@ -10342,8 +10349,21 @@ mod tests {
         let pins = link_pins(&patterns);
         assert_eq!(
             estimate_in_group(&patterns[2], &pins, &HashSet::new(), Some(&stats)).row_count(),
-            120_000.0
+            120_000.0 + UNINDEXED_LINKS
         );
+        // An index with few of the links says nothing of those yet to be
+        // indexed: what a known subject states is read first.
+        stats.links = Some(HashMap::from([(part_of.clone(), 5)]));
+        let known = Pattern::Triple(TriplePattern::new(
+            Ref::Sid(Sid::new(100, "known")),
+            Ref::Var(VarId(8)),
+            Term::Var(VarId(9)),
+        ));
+        let with_known = [&patterns[2..], &[known]].concat();
+        assert!(matches!(
+            &reorder_patterns(&with_known, Some(&stats), &HashSet::new())[0],
+            Pattern::Triple(tp) if tp.s == Ref::Sid(Sid::new(100, "known"))
+        ));
         // Once the reifier is bound the scan is a probe, pinned or not.
         assert!(
             estimate_in_group(&patterns[2], &pins, &HashSet::from([ann]), Some(&stats)).row_count()

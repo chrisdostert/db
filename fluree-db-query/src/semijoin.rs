@@ -58,12 +58,18 @@ fn key_entry_bytes(width: usize) -> usize {
 
 /// The variables every solution of `patterns` binds, when they are triples
 /// alone, joined and in alternatives: `GRAPH <iri>` only chooses where its
-/// triples are read. `None` for any other body.
+/// triples are read, and a reified triple is a link's triple, its term's
+/// components and the predicate a filter pins of it. `None` for any other body.
 fn bound_by_triples(patterns: &[Pattern]) -> Option<FxHashSet<VarId>> {
     let mut bound = FxHashSet::default();
     for pattern in patterns {
         bound.extend(match pattern {
-            Pattern::Triple(_) => pattern.produced_vars().into_iter().collect(),
+            Pattern::Triple(_) | Pattern::TermComponents(_) => {
+                pattern.produced_vars().into_iter().collect()
+            }
+            Pattern::Filter(on) if crate::planner::term_predicate_pin(on).is_some() => {
+                FxHashSet::default()
+            }
             Pattern::Graph {
                 name: GraphName::Iri(_),
                 patterns,
