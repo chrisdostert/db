@@ -38,8 +38,8 @@ use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::Pattern;
 use crate::join::{
     batched_subject_probe_binary, charge_probe_rows, for_each_object_probe_match,
-    substitute_binding, BindInstruction, PatternPosition, SubjectProbeParams, Substitution,
-    UnifyInstruction,
+    probe_tests_datatype, substitute_binding, BindInstruction, PatternPosition, SubjectProbeParams,
+    Substitution, UnifyInstruction,
 };
 use crate::object_binding::{equality_norm, same_term, EqualityNorm, TermDicts};
 use crate::operator::flush::{pull_window, FlushSchedule};
@@ -760,7 +760,7 @@ impl OptionalBuilder for PatternOptionalBuilder {
         }
         if ctx.is_multi_ledger()
             || ctx.eager_materialization
-            || self.pattern.dtc.is_some()
+            || !probe_tests_datatype(&self.pattern.o, self.pattern.dtc.as_ref())
             || self.subject_left_col().is_none()
             || self.object_var_shared_with_required()
         {
@@ -841,7 +841,7 @@ impl OptionalBuilder for PatternOptionalBuilder {
         let Some(pred_sid) = try_normalize_pred_sid(store, &self.pattern.p) else {
             return Ok(None);
         };
-        if self.pattern.dtc.is_some() {
+        if !probe_tests_datatype(&self.pattern.o, self.pattern.dtc.as_ref()) {
             return Ok(None);
         }
         // Novelty merges per probed subject; unmergeable overlays fall back
@@ -899,6 +899,7 @@ impl OptionalBuilder for PatternOptionalBuilder {
                 subject_ids: &subject_ids,
                 object_bounds: None,
                 bound_object: (!matches!(&self.pattern.o, Term::Var(_))).then_some(&self.pattern.o),
+                dtc: self.pattern.dtc.as_ref(),
                 emit_object: emit_object_var.is_some(),
                 dict_overlay: dict_overlay.as_ref(),
             },
@@ -1176,7 +1177,7 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
     /// grouped triple, so the operator never buffers the driving side
     /// just to fall back per-row.
     fn supports_seed_coalescing(&self, ctx: &ExecutionContext<'_>) -> bool {
-        if ctx.is_multi_ledger() || self.triples.iter().any(|tp| tp.dtc.is_some()) {
+        if ctx.is_multi_ledger() {
             return false;
         }
         let Some(store) = ctx.binary_store() else {
@@ -1234,15 +1235,6 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
             );
             return Ok(None);
         };
-        if self.triples.iter().any(|tp| tp.dtc.is_some()) {
-            tracing::debug!(
-                predicate_count = self.triples.len(),
-                start_row,
-                reason = "datatype-constraint",
-                "grouped optional builder fallback"
-            );
-            return Ok(None);
-        }
         // Admission declines this encoded lane for an eager caller at
         // planning; say so before resolving every row's subject id.
         if crate::fast_path_common::eager_with_overlay(ctx) {
@@ -1349,6 +1341,7 @@ impl OptionalBuilder for GroupedPatternOptionalBuilder {
                     subject_ids: &subject_ids,
                     object_bounds: None,
                     bound_object: None,
+                    dtc: triple.dtc.as_ref(),
                     emit_object: true,
                     dict_overlay: dict_overlay.as_ref(),
                 },

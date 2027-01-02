@@ -34,7 +34,7 @@ use crate::fast_path_common::{
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::join::{
     batched_subject_probe_binary, batched_subject_star_spot, make_dict_overlay,
-    SpotStarPredicateParams, SubjectProbeParams,
+    probe_tests_datatype, SpotStarPredicateParams, SubjectProbeParams,
 };
 use crate::operator::flush::FlushSchedule;
 use crate::operator::inline::{apply_inline, extend_schema, InlineOperator};
@@ -261,6 +261,16 @@ struct PropertyJoinPredicate {
     required: bool,
 }
 
+impl PropertyJoinPredicate {
+    /// Whether a subject probe tests all it asks of its object.
+    fn probed_in_full(&self) -> bool {
+        match &self.object {
+            PropertyJoinObject::Var(_) => true,
+            PropertyJoinObject::Bound(term) => probe_tests_datatype(term, self.dtc.as_ref()),
+        }
+    }
+}
+
 /// Join-safe subject key for PropertyJoinOperator.
 ///
 /// This avoids eagerly decoding subjects to canonical IRI strings in single-ledger mode,
@@ -422,7 +432,7 @@ impl PropertyJoinOperator {
             && !remaining_predicates.is_empty()
             && remaining_predicates
                 .iter()
-                .all(|&idx| self.predicates[idx].dtc.is_none())
+                .all(|&idx| self.predicates[idx].probed_in_full())
     }
 
     /// Choose a lane for every non-driver predicate. The choice depends only
@@ -471,7 +481,7 @@ impl PropertyJoinOperator {
         let mut lanes = Vec::with_capacity(remaining.len());
         for &pred_idx in remaining {
             let predicate = &self.predicates[pred_idx];
-            let pred_sid = (!ctx.is_multi_ledger() && predicate.dtc.is_none())
+            let pred_sid = (!ctx.is_multi_ledger() && predicate.probed_in_full())
                 .then(|| try_normalize_pred_sid(store, &predicate.pred_ref))
                 .flatten();
             let lane = match pred_sid {
@@ -737,6 +747,7 @@ impl PropertyJoinOperator {
                             pred_sid: pred_sid.clone(),
                             object_bounds: self.predicate_bounds(predicate),
                             bound_object: Self::predicate_bound_object(predicate),
+                            dtc: predicate.dtc.as_ref(),
                             emit_object: self.emit_positions[*idx].is_some(),
                         }
                     })
@@ -833,6 +844,7 @@ impl PropertyJoinOperator {
                     subject_ids: chunk,
                     object_bounds: self.predicate_bounds(predicate),
                     bound_object: Self::predicate_bound_object(predicate),
+                    dtc: predicate.dtc.as_ref(),
                     emit_object: emit_pos.is_some(),
                     dict_overlay,
                 },

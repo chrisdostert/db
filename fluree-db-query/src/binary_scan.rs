@@ -2513,7 +2513,7 @@ fn pattern_in_snapshot(
 /// datatype read from another ledger outside the built-in namespaces is
 /// re-coded. One `snapshot` cannot code stays as it is, as the pattern's terms
 /// do.
-fn datatype_in_snapshot(
+pub(crate) fn datatype_in_snapshot(
     ctx: &ExecutionContext<'_>,
     snapshot: &fluree_db_core::LedgerSnapshot,
     dt: &Sid,

@@ -1073,6 +1073,7 @@ impl RangeSemiJoinOperator {
                     subject_ids: &subject_ids,
                     object_bounds: batch_bounds,
                     bound_object: None,
+                    dtc: None,
                     emit_object: batch_bounds.is_none(),
                     dict_overlay: dict_overlay.as_ref(),
                 },
