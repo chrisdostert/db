@@ -5,7 +5,8 @@
 //! # Module Structure
 //!
 //! - `exact` - the vectors, and the search that compares a query with every one
-//! - `index` - VectorIndex struct, those with IRI mapping
+//! - `index` - VectorIndex struct, those and the documents they are of
+//! - `names` - what the documents are called, by their places
 //! - `builder` - VectorIndexBuilder and IncrementalVectorUpdater
 //! - `held` - the indexes in memory, each read once and kept up with its head
 //! - `stored` - the files that hold an index: what changed is written, never what did not
@@ -19,6 +20,7 @@ mod exact;
 mod filed;
 pub mod held;
 pub mod index;
+mod names;
 pub mod stored;
 
 // Re-export commonly used types
@@ -26,7 +28,6 @@ pub use builder::{IncrementalVectorUpdateResult, IncrementalVectorUpdater, Vecto
 pub use error::{Result, VectorError};
 pub use held::{HeldVectorIndexes, HeldVectors};
 pub use index::{
-    Built, PointIdAssigner, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
-    VectorSearchResult,
+    Built, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps, VectorSearchResult,
 };
 pub use stored::{every_file_of, segments_of, Newer, Stored};

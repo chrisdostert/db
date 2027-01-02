@@ -34,7 +34,7 @@ use fluree_db_nameservice::GraphSourceType;
 #[cfg(feature = "vector")]
 use fluree_db_query::vector::embedded::{
     Built, HeldVectors, IncrementalVectorUpdateResult, IncrementalVectorUpdater, Stored,
-    VectorChanges, VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
+    VectorChanges, VectorError, VectorIndex, VectorIndexBuilder, VectorPropertyDeps,
 };
 #[cfg(feature = "vector")]
 use serde_json::Value as JsonValue;
@@ -598,7 +598,14 @@ impl crate::Fluree {
         let ledger_t = ledger.t();
 
         // 3. The index as it is
-        let held = self.held_vectors(graph_source_id, &index_cid).await?;
+        let held = match self.held_vectors(graph_source_id, &index_cid).await {
+            // Another version's files, or torn ones: it is built anew.
+            Err(crate::ApiError::Vector(VectorError::InvalidFormat(e))) => {
+                warn!(%graph_source_id, error = %e, "A vector index cannot be read: it is built anew");
+                return self.resync_vector_index_with(graph_source_id, true).await;
+            }
+            held => held?,
+        };
         let (mut index_cid, old_watermark) = {
             let index = held.read().await;
             (

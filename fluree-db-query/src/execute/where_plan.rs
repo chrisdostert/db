@@ -2772,7 +2772,7 @@ pub fn build_where_operators_seeded_with_needed(
     let seed_rows = SeedRows {
         rows: seed
             .as_deref()
-            .and_then(|op| op.estimated_rows())
+            .and_then(Operator::estimated_rows)
             .map_or(1.0, |n| n as f64),
         bound: seed_vars.bound_in_every_row.clone(),
     };
