@@ -1,41 +1,53 @@
-//! Rows that ask a subject for several of its predicates, read in one scan.
+//! Rows that ask a node for several of its predicates, read in one scan.
 //!
 //! `VALUES ?s { … } VALUES ?p { … } ?s ?p ?o`, the read of these properties
-//! of these things, drives the join with every pair of the two. A scan per
-//! pair opens the same subject's few rows once for each predicate asked;
-//! here the pairs of a subject share one scan of it, whose rows each pair
-//! takes its predicate's from. A subject with more rows than a batch, where
-//! seeking each predicate is the cheaper, is left to the scan per pair.
+//! of these things, drives the join with every pair of the two; so does what
+//! these things are the object of, by these properties. A scan per pair opens
+//! the same node's few rows once for each predicate asked; here the pairs of
+//! a node share one scan of it, whose rows each pair takes its predicate's
+//! from. A node with more rows than a batch, where seeking each predicate is
+//! the cheaper, is left to the scan per pair.
 //!
 //! As with other unordered physical plans, output order is not guaranteed.
 
 use super::*;
 
-/// The fewest rows asking one subject that a shared scan is opened for.
+/// The fewest rows asking one node that a shared scan is opened for.
 const SHARED_FROM: usize = 3;
 
-/// The left columns of the subject and the predicate, when a scan of the
-/// subject alone answers `pattern`: both are bound from the left, and the
-/// object is a variable of its own nothing bounds.
+/// What the pairs of a node and a predicate are read from the left as.
+#[derive(Clone, Copy)]
+pub(super) struct Pairs {
+    /// Which end of the right pattern the node is.
+    end: PatternPosition,
+    node: usize,
+    predicate: usize,
+}
+
+/// The pairs `binds` bind, when a scan of the node alone answers `pattern`:
+/// one end and the predicate are bound from the left, and the other end is a
+/// variable of its own nothing bounds.
 pub(super) fn eligible(
     binds: &[BindInstruction],
     pattern: &TriplePattern,
     has_bounds: bool,
-) -> Option<(usize, usize)> {
-    let (Ref::Var(s), Ref::Var(p), Term::Var(_)) = (&pattern.s, &pattern.p, &pattern.o) else {
+) -> Option<Pairs> {
+    let (Ref::Var(s), Ref::Var(p), Term::Var(o)) = (&pattern.s, &pattern.p, &pattern.o) else {
         return None;
     };
-    if s == p || has_bounds || pattern.dtc.is_some() || binds.len() != 2 {
+    if s == p || p == o || has_bounds || pattern.dtc.is_some() {
         return None;
     }
-    let column = |position| {
-        let bind = binds.iter().find(|b| b.position == position)?;
-        Some(bind.left_col)
+    let (node, predicate) = match binds {
+        [a, b] if b.position == PatternPosition::Predicate => (a, b),
+        [b, a] if b.position == PatternPosition::Predicate => (a, b),
+        _ => return None,
     };
-    Some((
-        column(PatternPosition::Subject)?,
-        column(PatternPosition::Predicate)?,
-    ))
+    Some(Pairs {
+        end: node.position,
+        node: node.left_col,
+        predicate: predicate.left_col,
+    })
 }
 
 /// Whether a scan with the predicate left open yields `p`'s rows as one with
@@ -53,8 +65,8 @@ fn is_plain(p: &Ref) -> bool {
 impl NestedLoopJoinOperator {
     /// Whether this execution may share scans: a current read, with nothing
     /// that says otherwise of one predicate's rows than of another's.
-    pub(super) fn shares_subjects(&self, ctx: &ExecutionContext<'_>) -> bool {
-        self.by_subject.is_some()
+    pub(super) fn shares_nodes(&self, ctx: &ExecutionContext<'_>) -> bool {
+        self.by_node.is_some()
             && !self.hide_list_members
             && !crate::execute::fast_paths_disabled()
             && self.mode.is_current()
@@ -64,31 +76,36 @@ impl NestedLoopJoinOperator {
             && ctx.policy_enforcer.as_ref().is_none_or(|p| p.is_root())
     }
 
-    /// Take the whole current left batch, as the rows that share a subject
-    /// and those left to a scan each.
-    pub(super) fn group_by_subject(&mut self, view: Option<&TermView>) -> Result<()> {
-        let Some((subject, predicate)) = self.by_subject else {
+    /// Take the whole current left batch, as the rows that share a node and
+    /// those left to a scan each: a literal's, which equals others unlike it.
+    pub(super) fn group_by_node(&mut self, view: Option<&TermView>) -> Result<()> {
+        let Some(Pairs {
+            node, predicate, ..
+        }) = self.by_node
+        else {
             return Ok(());
         };
         let batch_idx = self.ensure_current_batch_stored();
         let left = Arc::clone(&self.stored_left_batches[batch_idx]);
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut group_of: FxHashMap<&Binding, usize> = FxHashMap::default();
+        let mut plain: FxHashMap<&Binding, bool> = FxHashMap::default();
         for row in 0..left.len() {
             if self.has_poisoned_binding(&left, row) || self.has_invalid_binding_type(&left, row) {
                 continue;
             }
-            let mut pattern = self.right_pattern.clone();
+            let of = left.get_by_col(row, node);
             let asked = left.get_by_col(row, predicate);
-            substitute_binding(
-                &mut pattern,
-                PatternPosition::Predicate,
-                asked,
-                view,
-                &mut None,
-            )?;
-            let of = left.get_by_col(row, subject);
-            if of.is_unbound_or_poisoned() || !is_plain(&pattern.p) {
+            let plain = match plain.get(asked) {
+                Some(plain) => *plain,
+                None => {
+                    let mut pattern = self.right_pattern.clone();
+                    let position = PatternPosition::Predicate;
+                    substitute_binding(&mut pattern, position, asked, view, &mut None)?;
+                    *plain.entry(asked).or_insert(is_plain(&pattern.p))
+                }
+            };
+            if !of.is_iri_type() || !plain {
                 self.per_row_backlog.push_back((batch_idx, row));
                 continue;
             }
@@ -100,7 +117,7 @@ impl NestedLoopJoinOperator {
         }
         for rows in groups {
             if rows.len() >= SHARED_FROM {
-                self.subject_groups.push_back((batch_idx, rows));
+                self.node_groups.push_back((batch_idx, rows));
             } else {
                 self.per_row_backlog
                     .extend(rows.into_iter().map(|row| (batch_idx, row)));
@@ -110,16 +127,21 @@ impl NestedLoopJoinOperator {
         Ok(())
     }
 
-    /// Read the subject `rows` ask, once, and pair each with the rows of its
+    /// Read the node `rows` ask, once, and pair each with the rows of its
     /// predicate.
-    pub(super) async fn read_by_subject(
+    pub(super) async fn read_by_node(
         &mut self,
         ctx: &ExecutionContext<'_>,
         batch_idx: usize,
         rows: Vec<usize>,
         view: Option<&TermView>,
     ) -> Result<()> {
-        let Some((subject, predicate)) = self.by_subject else {
+        let Some(Pairs {
+            end,
+            node,
+            predicate,
+        }) = self.by_node
+        else {
             return Ok(());
         };
         let Ref::Var(asked) = self.right_pattern.p else {
@@ -127,14 +149,8 @@ impl NestedLoopJoinOperator {
         };
         let left = Arc::clone(&self.stored_left_batches[batch_idx]);
         let (mut pattern, mut resolved) = (self.right_pattern.clone(), None);
-        let of = left.get_by_col(rows[0], subject);
-        let bound = substitute_binding(
-            &mut pattern,
-            PatternPosition::Subject,
-            of,
-            view,
-            &mut resolved,
-        )?;
+        let of = left.get_by_col(rows[0], node);
+        let bound = substitute_binding(&mut pattern, end, of, view, &mut resolved)?;
         if bound != Substitution::Bound {
             self.per_row_backlog
                 .extend(rows.into_iter().map(|row| (batch_idx, row)));
@@ -171,18 +187,18 @@ impl NestedLoopJoinOperator {
                 .extend(rows.into_iter().map(|row| (batch_idx, row)));
             return Ok(());
         }
-        tracing::debug!(predicates = rows.len(), rows = len, "subject read once");
+        tracing::debug!(predicates = rows.len(), rows = len, "node read once");
 
         for batch in read.iter().filter(|b| !b.is_empty()) {
             let schema = batch.schema();
             let Some(col) = schema.iter().position(|v| *v == asked) else {
                 return Err(QueryError::Internal(
-                    "a subject's scan did not say which predicate each row is of".into(),
+                    "a node's scan did not say which predicate each row is of".into(),
                 ));
             };
             let kept: Vec<usize> = (0..schema.len()).filter(|c| *c != col).collect();
             let rest: Arc<[VarId]> = kept.iter().map(|c| schema[*c]).collect();
-            // A subject's rows are sorted by predicate: each run is one's.
+            // A node's rows are sorted by predicate: each run is one's.
             let mut start = 0;
             while start < batch.len() {
                 let p = batch.get_by_col(start, col);

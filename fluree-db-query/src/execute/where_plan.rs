@@ -2152,6 +2152,9 @@ fn collect_block(patterns: &[Pattern], start: usize, seeding: Option<bool>) -> I
                 list_views.push(lv);
                 i += 1;
             }
+            // A block's VALUES seed it. One planned behind a triple tests its
+            // rows or pairs with them: it opens the next block.
+            Pattern::Values { .. } if !triples.is_empty() => break,
             Pattern::Values { vars, rows } => {
                 // VALUES binds its vars immediately (join seed/constraint).
                 bound_vars.extend(vars.iter().copied());

@@ -660,6 +660,47 @@ fn object_probe_windows(spans: &span_capture::SpanStore) -> Vec<usize> {
         .collect()
 }
 
+/// A few Things of any class under one are found without reading all that are
+/// of every such class, though DISTINCT takes them and the classes come of a
+/// path in a graph of its own.
+#[tokio::test]
+async fn distinct_limit_stops_among_the_classes_a_path_finds() {
+    const KINDS: usize = 200;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/classes-limit:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let mut graph: Vec<JsonValue> = (0..KINDS)
+        .map(|k| json!({"@id": format!("ex:Kind{k}"), "ex:under": {"@id": "ex:Place"}}))
+        .collect();
+    graph.extend(
+        (0..PEOPLE)
+            .map(|i| json!({"@id": format!("ex:p{i}"), "@type": format!("ex:Kind{}", i % KINDS)})),
+    );
+    fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let view = fluree.db(ledger_id).await.expect("view");
+    let both = fluree_db_api::DataSetDb::new()
+        .with_default(view.clone())
+        .with_named("urn:public", view.clone());
+    let query = "PREFIX ex: <http://example.org/ns/> SELECT DISTINCT ?t WHERE { \
+                 { GRAPH <urn:public> { ?k ex:under* ex:Place } } ?t a ?k } LIMIT 5";
+    let (spans, guard) = span_capture::init_test_tracing();
+    let got = fluree.query_dataset(&both, query).await.expect("query");
+    drop(guard);
+    assert_eq!(got.row_count(), 5);
+    let windows = object_probe_windows(&spans);
+    assert!(
+        windows.iter().sum::<usize>() < KINDS / 4,
+        "read the Things of {windows:?} classes for five of them"
+    );
+}
+
 /// A bound-object probe reads only the leaflets holding its objects, so a
 /// `LIMIT` sizes its first window directly. Holding back a 1,024-row window
 /// per join would drain far more of the driving scan than the rows asked for;

@@ -2313,14 +2313,31 @@ pub fn fast_paths_disabled() -> bool {
         || *ENV.get_or_init(|| std::env::var_os("FLUREE_DISABLE_QUERY_FAST_PATHS").is_some())
 }
 
+/// Whether `pattern` gives rows as it finds them, so that the first of a block
+/// of such come out before the rest is read.
+fn streams(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Triple(_)
+        | Pattern::PropertyPath(_)
+        | Pattern::Filter(_)
+        | Pattern::Bind { .. }
+        | Pattern::Values { .. }
+        | Pattern::Optional(_) => true,
+        Pattern::Graph { patterns, .. } => patterns
+            .iter()
+            .all(|p| !matches!(p, Pattern::Optional(_)) && streams(p)),
+        _ => false,
+    }
+}
+
 /// The row goal planning takes at a query root: the rows a small, unordered
 /// prefix needs ([`PlanningContext::row_goal`]). Explain computes it the same
 /// way, so the order it reports is the one execution plans.
 pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> {
     // A small, unordered prefix benefits from streaming joins even when
     // DISTINCT or FILTER prevents forwarding a source row budget. Restrict
-    // this startup hint to a simple join block; aggregates, sorting and
-    // compound patterns keep their existing throughput-oriented plans. An
+    // this startup hint to a join block that streams; aggregates, sorting and
+    // other patterns keep their existing throughput-oriented plans. An
     // OPTIONAL keeps every row of the block it extends, so the block's first
     // rows are still the answer's; its own inner plan is not given the goal.
     // Recompute at every query root so a subquery cannot inherit the hint.
@@ -2328,16 +2345,8 @@ pub fn root_row_goal(query: &Query, stats: Option<&StatsView>) -> Option<usize> 
         && query.ordering.is_empty()
         && query.order_binds.is_empty()
         && query.post_values.is_none()
-        && query.patterns.iter().all(|p| {
-            matches!(
-                p,
-                Pattern::Triple(_)
-                    | Pattern::Filter(_)
-                    | Pattern::Bind { .. }
-                    | Pattern::Values { .. }
-                    | Pattern::Optional(_)
-            )
-        }) {
+        && query.patterns.iter().all(streams)
+    {
         query
             .limit
             .map(|limit| limit.saturating_add(query.offset.unwrap_or(0)))

@@ -219,8 +219,8 @@ required-features = ["native"]
 
 # Standalone: shared subject scan routing and the global fast-path switch.
 [[test]]
-name = "it_join_by_subject"
-path = "tests/it_join_by_subject.rs"
+name = "it_join_by_node"
+path = "tests/it_join_by_node.rs"
 required-features = ["native"]
 
 # Standalone: independent scan replay routing and the global fast-path switch.

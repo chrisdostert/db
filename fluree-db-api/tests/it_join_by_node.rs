@@ -1,4 +1,4 @@
-//! Rows that ask one subject for several predicates share a scan of it.
+//! Rows that ask one node for several predicates share a scan of it.
 //! Standalone: routing capture and the process-global fast-path switch.
 #![cfg(feature = "native")]
 mod support;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 const PREFIX: &str =
     "PREFIX ex: <http://example.org/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
-const EVENT: &str = "subject read once";
+const EVENT: &str = "node read once";
 
 struct Reset;
 impl Drop for Reset {
@@ -42,7 +42,7 @@ async fn check(fluree: &Fluree, ds: &DataSetDb, query: &str, expected: usize, sh
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn one_scan_of_a_subject_answers_as_one_a_pair_does() {
+async fn one_scan_of_a_node_answers_as_one_a_pair_does() {
     assert!(std::env::var_os("FLUREE_DISABLE_QUERY_FAST_PATHS").is_none());
     let _reset = Reset;
     let dir = tempfile::tempdir().unwrap();
@@ -50,6 +50,9 @@ async fn one_scan_of_a_subject_answers_as_one_a_pair_does() {
         .build()
         .unwrap();
     let many: Vec<Value> = (0..1500).map(|n| json!(n)).collect();
+    let crowd: Vec<Value> = (0..1500)
+        .map(|n| json!({"@id": format!("ex:one{n}")}))
+        .collect();
     let graph = |of: &str| {
         json!({
             "@context": {"ex":"http://example.org/"},
@@ -58,7 +61,8 @@ async fn one_scan_of_a_subject_answers_as_one_a_pair_does() {
                  "ex:edge":{"@id":"ex:b", "@annotation":{"@id":"ex:ann", "ex:source":"paper", "ex:name":"N"}},
                  "ex:label":[{"@value":"bonjour", "@language":"fr"}, {"@value":"hello", "@language":"en"}, "hello"]},
                 {"@id":"ex:b", "@type":"ex:Person", "ex:name":"B", "ex:edge":{"@id":"ex:a"}},
-                {"@id":"ex:wide", "ex:name":"W", "ex:age":9, "ex:n":many}
+                {"@id":"ex:wide", "ex:name":"W", "ex:age":9, "ex:n":many},
+                {"@id":"ex:hub", "ex:boss":{"@id":"ex:hub"}, "@reverse":{"ex:at":crowd}}
             ]
         })
     };
@@ -146,5 +150,21 @@ async fn one_scan_of_a_subject_answers_as_one_a_pair_does() {
         // One left open takes every row.
         let open = "SELECT ?p ?o WHERE { VALUES (?s ?p) { (ex:b UNDEF) (ex:b ex:name) (ex:b ex:edge) (ex:b rdf:type) } ?s ?p ?o }";
         check(&fluree, &alone, open, 6, true).await;
+        // So with what nodes are the object of, by a table or a filter.
+        let of = "VALUES ?o { ex:a ex:b ex:Person ex:none }";
+        let by = "rdf:type, ex:edge, ex:name, ex:new";
+        let table = format!("VALUES ?p {{ {} }}", by.replace(',', ""));
+        for ds in [&alone, &both] {
+            for by in [&table, &format!("FILTER(?p IN ({by}))")] {
+                let into = format!("SELECT ?s ?p ?o WHERE {{ {of} ?s ?p ?o {by} }}");
+                check(&fluree, ds, &into, 4 + n, true).await;
+            }
+        }
+        // Nothing of a node too many are linked to is read but what is asked.
+        let hub = "SELECT ?s WHERE { VALUES ?o { ex:hub } ?s ?p ?o FILTER(?p IN (ex:boss, ex:edge, ex:name)) }";
+        check(&fluree, &alone, hub, 1, false).await;
+        // A literal equals others written unlike it: each pair is looked up.
+        let literal = "SELECT ?s WHERE { VALUES ?o { 9 \"B\" } VALUES ?p { ex:name ex:age ex:edge } ?s ?p ?o }";
+        check(&fluree, &alone, literal, 2, false).await;
     }
 }

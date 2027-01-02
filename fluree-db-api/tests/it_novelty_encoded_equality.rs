@@ -25,14 +25,12 @@ fn ctx() -> Value {
 const P: &str = "PREFIX ex: <http://example.org/ns/>\n";
 
 /// The lane that must run for the case to pair an encoded term with a decoded
-/// one: a batched lane emitting the novelty term encoded, or the hash join,
-/// whose build side arrives encoded and probe scan decoded.
+/// one: a batched lane emitting the novelty term encoded.
 #[derive(Clone, Copy)]
 enum Lane {
     PropertyJoin,
     SubjectProbe,
     ObjectProbe,
-    PairProbe,
 }
 
 enum Query {
@@ -148,7 +146,7 @@ async fn novelty_only_terms_compare_equal_across_representations() {
                 r"{P}SELECT ?r WHERE {{ ?r ex:kind ?k . VALUES ?k {{ ex:Fee ex:Receipt }} FILTER(sameTerm(?r, ex:new)) }}"
             )),
             expected: json!([["ex:new"]]),
-            lane: Lane::PairProbe,
+            lane: Lane::SubjectProbe,
         },
         Case {
             name: "sameTerm of a novelty-only subject and a constant (JSON-LD)",
@@ -162,7 +160,7 @@ async fn novelty_only_terms_compare_equal_across_representations() {
                 ]
             })),
             expected: json!([["ex:new"]]),
-            lane: Lane::PairProbe,
+            lane: Lane::SubjectProbe,
         },
         Case {
             name: "DISTINCT over a novelty-only subject in two representations",
@@ -228,9 +226,6 @@ async fn assert_cases(fluree: &fluree_db_api::Fluree, ledger_id: &str, cases: &[
             Lane::SubjectProbe => !spans.find_spans("join_flush_batched_binary").is_empty(),
             Lane::ObjectProbe => !spans
                 .find_spans("join_flush_batched_object_binary")
-                .is_empty(),
-            Lane::PairProbe => !spans
-                .find_spans("join_flush_batched_pair_binary")
                 .is_empty(),
         };
         if !engaged {

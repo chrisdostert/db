@@ -238,25 +238,49 @@ async fn known_things_lead_a_walk_to_their_classes() {
             "ex:location": wkt(format!("POINT({} {})", x + 0.25, y + 0.25)),
         }));
     }
+    graph.extend((0..50).map(|i| {
+        json!({
+            "@id": format!("ex:county{i}"),
+            "@type": "ex:County",
+            "ex:boundary": wkt("POLYGON((-1 -1, 51 -1, 51 51, -1 51, -1 -1))".into()),
+        })
+    }));
     let ledger = genesis_ledger(&fluree, LEDGER).await;
     let graph = json!({"@context": context, "@graph": graph});
     fluree.insert(ledger, &graph).await.expect("seed");
     build_and_publish_index(&fluree, LEDGER).await;
     let view = fluree.db(LEDGER).await.expect("view");
 
-    // Fewer and more Things than the hundred a walk is guessed to find.
-    for known in [50, 150] {
-        let things: Vec<String> = (0..known).map(|i| format!("ex:p{i}")).collect();
-        let body = format!(
-            "VALUES ?o {{ {} }} ?s a ?its . VALUES ?its {{ ex:Airport ex:Harbor }} ?s ex:location ?here . \
-             ?kind <http://www.w3.org/2000/01/rdf-schema#subClassOf>* ex:City . \
-             ?o a ?kind . ?o ex:boundary ?line . \
-             FILTER(<http://www.opengis.net/def/function/geosparql/sfContains>(?line, ?here))",
-            things.join(" ")
-        );
-        let (answer, plan) = rows(&fluree, &view, &body).await;
-        assert_eq!(answer.len(), known);
-        let widest = widest(&plan);
-        assert!(widest <= 2 * FEW, "{known} known: {widest} rows\n{plan:#}");
+    let walk = "?kind <http://www.w3.org/2000/01/rdf-schema#subClassOf>* ex:City .";
+    let written = "FILTER(?kind IN (ex:Kind0, ex:Kind1, ex:Kind2, ex:Kind3, ex:Kind4))";
+    for classes in [walk, written] {
+        // Fewer and more Things than the hundred a walk is guessed to find.
+        for known in [50, 150] {
+            around(&fluree, &view, ("p", known), classes, known).await;
+        }
+        // No county is of them: none is looked up on the map.
+        around(&fluree, &view, ("county", 50), classes, 0).await;
     }
+}
+
+/// Ask what is within the first `known` Things so named that are of `classes`:
+/// `found` Things, and no step of the plan gives many more rows than that.
+async fn around(
+    fluree: &MemoryFluree,
+    view: &GraphDb,
+    (name, known): (&str, usize),
+    classes: &str,
+    found: usize,
+) {
+    let things: Vec<String> = (0..known).map(|i| format!("ex:{name}{i}")).collect();
+    let body = format!(
+        "VALUES ?o {{ {} }} ?s a ?its . VALUES ?its {{ ex:Airport ex:Harbor }} ?s ex:location ?here . \
+         {classes} ?o a ?kind . ?o ex:boundary ?line . \
+         FILTER(<http://www.opengis.net/def/function/geosparql/sfContains>(?line, ?here))",
+        things.join(" ")
+    );
+    let (answer, plan) = rows(fluree, view, &body).await;
+    assert_eq!(answer.len(), found, "{body}");
+    let widest = widest(&plan);
+    assert!(widest <= 2 * FEW, "{known} {name}: {widest} rows\n{plan:#}");
 }

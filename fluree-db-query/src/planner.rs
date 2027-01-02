@@ -1450,12 +1450,14 @@ fn path_anchored(pp: &crate::ir::PropertyPathPattern, bound: &HashSet<VarId>) ->
 
 /// The rows of `pp` for each row that binds `bound`. From a node that is
 /// known, what it reaches, not a scan of the predicate: estimated as one, a
-/// high-cardinality predicate beside it was read first (issue #1287).
+/// high-cardinality predicate beside it was read first (issue #1287). Between
+/// two that are, whether the one is reached from the other: a row at most.
 fn path_rows(pp: &crate::ir::PropertyPathPattern, bound: &HashSet<VarId>) -> f64 {
-    if path_anchored(pp, bound) {
-        ANCHORED_PROPERTY_PATH_SELECTIVITY
-    } else {
-        DEFAULT_PROPERTY_SCAN_SELECTIVITY
+    let known = |end: &Ref| end.as_var().is_none_or(|v| bound.contains(&v));
+    match (known(&pp.subject), known(&pp.object)) {
+        (true, true) => HIGHLY_SELECTIVE,
+        (false, false) => DEFAULT_PROPERTY_SCAN_SELECTIVITY,
+        _ => ANCHORED_PROPERTY_PATH_SELECTIVITY,
     }
 }
 
@@ -3887,8 +3889,9 @@ fn with_constants(tp: &TriplePattern, vars: &[VarId], row: &[Binding]) -> Triple
 ///      that only leads to scans ([`leads_to_scans`]), with theirs;
 ///   3. **unlocked deferred FILTER** — among EQUAL-cardinality starts only,
 ///      prefer the one whose new variables let a still-pending FILTER run (see
-///      [`unlocks_deferred_filter`]): a filter can only drop rows, so it shrinks
-///      the stream every later probe has to pay for;
+///      [`unlocks_deferred_filter`]), or a `VALUES` table test what they are
+///      ([`settles_table`]): either can only drop rows, so it shrinks the
+///      stream every later probe has to pay for;
 ///   4. **unlocked object→subject hash scan** — among EQUAL-cardinality starts
 ///      only, prefer the one that keeps the LARGER predicate hash-able rather
 ///      than forward-joining over a big intermediate (the BSBM-BI bowtie: 46× on
@@ -3933,9 +3936,11 @@ fn rank_seed_candidates(
         .then_with(|| ri.partial_cmp(&rj).unwrap_or(std::cmp::Ordering::Equal))
         // 3. Equal-cardinality only: let a pending FILTER run as early as possible.
         .then_with(|| {
-            let fi = unlocks_deferred_filter(&remaining[i], bound_vars, deferred);
-            let fj = unlocks_deferred_filter(&remaining[j], bound_vars, deferred);
-            fj.cmp(&fi)
+            let unlocks = |k: usize| {
+                unlocks_deferred_filter(&remaining[k], bound_vars, deferred)
+                    || settles_table(k, remaining, bound_vars)
+            };
+            unlocks(j).cmp(&unlocks(i))
         })
         // 4. Equal-cardinality only: keep the larger predicate hash-able.
         .then_with(|| {
@@ -3945,6 +3950,19 @@ fn rank_seed_candidates(
         })
         // 5. Stable: original position.
         .then_with(|| remaining[i].orig_index.cmp(&remaining[j].orig_index))
+}
+
+/// Whether placing `remaining[k]` beside what is bound leaves a `VALUES` table
+/// with nothing to bind: it then tests the rows at once ([`try_place_source`]).
+fn settles_table(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
+    let binds = remaining[k].pattern.produced_vars();
+    !bound_vars.is_empty()
+        && !matches!(remaining[k].pattern, Pattern::Values { .. })
+        && remaining.iter().any(|rp| {
+            matches!(&rp.pattern, Pattern::Values { vars, .. }
+                if vars.iter().any(|v| binds.contains(v) && !bound_vars.contains(v))
+                    && vars.iter().all(|v| binds.contains(v) || bound_vars.contains(v)))
+        })
 }
 
 /// Tie-break signal for join ordering: would placing `candidate` make a
@@ -4111,7 +4129,9 @@ fn is_annotation_chain_triple(pattern: &Pattern) -> bool {
 /// exists (see [`demote_disconnected_class_anchors`]), leave out the `VALUES`
 /// tables that lead to more than another, and the triples that lead to far more
 /// ([`keep_table_that_leads_to_least`]), then pick the best by
-/// [`rank_seed_candidates`]. `anchor_vars` are the outputs
+/// [`rank_seed_candidates`]. A table that only tests comes before any of them
+/// ([`only_tests`]), and one that names what the best reads before it
+/// ([`table_ahead_of`]). `anchor_vars` are the outputs
 /// of uncorrelated WITH-subquery producers (see `reorder_patterns`) — a
 /// pseudo-bound pipeline component for both the connectivity test and the
 /// demotion guard.
@@ -4129,14 +4149,19 @@ fn try_place_source(
     }
 
     let has_bound = !bound_vars.is_empty();
+    let settled = (0..remaining.len()).find(|&k| only_tests(k, remaining, bound_vars));
     let base_pool = connected_or_fallback_pool(remaining, bound_vars);
     let pool =
         demote_disconnected_class_anchors(base_pool, remaining, bound_vars, anchor_vars, deferred);
     let pool = keep_table_that_leads_to_least(pool, remaining, bound_vars, stats, deferred);
 
-    let best_idx = pool.into_iter().min_by(|&i, &j| {
-        rank_seed_candidates(i, j, remaining, bound_vars, stats, has_bound, deferred)
+    let best_idx = settled.or_else(|| {
+        pool.into_iter().min_by(|&i, &j| {
+            rank_seed_candidates(i, j, remaining, bound_vars, stats, has_bound, deferred)
+        })
     });
+
+    let best_idx = best_idx.map(|k| table_ahead_of(k, remaining, bound_vars).unwrap_or(k));
 
     if let Some(idx) = best_idx {
         let rp = remaining.remove(idx);
@@ -4149,6 +4174,57 @@ fn try_place_source(
     } else {
         false
     }
+}
+
+/// Whether `remaining[k]` is a `VALUES` table that makes no more rows of those
+/// at hand, however many keys it lists: what it lists is bound, and it only
+/// drops rows, as a filter does; or it is one row nothing else joins, a
+/// constant some filter or `BIND` waits for.
+fn only_tests(k: usize, remaining: &[RankedPattern], bound_vars: &HashSet<VarId>) -> bool {
+    let Pattern::Values { vars, rows } = &remaining[k].pattern else {
+        return false;
+    };
+    let alone = || {
+        let own = vars.iter().copied().collect();
+        remaining
+            .iter()
+            .enumerate()
+            .all(|(i, rp)| i == k || !pattern_shares_variables(&rp.pattern, &own))
+    };
+    !vars.is_empty() && vars.iter().all(|v| bound_vars.contains(v)) || rows.len() == 1 && alone()
+}
+
+/// The `VALUES` table that goes before the triple `remaining[k]`, which is then
+/// looked up by what the table lists: as many lookups as rows, whatever the
+/// triple is thought to have. An average tells nothing of one object: read
+/// first, all that is in a country comes before the two cities asked of.
+///
+/// A triple that starts from a node that is bound already is read from it, and
+/// the table tests what it finds. Its predicates are the exception: a node of
+/// few rows is read once for all of them, and one of many is not read whole
+/// (`join::by_node`).
+fn table_ahead_of(
+    k: usize,
+    remaining: &[RankedPattern],
+    bound_vars: &HashSet<VarId>,
+) -> Option<usize> {
+    let Pattern::Triple(tp) = &remaining[k].pattern else {
+        return None;
+    };
+    let free = |v: Option<VarId>| v.filter(|v| !bound_vars.contains(v));
+    let bound = |v: Option<VarId>| v.is_some_and(|v| bound_vars.contains(&v));
+    let named: Vec<VarId> = if bound(tp.s.as_var()) || bound(tp.o.as_var()) {
+        free(tp.p.as_var()).into_iter().collect()
+    } else {
+        [tp.s.as_var(), tp.p.as_var(), tp.o.as_var()]
+            .into_iter()
+            .filter_map(free)
+            .collect()
+    };
+    remaining.iter().position(|rp| {
+        matches!(&rp.pattern, Pattern::Values { vars, .. }
+            if !vars.is_empty() && vars.iter().all(|v| named.contains(v)))
+    })
 }
 
 /// Place the waiting pattern that leads from what is bound to a sub-SELECT
