@@ -3286,7 +3286,25 @@ fn reorder_greedy(
                 // fold region (see the comment on its `is_inner_join_member`),
                 // so a new order-sensitive arm here that is likewise an
                 // inner-join member must be checked against that fold.
+                // A BIND or UNWIND waits for no variable that nothing of the
+                // group binds: that one stays unbound wherever it is evaluated
+                // (`BIND(IF(?x = 1, ?y, ?none) AS ?z)`). Held back for it, it
+                // never became ready, and came after a left join that reads
+                // what it binds, which then matched everything.
+                let mut reads_unbindable = false;
+                if matches!(pattern, Pattern::Bind { .. } | Pattern::Unwind { .. }) {
+                    let read = required_vars.len();
+                    required_vars.retain(|v| {
+                        seed.schema.contains(v)
+                            || patterns
+                                .iter()
+                                .enumerate()
+                                .any(|(j, p)| j != i && p.produced_vars().contains(v))
+                    });
+                    reads_unbindable = required_vars.len() < read;
+                }
                 let order_sensitive = match pattern {
+                    _ if reads_unbindable && required_vars.is_empty() => true,
                     Pattern::Filter(_) => required_vars.is_empty(),
                     Pattern::Bind { expr, .. } => expr.contains_bnode(),
                     _ => false,
@@ -4691,6 +4709,32 @@ mod tests {
 
     fn optional(s: VarId, p_name: &str, o: VarId) -> Pattern {
         Pattern::Optional(vec![triple(s, p_name, o)])
+    }
+
+    /// A BIND that reads a variable nothing binds is not held back for it: what
+    /// reads its target, here through a second BIND, comes after it.
+    #[test]
+    fn a_bind_waits_for_no_variable_that_nothing_binds() {
+        let (s, o, none, key, t, x) = (VarId(0), VarId(1), VarId(2), VarId(3), VarId(4), VarId(5));
+        let bind = |var, reads: &[VarId]| Pattern::Bind {
+            var,
+            expr: Expression::call(
+                crate::ir::Function::Coalesce,
+                reads.iter().copied().map(Expression::Var).collect(),
+            ),
+        };
+        let patterns = vec![
+            triple(s, "p", o),
+            bind(key, &[o, none]),
+            bind(t, &[key]),
+            optional(t, "q", x),
+        ];
+        let reordered = reorder_patterns(&patterns, None, &HashSet::new());
+        assert_eq!(format!("{reordered:?}"), format!("{patterns:?}"));
+        // None of what it reads is ever bound: it stays where it is written.
+        let patterns = vec![triple(s, "p", o), bind(t, &[none]), optional(t, "q", x)];
+        let reordered = reorder_patterns(&patterns, None, &HashSet::new());
+        assert_eq!(format!("{reordered:?}"), format!("{patterns:?}"));
     }
 
     /// Well-designed: every variable the OPTIONAL shares with its group is

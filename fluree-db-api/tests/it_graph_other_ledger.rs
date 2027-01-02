@@ -203,6 +203,8 @@ async fn names_cross_into_the_other_ledger_and_back() {
             format!("?who o:lives ?c {{ {{ ?c o:name ?n }} UNION {{ GRAPH <{world}> {{ ?c w:name ?n }} }} }}"),
             format!("?who o:lives ?c GRAPH <{world}> {{ ?d w:name ?n FILTER(?c = ?d) }}"),
             format!("?own o:name ?name BIND(?own AS ?who) ?who o:lives ?c OPTIONAL {{ ?who o:lives ?c GRAPH <{world}> {{ ?c w:name ?n }} }}"),
+            // `?none` is bound by nothing: no reason to compute `?c` after what reads it.
+            format!("?who o:lives ?in BIND(IF(ISIRI(?in), ?in, ?none) AS ?key) BIND(IRI(STR(?key)) AS ?c) OPTIONAL {{ GRAPH <{world}> {{ ?c w:name ?n }} }}"),
             format!("{{ BIND(o:mine AS ?who) }} UNION {{ BIND(IRI(\"{OWN}yours\") AS ?who) }} OPTIONAL {{ ?who o:lives ?c . GRAPH <{world}> {{ ?c w:name ?n }} }}"),
             format!("?who (o:lives|o:none)+ ?c OPTIONAL {{ ?who o:lives ?c GRAPH <{world}> {{ ?c w:name ?n }} }}"),
         ] {
