@@ -553,3 +553,50 @@ async fn a_delete_reads_by_value_only_a_wide_slot_named_a_few_times() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// One reifier that says a great many facts, as a computed property's does:
+/// taking one of them back reads that one, whether or not its text carries a
+/// language tag, and leaves the others.
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_of_a_wide_reifier_is_taken_back_by_its_triple() {
+    let (store, _guard) = span_capture::init_test_tracing();
+    let site = fluree_db_transact::DELETE_POINT_READ_SITE;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let id = "it/delete-wide-reifier:main";
+    let ledger = fluree.create_ledger(id).await.expect("create");
+    let links: String = (0..2_000)
+        .map(|i| {
+            let tag = if i % 2 == 0 { "@en-GB" } else { "" };
+            format!("ex:a{i} ex:line \"{i} High Street\"{tag} . ex:computed rdf:reifies <<( ex:a{i} ex:line \"{i} High Street\"{tag} )>> .\n")
+        })
+        .collect();
+    let insert = format!(
+        "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nINSERT DATA {{ {links} }}"
+    );
+    apply(&fluree, ledger, Update::Sparql(insert.leak())).await;
+    support::rebuild_and_publish_index(&fluree, id).await;
+    let mut ledger = fluree.ledger(id).await.expect("reload");
+    // From the index, then beside changes not indexed yet; a tag is one
+    // whatever its case.
+    for (i, tag, retracted) in [
+        (4, "@en-GB", 1),
+        (5, "", 1),
+        (6, "@en-gb", 1),
+        (8, "@de", 0),
+        (4, "@en-GB", 0),
+    ] {
+        let delete = format!(
+            "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nDELETE DATA {{ ex:computed rdf:reifies <<( ex:a{i} ex:line \"{i} High Street\"{tag} )>> }}"
+        );
+        let before = store.find_events("fast-path outcome").len();
+        let r = apply(&fluree, ledger, Update::Sparql(delete.leak())).await;
+        let stamps: Vec<String> = store.find_events("fast-path outcome")[before..]
+            .iter()
+            .filter(|e| e.fields.get("site").map(String::as_str) == Some(site))
+            .filter_map(|e| e.fields.get("outcome").cloned())
+            .collect();
+        assert_eq!(r.receipt.retract_count, retracted, "{i}{tag}");
+        assert_eq!(stamps, ["proceed"], "{i}{tag}");
+        ledger = r.ledger;
+    }
+}

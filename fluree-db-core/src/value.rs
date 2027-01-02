@@ -135,7 +135,18 @@ pub struct TripleTermValue {
     pub p: Sid,
     pub o: FlakeValue,
     pub dt: Sid,
+    /// In its one stored form ([`crate::normalize_lang_tag`]), as a flake's
+    /// own tag is; [`TripleTermValue::new`] puts it there.
     pub lang: Option<String>,
+}
+
+impl TripleTermValue {
+    /// The term of `(s, p, o)`, its language tag brought to the form every
+    /// stored tag has, so one term written in two cases is one term.
+    pub fn new(s: Sid, p: Sid, o: FlakeValue, dt: Sid, lang: Option<&str>) -> Self {
+        let lang = lang.map(|tag| crate::normalize_lang_tag(tag).into_owned());
+        Self { s, p, o, dt, lang }
+    }
 }
 
 /// The shortest fixed-point rendering of `value` that `same` accepts.

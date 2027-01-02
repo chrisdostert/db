@@ -782,7 +782,7 @@ pub(crate) fn triple_binding<R: RowAccess>(
                     fluree_vocab::namespaces::RDF,
                     fluree_vocab::rdf_names::LANG_STRING,
                 ),
-                Some(tag.to_string()),
+                Some(&**tag),
             ),
         },
         other => match node(other) {
@@ -794,7 +794,7 @@ pub(crate) fn triple_binding<R: RowAccess>(
             None => return Ok(None),
         },
     };
-    let term = fluree_db_core::TripleTermValue { s, p, o, dt, lang };
+    let term = fluree_db_core::TripleTermValue::new(s, p, o, dt, lang);
     Ok(Some(Binding::Lit {
         val: fluree_db_core::FlakeValue::TripleTerm(Arc::new(term)),
         dtc: fluree_db_core::DatatypeConstraint::Explicit(

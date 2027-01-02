@@ -859,9 +859,9 @@ impl<'a> FlakeGenerator<'a> {
             .map(fluree_db_core::DatatypeConstraint::datatype);
         let (o, dt) = self.resolve_object(&term.o, explicit_dt, bindings, row)?;
         let lang = match (&term.dtc, &term.o) {
-            (Some(dtc), _) => dtc.lang_tag().map(str::to_string),
+            (Some(dtc), _) => dtc.lang_tag(),
             (None, TemplateTerm::Var(v)) => match bindings.get(row, *v) {
-                Some(Binding::Lit { dtc, .. }) => dtc.lang_tag().map(str::to_string),
+                Some(Binding::Lit { dtc, .. }) => dtc.lang_tag(),
                 _ => None,
             },
             _ => None,
@@ -874,7 +874,9 @@ impl<'a> FlakeGenerator<'a> {
         } else {
             dt
         };
-        Ok(Some(fluree_db_core::TripleTermValue { s, p, o, dt, lang }))
+        Ok(Some(fluree_db_core::TripleTermValue::new(
+            s, p, o, dt, lang,
+        )))
     }
 
     /// The Sid an upsert's blank node `label` skolemizes to.
@@ -953,13 +955,7 @@ pub(crate) fn reified_triple_link(
 ) -> Result<Flake> {
     let dt = dtc.datatype().clone();
     validate_value_dt_pair(&o, &dt)?;
-    let term = fluree_db_core::TripleTermValue {
-        s,
-        p,
-        o,
-        dt,
-        lang: dtc.lang_tag().map(str::to_string),
-    };
+    let term = fluree_db_core::TripleTermValue::new(s, p, o, dt, dtc.lang_tag());
     let reifies = fluree_db_core::rdf_reifies_sid().clone();
     let value = FlakeValue::TripleTerm(std::sync::Arc::new(term));
     let dt = fluree_db_core::triple_term_datatype_sid().clone();

@@ -361,12 +361,12 @@ fn same_term(stored: &Flake, intent: &Flake) -> bool {
 /// string has its own key type per tag or datatype, a bare number spans
 /// numeric types, and the kinds whose key can merge terms
 /// ([`IndexKeys`]) need the slot's keys. A triple term carries its object's
-/// datatype and is one handle, so it is found alone wherever its object's key
-/// is one term's; a tag compares without its case, so a tagged one is not.
+/// datatype and its tag in the tag's one form, and is one handle, so it is
+/// found alone wherever its object's key is one term's.
 fn point_keyable(f: &Flake) -> bool {
     match &f.o {
         FlakeValue::Ref(_) => true,
-        FlakeValue::TripleTerm(term) => term.lang.is_none() && !term.o.index_key_may_merge_terms(),
+        FlakeValue::TripleTerm(term) => !term.o.index_key_may_merge_terms(),
         FlakeValue::String(_) => lang_of(f).is_none() && f.dt == *crate::generate::DT_STRING,
         _ => false,
     }
@@ -3352,13 +3352,21 @@ mod tests {
     /// however narrow its predicate is on average, and answers the same.
     #[tokio::test]
     async fn a_slot_that_turns_out_wide_is_read_by_value() {
+        // Numbers and tagged text alike: a tag is part of the term's one key.
         let term = |i: i64| {
+            let (o, dt, lang) = if i % 2 == 0 {
+                let dt = Sid::new(fluree_vocab::namespaces::XSD, "integer");
+                (FlakeValue::Long(i), dt, None)
+            } else {
+                let text = FlakeValue::String(format!("{i} High Street"));
+                (text, lang_dt(), Some("en".to_string()))
+            };
             FlakeValue::TripleTerm(std::sync::Arc::new(fluree_db_core::TripleTermValue {
                 s: sid(&format!("s{i}")),
                 p: sid("q"),
-                o: FlakeValue::Long(i),
-                dt: Sid::new(fluree_vocab::namespaces::XSD, "integer"),
-                lang: None,
+                o,
+                dt,
+                lang,
             }))
         };
         let link = |i: i64, t: i64, op: bool| {

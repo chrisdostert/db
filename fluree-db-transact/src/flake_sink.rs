@@ -291,13 +291,7 @@ pub(crate) fn triple_term_value(
         ));
     };
     Ok(FlakeValue::TripleTerm(std::sync::Arc::new(
-        fluree_db_core::TripleTermValue {
-            s,
-            p,
-            o,
-            dt: dtc.datatype().clone(),
-            lang: dtc.lang_tag().map(str::to_string),
-        },
+        fluree_db_core::TripleTermValue::new(s, p, o, dtc.datatype().clone(), dtc.lang_tag()),
     )))
 }
 
