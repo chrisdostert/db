@@ -5,8 +5,6 @@
 
 #![cfg(feature = "native")]
 
-#[path = "support/span_capture.rs"]
-mod span_capture;
 mod support;
 
 use fluree_db_api::{
@@ -15,7 +13,7 @@ use fluree_db_api::{
 use fluree_db_query::analyze::QueryProfile;
 use serde_json::Value as JsonValue;
 use std::fmt::Write;
-use support::{build_and_publish_index, genesis_ledger, MemoryFluree};
+use support::{build_and_publish_index, genesis_ledger, span_capture, MemoryFluree};
 
 const LEDGER: &str = "backlog:main";
 /// The towns asked of: more than an estimate takes for few.

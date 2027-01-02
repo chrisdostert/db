@@ -331,18 +331,6 @@ async fn blank_node_subjects_compare_equal_across_representations() {
     assert_cases(&fluree, ledger_id, &cases).await;
 }
 
-async fn explain(
-    fluree: &fluree_db_api::Fluree,
-    view: &fluree_db_api::GraphDb,
-    query: &Query,
-) -> String {
-    let plan = match query {
-        Query::Sparql(q) => fluree.explain_sparql(view, q).await,
-        Query::JsonLd(q) => fluree.explain(view, q).await,
-    };
-    plan.expect("explain")["plan"]["physical"].to_string()
-}
-
 async fn run(
     fluree: &fluree_db_api::Fluree,
     view: &fluree_db_api::GraphDb,
