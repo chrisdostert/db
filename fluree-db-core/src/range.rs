@@ -29,11 +29,12 @@ use crate::overlay::{NoOverlay, OverlayProvider};
 use crate::sid::Sid;
 use crate::value::FlakeValue;
 
-/// Batch size constant for batched subject joins.
+/// The left rows a batched join takes at a time.
 ///
-/// When `NestedLoopJoinOperator` accumulates left rows for the batched seek path,
-/// it flushes after this many Sid-bearing left rows.
-pub const BATCHED_JOIN_SIZE: usize = 100_000;
+/// It holds them, and what they match, until the window is joined, and a chain
+/// of joins holds a window each. Six times as many joined no faster and held
+/// half a gigabyte more for one query.
+pub const BATCHED_JOIN_SIZE: usize = 16_384;
 
 /// Execute a range query on a database
 ///

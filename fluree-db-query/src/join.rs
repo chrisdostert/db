@@ -64,12 +64,12 @@ const BATCHED_KEY_MEMO_CAP: usize = 1 << 18;
 /// final flush with fewer rows than `extent / COLD_LANE_FLAKES_PER_ROW` runs
 /// per-row instead, where each row translates only its own matches.
 const COLD_LANE_FLAKES_PER_ROW: usize = 8;
-/// Matches the bound-object lane holds for one string object. A flush reads
-/// an object's matches whole, so a string shared by more subjects than this
+/// Matches the bound-object lane holds for one object that it does not read
+/// whole ([`object_probe_match_cap`]). One shared by more subjects than this
 /// goes to the per-row scan, which streams them and stops when its consumer
-/// does. A constant, not the row budget: an object takes the same path with
-/// and without a `LIMIT`.
-const OBJECT_PROBE_STRING_MATCH_CAP: usize = 1 << 16;
+/// does. A constant, not the row budget: the pages of one answer then take
+/// one path.
+const OBJECT_PROBE_MATCH_CAP: usize = 1 << 16;
 /// Matches the bound-object lane runs through inline operators between
 /// cancellation checks. A filter that rejects them builds no row to stop at.
 const OBJECT_PROBE_CANCEL_STRIDE: usize = 1 << 12;
@@ -81,13 +81,15 @@ type LaneKey = (u16, u64);
 /// The matches a bound-object flush holds for one object of `o_type`. Refs
 /// and triple-term handles are read whole: a join to a large class is drained
 /// far more often than it is sampled, and one walk serves every left row that
-/// shares the class.
-fn object_probe_match_cap(o_type: u16) -> usize {
+/// shares the class. Not while a `LIMIT` may be met by the first rows
+/// (`opening`): a large class is then streamed, as a common string is.
+fn object_probe_match_cap(o_type: u16, opening: bool) -> usize {
     use fluree_db_core::o_type::OType;
-    if o_type == OType::IRI_REF.as_u16() || o_type == OType::TRIPLE_TERM.as_u16() {
+    let whole = o_type == OType::IRI_REF.as_u16() || o_type == OType::TRIPLE_TERM.as_u16();
+    if whole && !opening {
         usize::MAX
     } else {
-        OBJECT_PROBE_STRING_MATCH_CAP
+        OBJECT_PROBE_MATCH_CAP
     }
 }
 
@@ -4068,7 +4070,7 @@ impl NestedLoopJoinOperator {
             for group in &groups {
                 let mut probe_ops =
                     overlay_ops.and_then(|ops| ObjectProbeOps::for_type(ops, group.o_type));
-                let cap = object_probe_match_cap(group.o_type);
+                let cap = object_probe_match_cap(group.o_type, self.flush_schedule.opening());
                 leaflets_read += for_each_object_probe_match(
                     ctx,
                     &store,

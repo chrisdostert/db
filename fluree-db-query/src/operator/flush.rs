@@ -114,6 +114,12 @@ impl FlushSchedule {
         self.size
     }
 
+    /// Whether a budgeted schedule is still in its first window: only as many
+    /// rows as the budget may be wanted.
+    pub(crate) fn opening(&self) -> bool {
+        self.stepped_first.is_some()
+    }
+
     /// Widen the next window; call after each flush.
     pub(crate) fn advance(&mut self) {
         let step = self.size.saturating_mul(FLUSH_GROWTH);

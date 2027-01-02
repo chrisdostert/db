@@ -701,6 +701,50 @@ async fn distinct_limit_stops_among_the_classes_a_path_finds() {
     );
 }
 
+/// A few Things of a large class are found without reading the class whole:
+/// past the cap its matches are streamed, as a common string's are, while a
+/// `LIMIT` may be met by the first.
+#[tokio::test]
+async fn limit_streams_a_class_of_many() {
+    const MANY: usize = (1 << 16) + 2_000;
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/large-classes-limit:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+    let graph: Vec<JsonValue> = (0..MANY)
+        .map(|i| json!({"@id": format!("ex:p{i}"), "@type": "ex:Kind0"}))
+        .collect();
+    fluree
+        .insert(ledger, &json!({"@context": ctx(), "@graph": graph}))
+        .await
+        .expect("seed");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex");
+    let view = fluree.db(ledger_id).await.expect("view");
+    let ask = |limit: &str| {
+        format!(
+            "PREFIX ex: <http://example.org/ns/> SELECT DISTINCT ?t WHERE {{ \
+             VALUES ?k {{ ex:Kind0 ex:Kind1 }} ?t a ?k }} {limit}"
+        )
+    };
+    let (spans, guard) = span_capture::init_test_tracing();
+    let some = fluree.query(&view, &ask("LIMIT 5")).await.expect("query");
+    drop(guard);
+    assert_eq!(some.row_count(), 5);
+    let held: usize = spans
+        .find_events("join batched object flush complete")
+        .iter()
+        .map(|e| e.fields["matched_rows"].parse::<usize>().expect("rows"))
+        .sum();
+    assert_eq!(held, 0, "held {held} Things for five");
+    let all = fluree.query(&view, &ask("")).await.expect("query");
+    assert_eq!(all.row_count(), MANY);
+    let most = format!("LIMIT {}", MANY + 1);
+    let most = fluree.query(&view, &ask(&most)).await.expect("query");
+    assert_eq!(most.row_count(), MANY);
+}
+
 /// A bound-object probe reads only the leaflets holding its objects, so a
 /// `LIMIT` sizes its first window directly. Holding back a 1,024-row window
 /// per join would drain far more of the driving scan than the rows asked for;
