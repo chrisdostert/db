@@ -651,6 +651,158 @@ async fn probe_helpers_merge_novelty() {
     }
 }
 
+/// A literal in a query always says its datatype, and may say its language.
+/// The lanes that read by subject test both, with the value: each form of one
+/// word matches only itself, indexed or novel, and none of them has the
+/// literal's whole partition read to answer for a few subjects.
+#[tokio::test]
+async fn subject_probes_test_a_literals_datatype_and_language() {
+    const PREFIXES: &str = "@prefix ex: <http://example.org/ns/> .\n\
+                            @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+    // Each form, and the subjects of batch "k" that carry it.
+    const FORMS: &[(&str, &[&str])] = &[
+        (r#""done""#, &["plain", "all", "late-plain"]),
+        (r#""done"@en"#, &["en", "all", "late-en"]),
+        (r#""done"@de"#, &["de", "all"]),
+        (r#""done"^^ex:word"#, &["word", "all"]),
+        (r#""5"^^xsd:integer"#, &["int", "all", "late-int"]),
+        (r#""5.0"^^xsd:decimal"#, &["dec", "all"]),
+        (r#""5.0e0"^^xsd:double"#, &["dbl", "all"]),
+        (r#""5"^^xsd:long"#, &["long", "all"]),
+        (r#""2026-12-30T00:00:00Z"^^xsd:dateTime"#, &["time", "all"]),
+        (r#""absent""#, &[]),
+        (r#""done"@fr"#, &[]),
+    ];
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/probe-literal-datatypes:main";
+    let ledger = genesis_ledger_for_fluree(&fluree, ledger_id).await;
+
+    let mut base = PREFIXES.to_string();
+    for (form, subjects) in FORMS {
+        for subject in subjects.iter().filter(|s| !s.starts_with("late-")) {
+            base += &format!("ex:{subject} ex:state {form} .\n");
+        }
+        // The literal alone names many more subjects than the batch does.
+        if !subjects.is_empty() {
+            for n in 0..40 {
+                base += &format!("ex:pad-{n} ex:state {form} ; ex:batch \"other\" .\n");
+            }
+        }
+    }
+    for subject in [
+        "plain", "en", "de", "word", "int", "dec", "dbl", "long", "time", "all", "gone",
+    ] {
+        base += &format!("ex:{subject} ex:batch \"k\" ; ex:out \"{subject}\" .\n");
+        base += &format!("ex:hub ex:holds ex:{subject} .\n");
+    }
+    base += "ex:gone ex:state \"done\" .\n";
+    let receipt = fluree.insert_turtle(ledger, &base).await.expect("base");
+    fluree
+        .reindex(ledger_id, ReindexOptions::default())
+        .await
+        .expect("reindex base");
+
+    let receipt = fluree
+        .update(
+            receipt.ledger,
+            &json!({
+                "@context": ctx(),
+                "delete": {"@id": "ex:gone", "ex:state": "done"}
+            }),
+        )
+        .await
+        .expect("retract");
+    let mut tail = PREFIXES.to_string();
+    for (form, subjects) in FORMS {
+        for subject in subjects.iter().filter(|s| s.starts_with("late-")) {
+            tail += &format!(
+                "ex:{subject} ex:state {form} ; ex:batch \"k\" ; ex:out \"{subject}\" .\n\
+                 ex:hub ex:holds ex:{subject} .\n"
+            );
+        }
+    }
+    fluree
+        .insert_turtle(receipt.ledger, &tail)
+        .await
+        .expect("tail");
+
+    for indexed in [false, true] {
+        if indexed {
+            fluree
+                .reindex(ledger_id, ReindexOptions::default())
+                .await
+                .expect("reindex all");
+        }
+        let view = fluree.db(ledger_id).await.expect("view");
+        for (form, subjects) in FORMS {
+            let mut expected: Vec<_> = subjects.iter().map(|s| json!([s])).collect();
+            expected.sort_by_key(ToString::to_string);
+            for (lane, pattern) in [
+                (
+                    "property join",
+                    format!("?s ex:batch \"k\" ; ex:state {form} ; ex:out ?out ."),
+                ),
+                (
+                    "exists",
+                    format!("ex:hub ex:holds ?s . ?s ex:state {form} . ?s ex:out ?out ."),
+                ),
+            ] {
+                let query = format!(
+                    "PREFIX ex: <http://example.org/ns/>
+                     PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                     SELECT ?out WHERE {{ {pattern} }}"
+                );
+                let (spans, guard) = span_capture::init_test_tracing();
+                let result = fluree
+                    .query(&view, QueryInput::Sparql(&query))
+                    .await
+                    .expect("query");
+                drop(guard);
+                let rows = result.to_jsonld(&view.snapshot).expect("to_jsonld");
+                let mut rows: Vec<_> = rows
+                    .as_array()
+                    .expect("rows")
+                    .iter()
+                    .map(|row| match row {
+                        serde_json::Value::Array(_) => row.clone(),
+                        one => json!([one]),
+                    })
+                    .collect();
+                rows.sort_by_key(ToString::to_string);
+                assert_eq!(rows, expected, "{lane}, {form}, indexed {indexed}");
+                if lane == "property join" && !subjects.is_empty() {
+                    let done = spans.find_events("property_join: complete");
+                    assert!(
+                        done.iter()
+                            .any(
+                                |e| ["used_spot_star_walk", "used_batched_probe"]
+                                    .iter()
+                                    .any(|used| e.fields.get(*used).map(String::as_str)
+                                        == Some("true"))
+                            ),
+                        "{form}, indexed {indexed}: the literal is tested by subject: {done:?}"
+                    );
+                }
+            }
+
+            // "all" carries every form, and each form matches it once.
+            let query = format!(
+                "PREFIX ex: <http://example.org/ns/>
+                 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                 SELECT ?s WHERE {{ ex:hub ex:holds ?s . OPTIONAL {{ ?s ex:state {form} }} }}"
+            );
+            let (spans, guard) = span_capture::init_test_tracing();
+            let rows = run_query(&fluree, &view, &query).await;
+            drop(guard);
+            assert_eq!(rows.len(), 14, "optional, {form}, indexed {indexed}");
+            assert!(
+                spans.has_event("optional batched probe complete"),
+                "{form}, indexed {indexed}: an optional literal is tested by subject"
+            );
+        }
+    }
+}
+
 /// Differential test for the bound-object (OPST) lane under novelty: retracts
 /// suppress matched base rows (including multi-entry `@list` refs, whose
 /// retract identity lives in `o_i` — the column the lane's narrow projection

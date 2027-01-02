@@ -617,7 +617,7 @@ fn collect_grouped_single_triple_optionals(
         let Some(o_var) = triple.o.as_var() else {
             break;
         };
-        if triple.dtc.is_some() || !triple.p_bound() {
+        if !triple.p_bound() {
             break;
         }
         if !required_schema.contains(&s_var) || required_schema.contains(&o_var) {

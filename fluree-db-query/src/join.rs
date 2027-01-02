@@ -39,7 +39,9 @@ use fluree_db_core::clock::Instant;
 use fluree_db_core::o_type::OType;
 use fluree_db_core::subject_id::SubjectId;
 use fluree_db_core::value_id::ObjKind;
-use fluree_db_core::{DatatypeDictId, GraphId, IndexType, ObjectBounds, Sid, BATCHED_JOIN_SIZE};
+use fluree_db_core::{
+    DatatypeConstraint, DatatypeDictId, GraphId, IndexType, ObjectBounds, Sid, BATCHED_JOIN_SIZE,
+};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -481,6 +483,8 @@ pub(crate) struct SpotStarPredicateParams<'a> {
     pub pred_sid: Sid,
     pub object_bounds: Option<&'a ObjectBounds>,
     pub bound_object: Option<&'a Term>,
+    /// The object's datatype, or language, where the pattern says it.
+    pub dtc: Option<&'a DatatypeConstraint>,
     pub emit_object: bool,
 }
 
@@ -960,6 +964,19 @@ fn is_batched_object_eligible(
         && no_constraint
 }
 
+/// Whether a subject probe tests what `dtc` asks of `object`: of a value, its
+/// datatype and language ([`probe_object_passes`]). An IRI has none, so only
+/// the `@id` a `f:reifies*` chain tags its constant ref with, to have the
+/// lookup key encoded as a ref, asks nothing more of it.
+pub(crate) fn probe_tests_datatype(object: &Term, dtc: Option<&DatatypeConstraint>) -> bool {
+    match (object, dtc) {
+        (Term::Sid(_) | Term::Iri(_), Some(dtc)) => {
+            *dtc.datatype() == fluree_db_core::edge::id_datatype_sid()
+        }
+        _ => true,
+    }
+}
+
 /// Check if the right pattern is eligible for a batched subject existence join.
 ///
 /// Eligible patterns have shape: `(?s, fixed_p, fixed_o)` where subject is bound
@@ -979,22 +996,9 @@ fn is_batched_subject_exists_eligible(
     let no_obj_bind = !bind_instructions
         .iter()
         .any(|b| b.position == PatternPosition::Object);
-    // An `f:reifies*` chain tags a constant ref object with an explicit `@id`
-    // datatype so the lookup key encodes as a ref. The probe compares a ref
-    // constant against ref values only (`term_matches_probe_value`), so that
-    // constraint is already enforced and must not cost the lane: without it
-    // every reifier candidate of a predicate-only or object-bound quoted
-    // triple opened its own point scan.
-    let no_constraint = match &right_pattern.dtc {
-        None => true,
-        Some(fluree_db_core::DatatypeConstraint::Explicit(dt)) => {
-            matches!(&right_pattern.o, Term::Sid(_) | Term::Iri(_))
-                && *dt == fluree_db_core::edge::id_datatype_sid()
-        }
-        Some(_) => false,
-    };
+    let tested = probe_tests_datatype(&right_pattern.o, right_pattern.dtc.as_ref());
 
-    has_subject_bind && pred_fixed && obj_fixed && no_obj_bind && no_constraint
+    has_subject_bind && pred_fixed && obj_fixed && no_obj_bind && tested
 }
 
 /// Check if the right pattern is eligible for a batched subject–object pair
@@ -4249,6 +4253,7 @@ impl NestedLoopJoinOperator {
                     subject_ids: unique_s_ids,
                     object_bounds: None,
                     bound_object: Some(&self.right_pattern.o),
+                    dtc: self.right_pattern.dtc.as_ref(),
                     emit_object: true,
                     dict_overlay: dict_overlay.as_ref(),
                 },
@@ -4438,6 +4443,7 @@ impl NestedLoopJoinOperator {
                     subject_ids: &unique_s_ids,
                     object_bounds: None,
                     bound_object: Some(&self.right_pattern.o),
+                    dtc: self.right_pattern.dtc.as_ref(),
                     emit_object: false,
                     dict_overlay: dict_overlay.as_ref(),
                 },
@@ -4612,6 +4618,30 @@ fn term_matches_probe_value(
         }
         Term::Value(value) => decoded == value,
     }
+}
+
+/// Whether an object read on a batched subject lane passes the pattern's
+/// bounds, and is its term, of its datatype and language: what a scan of the
+/// pattern would have kept.
+fn probe_object_passes(
+    ctx: &ExecutionContext<'_>,
+    store: &BinaryIndexStore,
+    bounds: Option<&ObjectBounds>,
+    term: Option<&Term>,
+    dtc: Option<&DatatypeConstraint>,
+    o_type: u16,
+    decoded: &fluree_db_core::FlakeValue,
+) -> bool {
+    bounds.is_none_or(|bounds| bounds.matches_encoded(decoded, OType::from_u16(o_type)))
+        && term.is_none_or(|term| term_matches_probe_value(ctx, term, decoded))
+        && dtc.is_none_or(|dtc| {
+            let asked =
+                crate::binary_scan::datatype_in_snapshot(ctx, ctx.active_snapshot, dtc.datatype());
+            store.resolve_datatype_sid_for_value(o_type, decoded) == Some(asked)
+                && dtc
+                    .lang_tag()
+                    .is_none_or(|tag| store.resolve_lang_tag(o_type) == Some(tag))
+        })
 }
 
 /// The raw subject id a batched lane keys a left binding on. Decoded
@@ -5242,7 +5272,7 @@ fn subject_probe_row_object(
     verdicts: &mut ObjectVerdicts,
 ) -> Result<Option<Option<Binding>>> {
     let o_key = batch.o_key.get(row);
-    if params.object_bounds.is_some() || params.bound_object.is_some() {
+    if params.object_bounds.is_some() || params.bound_object.is_some() || params.dtc.is_some() {
         let passes = verdicts.verdict(o_type, o_key, || {
             let decoded = store
                 .decode_value_v3(o_type, o_key, p_id, ctx.binary_g_id)
@@ -5251,12 +5281,15 @@ fn subject_probe_row_object(
                         "decode_value_v3 (batched subject probe filter): {e}"
                     ))
                 })?;
-            Ok(params
-                .object_bounds
-                .is_none_or(|bounds| bounds.matches_encoded(&decoded, OType::from_u16(o_type)))
-                && params
-                    .bound_object
-                    .is_none_or(|term| term_matches_probe_value(ctx, term, &decoded)))
+            Ok(probe_object_passes(
+                ctx,
+                store,
+                params.object_bounds,
+                params.bound_object,
+                params.dtc,
+                o_type,
+                &decoded,
+            ))
         })?;
         if !passes {
             return Ok(None);
@@ -5654,6 +5687,8 @@ pub(crate) struct SubjectProbeParams<'a> {
     pub subject_ids: &'a [u64],
     pub object_bounds: Option<&'a ObjectBounds>,
     pub bound_object: Option<&'a Term>,
+    /// The object's datatype, or language, where the pattern says it.
+    pub dtc: Option<&'a DatatypeConstraint>,
     pub emit_object: bool,
     pub dict_overlay: Option<&'a crate::dict_overlay::DictOverlay>,
 }
@@ -5876,7 +5911,10 @@ fn batched_subject_probe_binary_uncharged(
     if let Some(probe) = probe_ops {
         for &s_id in &unique_s_ids {
             probe.drain_asserts_for_subject(s_id, |op| {
-                if params.object_bounds.is_some() || params.bound_object.is_some() {
+                if params.object_bounds.is_some()
+                    || params.bound_object.is_some()
+                    || params.dtc.is_some()
+                {
                     let decoded = decode_overlay_object(
                         ctx,
                         store,
@@ -5885,15 +5923,16 @@ fn batched_subject_probe_binary_uncharged(
                         op.o_type,
                         op.o_key,
                     )?;
-                    if let Some(bounds) = params.object_bounds {
-                        if !bounds.matches_encoded(&decoded, OType::from_u16(op.o_type)) {
-                            return Ok(());
-                        }
-                    }
-                    if let Some(term) = params.bound_object {
-                        if !term_matches_probe_value(ctx, term, &decoded) {
-                            return Ok(());
-                        }
+                    if !probe_object_passes(
+                        ctx,
+                        store,
+                        params.object_bounds,
+                        params.bound_object,
+                        params.dtc,
+                        op.o_type,
+                        &decoded,
+                    ) {
+                        return Ok(());
                     }
                 }
                 let object = if params.emit_object {
@@ -6137,6 +6176,7 @@ pub(crate) fn batched_subject_star_spot(
                 pred_sid: p.pred_sid.clone(),
                 object_bounds: bounds.as_ref().or(p.object_bounds),
                 bound_object: p.bound_object,
+                dtc: p.dtc,
                 emit_object: p.emit_object,
             })
             .collect();
@@ -6303,7 +6343,10 @@ fn batched_subject_star_spot_uncharged(
                         }
                     }
 
-                    if predicate.object_bounds.is_some() || predicate.bound_object.is_some() {
+                    if predicate.object_bounds.is_some()
+                        || predicate.bound_object.is_some()
+                        || predicate.dtc.is_some()
+                    {
                         let decoded = store
                             .decode_value_v3(o_type_val, o_key_val, p_id, ctx.binary_g_id)
                             .map_err(|e| {
@@ -6311,15 +6354,16 @@ fn batched_subject_star_spot_uncharged(
                                     "decode_value_v3 (batched spot star filter): {e}"
                                 ))
                             })?;
-                        if let Some(bounds) = predicate.object_bounds {
-                            if !bounds.matches_encoded(&decoded, OType::from_u16(o_type_val)) {
-                                continue;
-                            }
-                        }
-                        if let Some(term) = predicate.bound_object {
-                            if !term_matches_probe_value(ctx, term, &decoded) {
-                                continue;
-                            }
+                        if !probe_object_passes(
+                            ctx,
+                            store,
+                            predicate.object_bounds,
+                            predicate.bound_object,
+                            predicate.dtc,
+                            o_type_val,
+                            &decoded,
+                        ) {
+                            continue;
                         }
                     }
 
@@ -6365,7 +6409,10 @@ fn batched_subject_star_spot_uncharged(
                 let Some(predicate) = predicates_by_id.get(&op.p_id).copied() else {
                     return Ok(());
                 };
-                if predicate.object_bounds.is_some() || predicate.bound_object.is_some() {
+                if predicate.object_bounds.is_some()
+                    || predicate.bound_object.is_some()
+                    || predicate.dtc.is_some()
+                {
                     let decoded = decode_overlay_object(
                         ctx,
                         store,
@@ -6374,15 +6421,16 @@ fn batched_subject_star_spot_uncharged(
                         op.o_type,
                         op.o_key,
                     )?;
-                    if let Some(bounds) = predicate.object_bounds {
-                        if !bounds.matches_encoded(&decoded, OType::from_u16(op.o_type)) {
-                            return Ok(());
-                        }
-                    }
-                    if let Some(term) = predicate.bound_object {
-                        if !term_matches_probe_value(ctx, term, &decoded) {
-                            return Ok(());
-                        }
+                    if !probe_object_passes(
+                        ctx,
+                        store,
+                        predicate.object_bounds,
+                        predicate.bound_object,
+                        predicate.dtc,
+                        op.o_type,
+                        &decoded,
+                    ) {
+                        return Ok(());
                     }
                 }
                 let object = if predicate.emit_object {
