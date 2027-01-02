@@ -210,3 +210,53 @@ async fn a_filter_naming_iris_reads_only_their_rows_and_answers_the_same() {
         wide.join("\n")
     );
 }
+
+/// Things that are known lead to their classes and to what is on the map of
+/// them, however many they are: never everything of any of those classes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn known_things_lead_a_walk_to_their_classes() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let context = json!({
+        "ex": "http://example.org/",
+        "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    });
+    let wkt = |text: String| json!({"@value": text, "@type": "http://www.opengis.net/ont/geosparql#wktLiteral"});
+    let mut graph: Vec<JsonValue> = (0..5)
+        .map(|k| json!({"@id": format!("ex:Kind{k}"), "rdfs:subClassOf": {"@id": "ex:City"}}))
+        .collect();
+    for i in 0..PEOPLE {
+        let (x, y) = ((i % 50) as f64, (i / 50) as f64);
+        let (e, n) = (x + 0.5, y + 0.5);
+        graph.push(json!({
+            "@id": format!("ex:p{i}"),
+            "@type": format!("ex:Kind{}", i % 5),
+            "ex:boundary": wkt(format!("POLYGON(({x} {y}, {e} {y}, {e} {n}, {x} {n}, {x} {y}))")),
+        }));
+        graph.push(json!({
+            "@id": format!("ex:a{i}"),
+            "@type": if i % 2 == 0 { "ex:Airport" } else { "ex:Harbor" },
+            "ex:location": wkt(format!("POINT({} {})", x + 0.25, y + 0.25)),
+        }));
+    }
+    let ledger = genesis_ledger(&fluree, LEDGER).await;
+    let graph = json!({"@context": context, "@graph": graph});
+    fluree.insert(ledger, &graph).await.expect("seed");
+    build_and_publish_index(&fluree, LEDGER).await;
+    let view = fluree.db(LEDGER).await.expect("view");
+
+    // Fewer and more Things than the hundred a walk is guessed to find.
+    for known in [50, 150] {
+        let things: Vec<String> = (0..known).map(|i| format!("ex:p{i}")).collect();
+        let body = format!(
+            "VALUES ?o {{ {} }} ?s a ?its . VALUES ?its {{ ex:Airport ex:Harbor }} ?s ex:location ?here . \
+             ?kind <http://www.w3.org/2000/01/rdf-schema#subClassOf>* ex:City . \
+             ?o a ?kind . ?o ex:boundary ?line . \
+             FILTER(<http://www.opengis.net/def/function/geosparql/sfContains>(?line, ?here))",
+            things.join(" ")
+        );
+        let (answer, plan) = rows(&fluree, &view, &body).await;
+        assert_eq!(answer.len(), known);
+        let widest = widest(&plan);
+        assert!(widest <= 2 * FEW, "{known} known: {widest} rows\n{plan:#}");
+    }
+}

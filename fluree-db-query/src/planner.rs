@@ -3728,10 +3728,12 @@ fn scans(pattern: &Pattern, bound: &HashSet<VarId>) -> bool {
 /// rows its predicates are thought to have: a predicate read whole reads all
 /// it has since the index too, which the first read after a commit sorts.
 ///
-/// A triple gives way to that table too where it leads to far more
+/// A triple or a path gives way to that table too where it leads to far more
 /// ([`beats_today`]) before the table can narrow it: of what five hundred
 /// Things are said to be by one source, its two hundred reports are the fewer
 /// rows, and all that they ever said comes before the first Thing is looked at.
+/// The classes under one are fewer than five hundred Things, and all that is of
+/// any of them comes before those.
 /// One that binds what the table lists is narrowed by it at once, and stays.
 fn keep_table_that_leads_to_least(
     pool: Vec<usize>,
@@ -3769,7 +3771,10 @@ fn keep_table_that_leads_to_least(
     let leads_to_more = |k: usize| {
         stats.is_some()
             && least.is_finite()
-            && matches!(remaining[k].pattern, Pattern::Triple(_))
+            && matches!(
+                remaining[k].pattern,
+                Pattern::Triple(_) | Pattern::PropertyPath(_)
+            )
             && !pattern_shares_variables(&remaining[k].pattern, &listed)
             && leads_to(k, Some(&listed), remaining, bound_vars, stats, deferred)
                 .is_some_and(|rows| beats_today(least, rows))
