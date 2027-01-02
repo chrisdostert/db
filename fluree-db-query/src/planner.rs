@@ -1384,18 +1384,7 @@ pub fn estimate_pattern(
         }
 
         Pattern::PropertyPath(pp) => {
-            // Anchored at a bound endpoint => a bounded closure from a fixed node,
-            // not a full predicate scan. Estimating it as a world scan made reorder
-            // drive a high-cardinality join predicate first (issue #1287).
-            let anchored = |r: &Ref| match r {
-                Ref::Var(v) => bound_vars.contains(v),
-                _ => true, // constant Sid/Iri endpoint
-            };
-            let row_count = if anchored(&pp.subject) || anchored(&pp.object) {
-                ANCHORED_PROPERTY_PATH_SELECTIVITY
-            } else {
-                DEFAULT_PROPERTY_SCAN_SELECTIVITY
-            };
+            let row_count = path_rows(pp, bound_vars);
             PatternEstimate::Source { row_count }
         }
 
@@ -1459,6 +1448,25 @@ pub fn estimate_pattern(
         Pattern::DefaultGraphSource { patterns, .. } => PatternEstimate::Source {
             row_count: estimate_branch_cardinality_from(patterns, bound_vars, stats),
         },
+    }
+}
+
+/// Whether `pp` starts from a node that is known: a constant at one end, or
+/// what one of `bound` is.
+fn path_anchored(pp: &crate::ir::PropertyPathPattern, bound: &HashSet<VarId>) -> bool {
+    [&pp.subject, &pp.object]
+        .into_iter()
+        .any(|end| end.as_var().is_none_or(|v| bound.contains(&v)))
+}
+
+/// The rows of `pp` for each row that binds `bound`. From a node that is
+/// known, what it reaches, not a scan of the predicate: estimated as one, a
+/// high-cardinality predicate beside it was read first (issue #1287).
+fn path_rows(pp: &crate::ir::PropertyPathPattern, bound: &HashSet<VarId>) -> f64 {
+    if path_anchored(pp, bound) {
+        ANCHORED_PROPERTY_PATH_SELECTIVITY
+    } else {
+        DEFAULT_PROPERTY_SCAN_SELECTIVITY
     }
 }
 
@@ -1657,12 +1665,28 @@ const CORRELATED_GRAPH_ROW_COST: f64 = 2.0;
 /// [`CORRELATED_GRAPH_ROW_COST`], so it seeds unless another candidate is
 /// clearly smaller. Only for the seed: once rows are bound, the block runs
 /// per row wherever it is placed.
+///
+/// So with what walks a path from a constant ([`walks_from_constant`]): it is
+/// walked once as the seed, and again for every row of any other. Ranked by its
+/// rows alone, two paths in a row (`<s> p+/q/p+ ?o`) were thought to find more
+/// than all of `p` holds, which was read whole, and they walked for each.
 fn seed_rank_rows(pattern: &Pattern, row_count: f64, stats: Option<&StatsView>) -> f64 {
     match pattern {
         Pattern::Graph { name, .. } if graph_scope_stats(name, stats).is_some() => {
             row_count / CORRELATED_GRAPH_ROW_COST
         }
+        _ if walks_from_constant(pattern) => row_count / ANCHORED_PROPERTY_PATH_SELECTIVITY,
         _ => row_count,
+    }
+}
+
+/// Whether `pattern` walks a path from a constant: one itself, or a `UNION`
+/// with a branch that does.
+fn walks_from_constant(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::PropertyPath(pp) => path_anchored(pp, &HashSet::new()),
+        Pattern::Union(branches) => branches.iter().flatten().any(walks_from_constant),
+        _ => false,
     }
 }
 
@@ -1704,10 +1728,25 @@ pub(crate) fn estimate_branch_cardinality_from(
     let (terms, others): (Vec<&Pattern>, Vec<&Pattern>) = patterns
         .iter()
         .partition(|p| matches!(p, Pattern::TermComponents(_)));
+    // The paths nothing leads to yet: each starts from what a later pattern
+    // finds, as it will when it runs, not from every node there is.
+    let mut waiting: Vec<&crate::ir::PropertyPathPattern> = Vec::new();
+    // The rows those now led to make of each row, and what they bind.
+    let led_to = |waiting: &mut Vec<&crate::ir::PropertyPathPattern>,
+                  bound_vars: &mut HashSet<VarId>| {
+        let mut rows = HIGHLY_SELECTIVE;
+        while let Some(i) = waiting.iter().position(|pp| path_anchored(pp, bound_vars)) {
+            let pp = waiting.remove(i);
+            rows *= path_rows(pp, bound_vars);
+            bound_vars.extend(pp.produced_vars());
+        }
+        rows
+    };
 
     for p in others.into_iter().chain(terms) {
         match p {
             Pattern::Triple(tp) => triples.push(tp),
+            Pattern::PropertyPath(pp) if !path_anchored(pp, &bound_vars) => waiting.push(pp),
             Pattern::TermComponents(tc)
                 if links.contains(&tc.term)
                     && matches!(
@@ -1738,7 +1777,13 @@ pub(crate) fn estimate_branch_cardinality_from(
         }
     }
 
+    non_triple_estimate *= led_to(&mut waiting, &mut bound_vars);
     if triples.is_empty() {
+        for pp in std::mem::take(&mut waiting) {
+            has_sized_source = true;
+            non_triple_estimate *= path_rows(pp, &bound_vars);
+            bound_vars.extend(pp.produced_vars());
+        }
         // A branch made ONLY of sized sources already knows its own cardinality —
         // multiplying by the unknown-scan default would invent rows that are not
         // there. This is the common shape of a chained UNION: `{A} UNION {B} UNION
@@ -1791,10 +1836,16 @@ pub(crate) fn estimate_branch_cardinality_from(
 
     // Multiplicative model: each subsequent triple's contribution depends on
     // which variables are now bound from previous triples
+    running *= led_to(&mut waiting, &mut bound_vars);
     for tp in sorted_triples.iter().skip(1) {
         let expansion = estimate_triple_row_count(tp, &bound_vars, stats);
         running *= expansion;
         bind(tp, &mut bound_vars);
+        running *= led_to(&mut waiting, &mut bound_vars);
+    }
+    for pp in waiting {
+        running *= path_rows(pp, &bound_vars);
+        bound_vars.extend(pp.produced_vars());
     }
 
     let mut rows = running * non_triple_estimate;
