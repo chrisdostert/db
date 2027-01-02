@@ -1108,6 +1108,13 @@ path = "tests/it_unchanged_predicate_novelty.rs"
 required-features = ["native"]
 
 # Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill
+# switch AND counts the scans a question opens via span capture.
+[[test]]
+name = "it_query_unindexed_backlog"
+path = "tests/it_query_unindexed_backlog.rs"
+required-features = ["native"]
+
+# Standalone (NOT in a grp_ bin): toggles the process-global fast-path kill
 # switch AND asserts membership-join routing via span capture.
 [[test]]
 name = "it_membership_join_list_rows"

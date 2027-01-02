@@ -65,29 +65,11 @@ async fn distinct_limit_stops_a_chain_after_one_small_probe() {
         "expected one small probe, consumed {input_rows} rows: {events:?}"
     );
 
-    // The hint is a planning choice: full drains and blocking modifiers keep
-    // the hash join, including COUNT whose *output* has just one row.
     let chain = "PREFIX ex: <http://example.org/ns/> SELECT DISTINCT ?p ?fof \
                  WHERE { ?p ex:knows ?f . ?f ex:knows ?fof }";
-    for query in [
-        chain.to_string(),
-        format!("{chain} ORDER BY ?p LIMIT 1"),
-        format!("{chain} OFFSET 10000 LIMIT 1"),
-        "PREFIX ex: <http://example.org/ns/> SELECT (COUNT(*) AS ?n) \
-         WHERE { ?p ex:knows ?f . ?f ex:knows ?fof } LIMIT 1"
-            .to_string(),
-    ] {
-        let plan = fluree.explain_sparql(&view, &query).await.expect("explain");
-        assert!(
-            plan["plan"]["physical"]
-                .to_string()
-                .contains("HashJoinOperator"),
-            "{plan}"
-        );
-    }
 
     // OFFSET slices the streaming result, and each returned pair follows the
-    // two edges. No reliance on the unrelated full-drain hash join's order.
+    // two edges.
     let prefix = rows(&fluree, &view, &format!("{chain} LIMIT 20")).await;
     assert_eq!(
         rows(&fluree, &view, &format!("{chain} OFFSET 5 LIMIT 10")).await,
@@ -104,29 +86,14 @@ async fn distinct_limit_stops_a_chain_after_one_small_probe() {
         assert_eq!(row[1], format!("ex:p{}", (p + 2) % PEOPLE));
     }
 
-    // Known low-cardinality projections cannot fill LIMIT: keep throughput
-    // planning rather than replacing the hash join for an unattainable prefix.
+    // Projections with too few distinct values to fill LIMIT still answer whole.
     let buckets = "PREFIX ex: <http://example.org/ns/> SELECT DISTINCT ?b \
                    WHERE { ?p ex:knows ?f . ?f ex:bucket ?b } LIMIT 4";
-    let plan = fluree.explain_sparql(&view, buckets).await.unwrap();
-    assert!(
-        plan["plan"]["physical"]
-            .to_string()
-            .contains("HashJoinOperator"),
-        "{plan}"
-    );
     let mut got = rows(&fluree, &view, buckets).await;
     got.sort_by_key(ToString::to_string);
     assert_eq!(got, vec![json!([0]), json!([1]), json!([2])]);
 
     let offset_buckets = buckets.replace("LIMIT 4", "OFFSET 3 LIMIT 1");
-    let plan = fluree.explain_sparql(&view, &offset_buckets).await.unwrap();
-    assert!(
-        plan["plan"]["physical"]
-            .to_string()
-            .contains("HashJoinOperator"),
-        "OFFSET must contribute to the requested prefix: {plan}"
-    );
     assert!(rows(&fluree, &view, &offset_buckets).await.is_empty());
 
     // A computed projection has no NDV estimate, so it keeps the startup hint.
@@ -201,9 +168,9 @@ async fn distinct_over_an_optional_keeps_the_full_drain_plan() {
         .expect("reindex");
     let view = fluree.db(ledger_id).await.expect("view");
 
-    let sparql = |select: &str, modifiers: &str| {
+    let sparql = |modifiers: &str| {
         format!(
-            "PREFIX ex: <http://example.org/ns/> SELECT {select} WHERE {{ \
+            "PREFIX ex: <http://example.org/ns/> SELECT DISTINCT ?b WHERE {{ \
              ?p ex:knows ?f . ?f ex:knows ?fof OPTIONAL {{ ?fof ex:bucket ?b }} }} {modifiers}"
         )
     };
@@ -214,24 +181,20 @@ async fn distinct_over_an_optional_keeps_the_full_drain_plan() {
             join_operators(&plan)
         }
     };
-    let drain = explain(sparql("DISTINCT ?b", "")).await;
+    let drain = explain(sparql("")).await;
     assert!(!drain.is_empty(), "expected joins in the plan");
-    assert_eq!(explain(sparql("DISTINCT ?b", "LIMIT 2")).await, drain);
-    // Without DISTINCT the budget reaches the OPTIONAL, and the chain is
-    // planned for its first rows.
-    let streamed = explain(sparql("?b", "LIMIT 2")).await;
-    assert_ne!(streamed, drain, "the row goal no longer changes this plan");
+    assert_eq!(explain(sparql("LIMIT 2")).await, drain);
 
-    let jsonld = |distinct: bool, limit: Option<usize>| {
+    let jsonld = |limit: Option<usize>| {
         let mut query = json!({
             "@context": ctx(),
+            "selectDistinct": ["?b"],
             "where": [
                 {"@id": "?p", "ex:knows": {"@id": "?f"}},
                 {"@id": "?f", "ex:knows": {"@id": "?fof"}},
                 ["optional", {"@id": "?fof", "ex:bucket": "?b"}],
             ],
         });
-        query[if distinct { "selectDistinct" } else { "select" }] = json!(["?b"]);
         if let Some(limit) = limit {
             query["limit"] = json!(limit);
         }
@@ -244,12 +207,11 @@ async fn distinct_over_an_optional_keeps_the_full_drain_plan() {
             join_operators(&plan)
         }
     };
-    let drain = explain(jsonld(true, None)).await;
+    let drain = explain(jsonld(None)).await;
     assert!(!drain.is_empty(), "expected joins in the plan");
-    assert_eq!(explain(jsonld(true, Some(2))).await, drain);
-    assert_ne!(explain(jsonld(false, Some(2))).await, drain);
+    assert_eq!(explain(jsonld(Some(2))).await, drain);
 
-    let rows_of = rows(&fluree, &view, &sparql("DISTINCT ?b", "LIMIT 2")).await;
+    let rows_of = rows(&fluree, &view, &sparql("LIMIT 2")).await;
     assert_eq!(rows_of.len(), 2, "{rows_of:?}");
 }
 
@@ -934,9 +896,16 @@ async fn pages_over_a_wildcard_hop_tile_the_answer() {
         )
     };
     let hop = "?a ex:knows ?b . ?b ?p ?o";
-    let filtered = "?a ex:knows ?b . ?b ?p ?o FILTER(?p = ex:likes)";
+    let filtered = "?a ex:knows ?b . ?b ?p ?o FILTER(STRENDS(STR(?p), \"likes\"))";
     let incoming = "?a ex:knows ?b . ?o ?p ?b";
-    for where_ in [hop, filtered, incoming] {
+    // This filter names its predicate, so the hop is looked up by it.
+    let named = "?a ex:knows ?b . ?b ?p ?o FILTER(?p = ex:likes)";
+    for (where_, wildcard) in [
+        (hop, true),
+        (filtered, true),
+        (incoming, true),
+        (named, false),
+    ] {
         let (spans, guard) = span_capture::init_test_tracing();
         let whole = rows(
             &fluree,
@@ -945,9 +914,10 @@ async fn pages_over_a_wildcard_hop_tile_the_answer() {
         )
         .await;
         drop(guard);
-        assert!(
+        assert_eq!(
             !wildcard_probe_windows(&spans).is_empty(),
-            "{where_}: expected the wildcard lane"
+            wildcard,
+            "{where_}: the wildcard lane"
         );
         assert_eq!(whole.len(), PAGE * PAGES, "{where_}");
         let mut paged = Vec::new();

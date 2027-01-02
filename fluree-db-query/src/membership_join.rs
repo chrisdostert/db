@@ -7,9 +7,11 @@
 //! left row is kept or dropped. `NestedLoopJoinOperator` evaluates that
 //! shape by re-opening a scan per driving row (~ms each — the KB
 //! `o:INDEXED` membership check spent ~30 s over 21k rows this way). This
-//! operator instead drains the triple ONCE into a hash set of composite
-//! keys (same normalization as [`crate::semijoin::SemijoinOperator`]) and
-//! probes per row.
+//! operator instead looks the triple up for a batch of subjects at once, into
+//! a hash set of composite keys (same normalization as
+//! [`crate::semijoin::SemijoinOperator`]), and probes per row. Once the
+//! subjects counted would have cost what the whole triple does, it drains the
+//! triple, once, for the rest.
 //!
 //! **The "matches at most once" premise is graph-scoped.** Across a
 //! multi-graph active scope the same ground triple can exist in more than
@@ -61,10 +63,12 @@ use crate::context::ExecutionContext;
 use crate::error::Result;
 use crate::execute::build_where_operators_seeded;
 use crate::group_aggregate::CompositeGroupKey;
+use crate::ir::triple::Ref;
 use crate::ir::{Pattern, TriplePattern};
 use crate::object_binding::{equality_norm, EqualityNorm};
 use crate::operator::{BoxedOperator, Operator, OperatorState};
-use crate::seed::{EmptyOperator, SeedOperator};
+use crate::seed::{BatchSeedOperator, EmptyOperator, SeedOperator};
+use crate::semijoin::SEEDED_KEY_COST;
 use crate::temporal_mode::PlanningContext;
 use crate::var_registry::VarId;
 use async_trait::async_trait;
@@ -88,13 +92,17 @@ pub struct MembershipJoinOperator {
     /// Output schema (same as child — the join adds no variables).
     schema: Arc<[VarId]>,
     state: OperatorState,
-    /// Distinct key tuples from one unseeded drain of `pattern`. Built
-    /// lazily on the first fully-bound row, so a stream that never grounds
-    /// the pattern (or is empty) never pays for the scan.
-    key_set: Option<FxHashSet<CompositeGroupKey>>,
+    /// Distinct key tuples of `pattern`: those of the subjects in `looked_up`,
+    /// or all of them once `drained`. Built lazily from the fully-bound rows,
+    /// so a stream that never grounds the pattern (or is empty) never reads it.
+    key_set: FxHashSet<CompositeGroupKey>,
+    looked_up: FxHashSet<CompositeGroupKey>,
+    drained: bool,
+    /// The rows a drain of `pattern` is estimated to read.
+    pattern_rows: f64,
     /// When set, every row takes the exact per-row join instead of the hash
     /// keep/drop path. Set at `open()` when more than one graph is in the
-    /// active scope, and by `build_key_set` when the drain finds a duplicate
+    /// active scope, and by `read_keys` when it finds a duplicate
     /// key tuple — proof that some ground triple matches more than one flake
     /// (RDF list positions), so keep/drop is not join-equivalent (#1687).
     exact_only: bool,
@@ -111,6 +119,7 @@ impl MembershipJoinOperator {
         child: BoxedOperator,
         pattern: TriplePattern,
         key_vars: Vec<VarId>,
+        pattern_rows: f64,
         planning: PlanningContext,
     ) -> Self {
         let schema: Arc<[VarId]> = Arc::from(child.schema().to_vec().into_boxed_slice());
@@ -120,7 +129,10 @@ impl MembershipJoinOperator {
             key_vars,
             schema,
             state: OperatorState::Created,
-            key_set: None,
+            key_set: FxHashSet::default(),
+            looked_up: FxHashSet::default(),
+            drained: false,
+            pattern_rows,
             exact_only: false,
             planning,
             norm: None,
@@ -153,11 +165,57 @@ impl MembershipJoinOperator {
         )
     }
 
-    /// Drain the triple once (unseeded planned scan — overlay-merged and
-    /// policy-filtered) into the key set.
-    async fn build_key_set(&mut self, ctx: &ExecutionContext<'_>) -> Result<()> {
+    /// Have `key_set` hold whatever `batch`'s fully-bound rows could match.
+    async fn cover(&mut self, ctx: &ExecutionContext<'_>, batch: &Batch) -> Result<()> {
+        if self.drained {
+            return Ok(());
+        }
+        let rows: Vec<usize> = (0..batch.len())
+            .filter(|&row| self.all_keys_bound(batch, row))
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let Ref::Var(subject) = self.pattern.s else {
+            // One subject's own triples.
+            return self.read_keys(ctx, None).await;
+        };
+        let mut new = Vec::new();
+        for row in rows {
+            let Some(of) = batch.get(row, subject) else {
+                continue;
+            };
+            let key = CompositeGroupKey::normalized(std::iter::once(of), &self.norm)?;
+            if self.looked_up.insert(key) {
+                new.push(of.clone());
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        if self.looked_up.len() as f64 * SEEDED_KEY_COST >= self.pattern_rows {
+            return self.read_keys(ctx, None).await;
+        }
+        let subjects = Batch::new(Arc::from([subject]), vec![new])?;
+        self.read_keys(ctx, Some(subjects)).await
+    }
+
+    /// Read the triple (a planned scan — overlay-merged and policy-filtered)
+    /// into the key set: of `subjects`, or all of it.
+    async fn read_keys(
+        &mut self,
+        ctx: &ExecutionContext<'_>,
+        subjects: Option<Batch>,
+    ) -> Result<()> {
+        self.drained = subjects.is_none();
+        if self.drained {
+            self.key_set.clear();
+        }
         #[allow(clippy::box_default)]
-        let seed: BoxedOperator = Box::new(EmptyOperator::new());
+        let seed: BoxedOperator = match subjects {
+            Some(batch) => Box::new(BatchSeedOperator::from_batch(batch)),
+            None => Box::new(EmptyOperator::new()),
+        };
         let mut inner = crate::analyze::adopt(
             build_where_operators_seeded(
                 Some(seed),
@@ -168,13 +226,12 @@ impl MembershipJoinOperator {
             )?,
             0,
         );
-        let mut set = FxHashSet::default();
         let mut duplicate_ground_rows = false;
         inner.open(ctx).await?;
         while let Some(batch) = inner.next_batch(ctx).await? {
             ctx.check_cancelled()?;
             for row_idx in 0..batch.len() {
-                duplicate_ground_rows |= !set.insert(self.extract_key(&batch, row_idx)?);
+                duplicate_ground_rows |= !self.key_set.insert(self.extract_key(&batch, row_idx)?);
             }
         }
         inner.close();
@@ -186,11 +243,12 @@ impl MembershipJoinOperator {
             // through the exact per-row fallback so the lane's answer stays
             // identical to the generic pipeline's (#1687).
             tracing::debug!(
-                keys = set.len(),
+                keys = self.key_set.len(),
                 pattern = ?self.pattern,
                 "membership join key set has duplicate ground rows; \
                  falling back to exact per-row joins"
             );
+            self.key_set = FxHashSet::default();
             self.exact_only = true;
             crate::fast_path_outcome::stamp_fast_path(
                 MEMBERSHIP_JOIN_SITE,
@@ -200,7 +258,7 @@ impl MembershipJoinOperator {
             );
         } else {
             tracing::debug!(
-                keys = set.len(),
+                keys = self.key_set.len(),
                 pattern = ?self.pattern,
                 "membership join key set built"
             );
@@ -209,7 +267,6 @@ impl MembershipJoinOperator {
                 crate::fast_path_outcome::FastPathOutcome::Proceed,
             );
         }
-        self.key_set = Some(set);
         Ok(())
     }
 
@@ -298,7 +355,9 @@ impl Operator for MembershipJoinOperator {
             );
         }
         self.child.open(ctx).await?;
-        self.key_set = None;
+        self.key_set.clear();
+        self.looked_up.clear();
+        self.drained = false;
         self.state = OperatorState::Open;
         Ok(())
     }
@@ -326,36 +385,27 @@ impl Operator for MembershipJoinOperator {
 
             let mut columns: Vec<Vec<Binding>> =
                 (0..self.schema.len()).map(|_| Vec::new()).collect();
+            // May disprove the matches-at-most-once premise (duplicate ground
+            // rows — list positions) and set `exact_only`, before any row of
+            // this batch is answered; no subject before it had any.
+            if !self.exact_only {
+                self.cover(ctx, &input_batch).await?;
+            }
             for row_idx in 0..input_batch.len() {
                 if !self.exact_only && self.all_keys_bound(&input_batch, row_idx) {
-                    if self.key_set.is_none() {
-                        self.build_key_set(ctx).await?;
-                    }
-                    // The build drain may have just disproved the
-                    // matches-at-most-once premise (duplicate ground rows —
-                    // list positions) and flipped `exact_only`; re-check so
-                    // no row is ever answered by a keep/drop the premise
-                    // does not cover.
-                    if !self.exact_only {
-                        self.probed_rows += 1;
-                        let key = self.extract_key(&input_batch, row_idx)?;
-                        let keep = self
-                            .key_set
-                            .as_ref()
-                            .expect("key set built above")
-                            .contains(&key);
-                        if keep {
-                            self.kept_rows += 1;
-                            for (col_idx, var) in self.schema.iter().enumerate() {
-                                let binding = input_batch
-                                    .get(row_idx, *var)
-                                    .cloned()
-                                    .unwrap_or(Binding::Unbound);
-                                columns[col_idx].push(binding);
-                            }
+                    self.probed_rows += 1;
+                    let key = self.extract_key(&input_batch, row_idx)?;
+                    if self.key_set.contains(&key) {
+                        self.kept_rows += 1;
+                        for (col_idx, var) in self.schema.iter().enumerate() {
+                            let binding = input_batch
+                                .get(row_idx, *var)
+                                .cloned()
+                                .unwrap_or(Binding::Unbound);
+                            columns[col_idx].push(binding);
                         }
-                        continue;
                     }
+                    continue;
                 }
                 self.fallback_rows += 1;
                 self.per_row_join(ctx, &input_batch, row_idx, &mut columns)
@@ -371,7 +421,8 @@ impl Operator for MembershipJoinOperator {
 
     fn close(&mut self) {
         self.child.close();
-        self.key_set = None;
+        self.key_set.clear();
+        self.looked_up.clear();
         self.state = OperatorState::Closed;
     }
 
@@ -382,7 +433,7 @@ impl Operator for MembershipJoinOperator {
         // exceed the child's cardinality (the #1687 fixture emits 532 rows
         // from 296 driving rows), making this an under-estimate. The regime
         // isn't known yet when this is read (EXPLAIN `describe()` and lane
-        // gates run at plan/open time, before `build_key_set`), and every
+        // gates run at plan/open time, before `read_keys`), and every
         // consumer treats a low value conservatively — a lane gate that reads
         // it (`SubqueryOperator` materialize eligibility, the annotation-edge
         // hash probe) declines its optimization and stays on the exact generic

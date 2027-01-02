@@ -357,7 +357,7 @@ fn hash_join(
     left: &Batch,
     right: &Batch,
 ) -> Result<Charged> {
-    use crate::hash_join::inner_join_key;
+    use crate::join_key::inner_join_key;
     let shared: Vec<VarId> = left
         .schema()
         .iter()
@@ -366,7 +366,7 @@ fn hash_join(
         .collect();
     let dicts = crate::object_binding::TermDicts::of(ctx);
     let gv = ctx.term_view();
-    let key = |batch: &Batch, row: usize| -> Result<Option<Vec<crate::hash_join::JoinKey>>> {
+    let key = |batch: &Batch, row: usize| -> Result<Option<Vec<crate::join_key::JoinKey>>> {
         let mut keys = Vec::with_capacity(shared.len());
         for v in &shared {
             let key = match batch.get(row, *v) {
@@ -374,7 +374,7 @@ fn hash_join(
                 // Every quad scan binds a graph through the one `Arc` its
                 // `QuadGraphs` holds, so the pointer names the graph.
                 Some(Binding::Sid { sid, .. }) if *v == graph_var => {
-                    Some(crate::hash_join::JoinKey::Ref(
+                    Some(crate::join_key::JoinKey::Ref(
                         Arc::as_ptr(&sid.name).cast::<u8>() as usize as u64,
                     ))
                 }
@@ -388,7 +388,7 @@ fn hash_join(
         Ok(Some(keys))
     };
     let table_bytes = charge(ctx, left.len(), shared.len() + 1)?;
-    let mut table: rustc_hash::FxHashMap<Vec<crate::hash_join::JoinKey>, Vec<usize>> =
+    let mut table: rustc_hash::FxHashMap<Vec<crate::join_key::JoinKey>, Vec<usize>> =
         rustc_hash::FxHashMap::default();
     for row in 0..left.len() {
         if let Some(k) = key(left, row)? {

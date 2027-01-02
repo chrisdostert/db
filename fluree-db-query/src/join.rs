@@ -1241,10 +1241,6 @@ pub struct NestedLoopJoinOperator {
     union_probe: Option<Option<Arc<UnionProbe>>>,
     /// Temporal mode captured at planner-time for the late per-row right scan.
     mode: crate::temporal_mode::TemporalMode,
-    /// The object→subject hash-join decision that was evaluated and *lost* for
-    /// this join (shape-eligible but rejected by cost/force), for `EXPLAIN`.
-    /// `None` when no hash join was ever a candidate. Never read on the hot path.
-    hj_decision: Option<crate::hash_join::HashJoinDecision>,
     /// The planner's estimate for this step, for `EXPLAIN` only.
     step_estimate: Option<crate::plan_node::StepEstimate>,
 }
@@ -1499,7 +1495,6 @@ impl NestedLoopJoinOperator {
             logged_runtime_mode: false,
             union_probe: None,
             mode,
-            hj_decision: None,
             step_estimate: None,
         }
     }
@@ -1519,16 +1514,6 @@ impl NestedLoopJoinOperator {
     /// Trim output to only the specified downstream variables.
     pub fn with_out_schema(mut self, downstream_vars: Option<&[VarId]>) -> Self {
         self.out_schema = compute_trimmed_vars(&self.combined_schema, downstream_vars);
-        self
-    }
-
-    /// Attach the object→subject hash-join decision that lost to this nested-loop
-    /// join, for `EXPLAIN`. Plan-only — does not affect execution.
-    pub(crate) fn with_hash_join_decision(
-        mut self,
-        decision: Option<crate::hash_join::HashJoinDecision>,
-    ) -> Self {
-        self.hj_decision = decision;
         self
     }
 
@@ -1695,8 +1680,7 @@ impl NestedLoopJoinOperator {
             && self.mode.is_current()
             && ctx.from_t.is_none()
             && ctx.binary_store().is_some()
-            && ctx.dataset.is_none()
-            && !ctx.is_multi_ledger()
+            && ctx.reads_its_own_graph()
             && !ctx.eager_materialization
             && !ctx.reasoning_active
             && ctx.policy_enforcer.as_ref().is_none_or(|p| p.is_root())
@@ -1730,9 +1714,6 @@ impl Operator for NestedLoopJoinOperator {
         // A FILTER pushed into the right side's probes, as a scan reports it.
         if self.object_bounds.is_some() {
             m.insert("object-bounds".into(), true.into());
-        }
-        if let Some(d) = &self.hj_decision {
-            d.write_details(&mut m);
         }
         if let Some(e) = &self.step_estimate {
             e.write_details(&mut m);
@@ -1893,10 +1874,11 @@ impl Operator for NestedLoopJoinOperator {
                 && !(ctx.eager_materialization && self.batched_pair_eligible)
                 // The batched lanes read one graph's leaves (`binary_g_id`'s).
                 && ctx.reads_exactly_one_graph()
-                // Object-batched path currently emits `Binding::EncodedSid` for the new
-                // subject var. Keep it to a scope with no dataset, to avoid dataset-mode
-                // IriMatch requirements.
-                && (ctx.dataset.is_none() || self.batched_eligible || self.batched_exists_eligible);
+                // The object lane emits ids for the new subject variable, where
+                // a dataset that spans ledgers needs them stamped.
+                && (ctx.reads_its_own_graph()
+                    || self.batched_eligible
+                    || self.batched_exists_eligible);
 
         if !self.logged_runtime_mode {
             let (active_graph_mode, active_graph_count) = match ctx.active_graphs() {
@@ -2923,7 +2905,7 @@ impl NestedLoopJoinOperator {
                     && !ctx.is_multi_ledger()
                     && !ctx.eager_materialization
                     && !ctx.reasoning_active
-                    && matches!(ctx.active_graphs(), ActiveGraphs::Single)
+                    && ctx.reads_its_own_graph()
                     && ctx.binary_store().is_some_and(|s| ctx.to_t >= s.max_t())
                 {
                     ProbeLanePlan::Clean

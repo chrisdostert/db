@@ -644,8 +644,7 @@ async fn a_computed_name_is_looked_up_not_compared_with_every_name() {
                 let ops = plan_ops(&fluree, &computed).await;
                 let at = |of: &str| ops.iter().position(|op| op.starts_with(of));
                 assert!(
-                    at("BindOperator") > at("NestedLoopJoinOperator")
-                        || at("BindOperator") > at("HashJoinOperator"),
+                    at("BindOperator") > at("NestedLoopJoinOperator"),
                     "the BIND runs below the joins: {ops:?}"
                 );
                 assert!(

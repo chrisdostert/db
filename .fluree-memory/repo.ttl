@@ -3410,17 +3410,6 @@ mem:fact-01kye0dqrnn5ffnwnwwnk9f0bp a mem:Fact ;
     mem:createdAt "2026-07-26T01:25:23.861334Z"^^xsd:dateTime ;
     mem:rationale "Any future change to the dedup gate or aggregate variants must preserve both directions: fire for duplicate-insensitive aggregate chains (perf) and never fire under a duplicate-sensitive aggregate (correctness). Plan-shape guards live in it_query_explain.rs (explain_chain_* tests)." .
 
-mem:fact-01kye0e6kqs8q712xrcvdednee a mem:Fact ;
-    mem:content "hash-join-reason \"subject-driven-forward-join\" is an intentional structural short-circuit, not a costing bug: HashJoinOperator only implements object→subject joins (build keyed on the probe's OBJECT var, one PSOT partition scan). object_hash_shape() classifies subject-bound/object-new patterns as SubjectDriven and explain_object_hash_join returns chosen=false before any cost gate. Forward joins use the batched-SUBJECT SPOT galloping path, cheap per probe — a forward join with driving-est ≫ probe-count usually signals duplicate multiplicity feeding it (see early-dedup gate), not a wrong join choice. No subject-keyed/build-on-right hash join variant exists." ;
-    mem:tag "explain" ;
-    mem:tag "hash-join" ;
-    mem:tag "planner" ;
-    mem:tag "query-perf" ;
-    mem:scope mem:repo ;
-    mem:artifactRef "fluree-db-query/src/hash_join.rs" ;
-    mem:branch "main" ;
-    mem:createdAt "2026-07-26T01:25:39.063758Z"^^xsd:dateTime .
-
 mem:fact-01kz9wqdzzaeg1je28w1anhz60 a mem:Fact ;
     mem:content "JSON-LD FILTER was fail-open for SPARQL-style spellings: parse_s_expression's atom fallback turned any non-paren string (e.g. `contains(lcase(?name), \"x\")`) into a string Const, and eval treats non-bool constants as truthy — the filter silently matched every row. Fixed with three guards: sparql_style_callee() rejects `ident(...)` at top level (quoted strings still parse as constants — BIND escape hatch); a variable in operator position errors with prefix-syntax guidance; reject_constant_bool_expr rejects bare non-bool Const at FILTER and HAVING sites only — bool consts, Vars, composite constant exprs like `(= 1 1)`, and BIND/UNWIND constants stay allowed. Test: jsonld_sparql_style_filter_spelling_errors." ;
     mem:tag "fail-open" ;

@@ -13,13 +13,13 @@ use crate::binary_scan::EmitMask;
 use crate::bind::BindOperator;
 use crate::binding::Binding;
 use crate::bm25::Bm25SearchOperator;
+use crate::chain_estimate::ChainEstimate;
 use crate::cyclic_bgp::{analyze_cyclic_bgp, CyclicBgpOperator};
 use crate::distinct::DistinctOperator;
 use crate::error::{QueryError, Result};
 use crate::eval::{expression_is_duplication_safe, PreparedBoolExpression};
 use crate::exists::ExistsOperator;
 use crate::filter::{contains_exists, FilterOperator};
-use crate::hash_join::HashJoinPlanner;
 use crate::ir::pattern::bind_referenced_vars;
 use crate::ir::triple::{Ref, Term, TriplePattern};
 use crate::ir::{CompareOp, Expression, Function, Pattern};
@@ -533,14 +533,6 @@ pub(crate) fn choose_exists_strategy(
     }
 }
 
-/// The rows a group begins with: how many, and the variables they bind. A
-/// group estimated without them is estimated as if it read the whole graph,
-/// where a branch of a `UNION` may look up a single subject.
-struct SeedRows {
-    rows: f64,
-    bound: HashSet<VarId>,
-}
-
 /// Build the operator for an EXISTS / NOT EXISTS using [`choose_exists_strategy`].
 ///
 /// Picks `SemijoinOperator` (build-once + hash probe) when the inner pattern is
@@ -550,11 +542,9 @@ struct SeedRows {
 /// rewrite — the latter relied on `ExistsOperator` unconditionally before this
 /// helper existed, which timed out on large outer streams.
 ///
-/// `outer` are the patterns the child evaluates and what they began with, whose
-/// estimate against the inner body's lets the semijoin choose a seeded build.
+/// The semijoin weighs the inner body's size against the outer keys it counts.
 fn build_exists_strategy(
     child: BoxedOperator,
-    outer: (&[Pattern], &SeedRows),
     inner_patterns: &[Pattern],
     negated: bool,
     stats: Option<Arc<StatsView>>,
@@ -570,29 +560,20 @@ fn build_exists_strategy(
                 inner_pattern_count = inner_patterns.len(),
                 "exists dispatch",
             );
-            let estimates = stats.as_deref().map(|s| {
-                (
-                    outer.1.rows
-                        * crate::planner::estimate_branch_cardinality_from(
-                            outer.0,
-                            &outer.1.bound,
-                            Some(s),
-                        ),
-                    crate::planner::estimate_branch_cardinality(inner_patterns, Some(s)),
+            let inner_rows = stats
+                .as_deref()
+                .map(|s| crate::planner::estimate_branch_cardinality(inner_patterns, Some(s)));
+            Box::new(
+                SemijoinOperator::new(
+                    child,
+                    inner_patterns.to_vec(),
+                    key_vars,
+                    negated,
+                    stats,
+                    planning,
                 )
-            });
-            let op = SemijoinOperator::new(
-                child,
-                inner_patterns.to_vec(),
-                key_vars,
-                negated,
-                stats,
-                planning,
-            );
-            Box::new(match estimates {
-                Some((outer, inner)) => op.with_estimates(outer, inner),
-                None => op,
-            })
+                .with_inner_rows(inner_rows),
+            )
         }
         ExistsStrategy::Exists { reason } => {
             tracing::debug!(
@@ -1482,8 +1463,7 @@ fn build_single_pattern(
             emit_mask_for_triple(tp, var_counts, protected_vars),
             group_by,
             planning,
-            // No chain context here: only a force-`On` override can fire the hash join.
-            &HashJoinPlanner::new(None),
+            &ChainEstimate::new(None, None),
         )),
         Pattern::ListView(lv) => Some(build_list_view_triple(
             operator,
@@ -1494,7 +1474,7 @@ fn build_single_pattern(
             emit_mask_for_triple(&lv.triple, var_counts, protected_vars),
             group_by,
             planning,
-            &HashJoinPlanner::new(None),
+            &ChainEstimate::new(None, None),
         )),
         _ => operator,
     }
@@ -1740,10 +1720,8 @@ pub(crate) struct TriplePlanContext<'a> {
 }
 
 impl<'a> TriplePlanContext<'a> {
-    fn hash_planner(&self, left: &Option<BoxedOperator>) -> HashJoinPlanner<'a> {
-        HashJoinPlanner::new(self.stats)
-            .with_row_goal(self.planning.row_goal)
-            .with_left_estimate(left.as_ref().and_then(|op| op.estimated_rows()))
+    fn chain(&self, left: &Option<BoxedOperator>) -> ChainEstimate<'a> {
+        ChainEstimate::new(self.stats, left.as_ref().and_then(|op| op.estimated_rows()))
     }
 }
 
@@ -1870,19 +1848,15 @@ fn build_sequential_join_block(
         .required_where_vars
         .map(|rwv| rwv.iter().copied().collect());
 
-    // Tracks the running driving-chain cardinality across steps for the hash-join
-    // cost model; `before_step` snapshots it against the live `bound` set per pattern.
-    // Seed it from the incoming LEFT operator's estimate (e.g. a subquery producing
-    // `WITH DISTINCT friend`) so the first probe is costed against the producer size,
-    // not 1 — otherwise a large object predicate falsely trips scan-ratio-too-high.
-    let mut hash_planner = ctx.hash_planner(&operator);
+    // The rows estimated to enter each step, from the left side's own estimate.
+    let mut chain = ctx.chain(&operator);
     let mut dead_before_step = 0usize;
     let mut folded = vec![false; triples.len()];
     for (k, tp) in triples.iter().enumerate() {
         if folded[k] {
             continue;
         }
-        hash_planner.before_step(tp, &settled.bound);
+        chain.before_step(tp, &settled.bound);
         guaranteed.extend(tp.produced_vars());
         settled.unsettled = unsettled_vars(&triples[k + 1..], &folded[k + 1..], &guaranteed);
         let mut after = settled.clone();
@@ -1908,7 +1882,7 @@ fn build_sequential_join_block(
                 &pushdown.consumed_indices,
                 &pushdown.object_bounds,
                 ctx,
-                hash_planner.step_est(),
+                chain.input_rows(),
             ),
             None => Vec::new(),
         };
@@ -1999,7 +1973,7 @@ fn build_sequential_join_block(
                 emit,
                 ctx.group_by,
                 ctx.planning,
-                &hash_planner,
+                &chain,
             ),
             None => build_scan_or_join(
                 operator,
@@ -2010,11 +1984,11 @@ fn build_sequential_join_block(
                 emit,
                 ctx.group_by,
                 ctx.planning,
-                &hash_planner,
+                &chain,
             ),
         };
         let mut op = op;
-        if let Some(estimate) = hash_planner.step_estimate() {
+        if let Some(estimate) = chain.step() {
             op.set_step_estimate(estimate);
         }
         let op: BoxedOperator = if folds.is_empty() {
@@ -2769,13 +2743,6 @@ pub fn build_where_operators_seeded_with_needed(
     let patterns: &[Pattern] = inlined_storage.as_deref().unwrap_or(patterns);
 
     let seed_vars = seed.as_deref().map(|op| seed_vars(op)).unwrap_or_default();
-    let seed_rows = SeedRows {
-        rows: seed
-            .as_deref()
-            .and_then(|op| op.estimated_rows())
-            .map_or(1.0, |n| n as f64),
-        bound: seed_vars.bound_in_every_row.clone(),
-    };
 
     // A reified-edge position nobody reads costs a dictionary lookup per row
     // and removes none; the link lowering relates every variable position.
@@ -2936,7 +2903,7 @@ pub fn build_where_operators_seeded_with_needed(
                     //
                     // A VALUES binding the star's SUBJECT is the exception: it constrains
                     // every triple at once, so seeding it lets `build_scan_or_join()` pick a
-                    // bound-driven lane — batched-subject-exists, MembershipJoin, or HashJoin
+                    // bound-driven lane — batched-subject-exists or MembershipJoin
                     // — instead of draining the whole class or predicate extent and filtering
                     // afterwards. Every other VALUES still defers, including one binding only
                     // a leaf object var: seeding that costs the fusion for the whole star
@@ -3253,7 +3220,6 @@ pub fn build_where_operators_seeded_with_needed(
                             if !v_bound_in_outer && !v_appears_later && v_bound_by_inner {
                                 operator = Some(build_exists_strategy(
                                     child,
-                                    (&patterns[..i], &seed_rows),
                                     inner_patterns,
                                     true,
                                     stats.clone(),
@@ -3380,7 +3346,6 @@ pub fn build_where_operators_seeded_with_needed(
                 let negated = matches!(&patterns[i], Pattern::NotExists(_));
                 operator = Some(build_exists_strategy(
                     child,
-                    (&patterns[..i], &seed_rows),
                     inner_patterns,
                     negated,
                     stats.clone(),
@@ -3659,7 +3624,7 @@ pub(crate) fn build_scan_or_join(
     emit: EmitMask,
     group_by: &[VarId],
     planning: &PlanningContext,
-    hash_planner: &HashJoinPlanner,
+    chain: &ChainEstimate,
 ) -> BoxedOperator {
     build_scan_or_join_with(
         left,
@@ -3670,7 +3635,7 @@ pub(crate) fn build_scan_or_join(
         emit,
         group_by,
         planning,
-        hash_planner,
+        chain,
         false,
     )
 }
@@ -3689,7 +3654,7 @@ fn build_list_view_triple(
     emit: EmitMask,
     group_by: &[VarId],
     planning: &PlanningContext,
-    hash_planner: &HashJoinPlanner,
+    chain: &ChainEstimate,
 ) -> BoxedOperator {
     use crate::list_view::{HeldRows, ListAugmentOperator, ListTeeOperator};
     let (left, held) = match left {
@@ -3714,7 +3679,7 @@ fn build_list_view_triple(
         emit,
         group_by,
         planning,
-        hash_planner,
+        chain,
         true,
     );
     Box::new(ListAugmentOperator::new(
@@ -3735,7 +3700,7 @@ fn build_scan_or_join_with(
     emit: EmitMask,
     group_by: &[VarId],
     planning: &PlanningContext,
-    hash_planner: &HashJoinPlanner,
+    chain: &ChainEstimate,
     hide_list_members: bool,
 ) -> BoxedOperator {
     match left {
@@ -3764,26 +3729,24 @@ fn build_scan_or_join_with(
             // to amortize it; rows that do not fully ground the pattern keep
             // exact join semantics via a per-row fallback.
             if bounds.is_none() && inline_ops.is_empty() && !hide_list_members {
-                // The planner's running chain estimate — the same number the
-                // hash-join gate below is costed against and EXPLAIN reports as
-                // `driving-est` — with the operator's own estimate as the
-                // fallback for ledgers without statistics.
+                // The planner's running chain estimate — the number EXPLAIN
+                // reports for this step — with the operator's own estimate as
+                // the fallback for ledgers without statistics.
                 //
                 // Consulting the operator first instead meant the gate rarely
                 // saw the planner at all: `NestedLoopJoinOperator` reports
                 // `left × 10` per hop, so once a VALUES or subquery seeds a
                 // chain, every later probe was weighed against a compounding
                 // heuristic rather than the statistics. Producers are not lost
-                // by preferring `step_est` — `with_left_estimate` folds their
-                // estimate into it. Scans and nested loops over scans report
+                // by preferring it — the chain starts from their estimate. Scans and nested loops over scans report
                 // `None`, and reading that as "large" built a whole-predicate
                 // hash set for ~20 driving rows (BSBM Q10).
-                let driving_rows = hash_planner
-                    .step_est()
+                let driving_rows = chain
+                    .input_rows()
                     .map(|e| e.round().max(1.0) as usize)
                     .or_else(|| left.estimated_rows());
-                if let Some(key_vars) =
-                    membership_join_key_vars(&left_schema, tp, planning, hash_planner, driving_rows)
+                if let Some((key_vars, pattern_rows)) =
+                    membership_join_key_vars(&left_schema, tp, planning, chain, driving_rows)
                 {
                     // The lane honors the differential kill switch
                     // (`FLUREE_DISABLE_QUERY_FAST_PATHS`) like the other
@@ -3804,53 +3767,10 @@ fn build_scan_or_join_with(
                             left,
                             tp.clone(),
                             key_vars,
+                            pattern_rows,
                             *planning,
                         ));
                     }
-                }
-            }
-
-            // For object→subject "path" joins, build a hash table from the small
-            // (left/driving) side and probe a single contiguous scan of the large
-            // predicate, instead of one probe per driving object. The planner owns
-            // the shape + cost decision; we compute the annotated decision once, apply
-            // `chosen`, and stash it on the chosen operator so EXPLAIN can report why.
-            let decision = hash_planner.explain_object_hash_join(
-                &left_schema,
-                tp,
-                bounds.is_some(),
-                inline_ops.is_empty(),
-            );
-
-            if let Some(d) = decision {
-                if d.chosen {
-                    let index_hint = scan_index_hint_for_triple(tp, group_by, &[]);
-                    let scan = if hide_list_members {
-                        crate::dataset_operator::DatasetOperator::scan_hiding_list_members
-                    } else {
-                        crate::dataset_operator::DatasetOperator::scan
-                    };
-                    let probe: BoxedOperator = Box::new(scan(
-                        tp.clone(),
-                        None,
-                        Vec::new(),
-                        EmitMask::ALL,
-                        index_hint,
-                        planning.mode(),
-                    ));
-                    return Box::new(
-                        crate::hash_join::HashJoinOperator::new(
-                            left,
-                            probe,
-                            d.join_var
-                                .expect("a chosen object→subject hash join has a join var"),
-                            downstream_vars,
-                            tp.clone(),
-                            bounds.clone(),
-                            planning.mode(),
-                        )
-                        .with_hash_join_decision(d),
-                    );
                 }
             }
 
@@ -3863,10 +3783,7 @@ fn build_scan_or_join_with(
                 EmitMask::ALL,
                 planning.mode(),
             )
-            .with_out_schema(downstream_vars)
-            // A shape-eligible-but-rejected hash join attaches its reason; a
-            // non-candidate (subject chain, bounds, etc.) attaches nothing.
-            .with_hash_join_decision(decision);
+            .with_out_schema(downstream_vars);
             if hide_list_members {
                 join = join.hiding_list_members();
             }
@@ -3902,14 +3819,14 @@ const MEMBERSHIP_JOIN_MIN_DRIVING: usize = 256;
 /// is at least [`MEMBERSHIP_JOIN_MIN_DRIVING`] rows (or unknown), and stats
 /// bound the standalone build within [`MEMBERSHIP_JOIN_MAX_BUILD`].
 /// Returns the key vars in left-schema order (load-bearing for column
-/// lookup at open), or `None` to keep the nested-loop join.
+/// lookup at open) and those build rows, or `None` to keep the nested-loop join.
 fn membership_join_key_vars(
     left_schema: &[VarId],
     tp: &TriplePattern,
     planning: &PlanningContext,
-    hash_planner: &HashJoinPlanner,
+    chain: &ChainEstimate,
     driving_rows: Option<usize>,
-) -> Option<Vec<VarId>> {
+) -> Option<(Vec<VarId>, f64)> {
     if planning.is_history() {
         return None;
     }
@@ -3948,14 +3865,11 @@ fn membership_join_key_vars(
     if tp_vars.is_empty() {
         return None;
     }
-    let stats = hash_planner.stats()?;
+    let stats = chain.stats()?;
     let inner_est = crate::planner::estimate_triple_row_count(tp, &HashSet::new(), Some(stats));
     (inner_est <= MEMBERSHIP_JOIN_MAX_BUILD).then(|| {
-        left_schema
-            .iter()
-            .copied()
-            .filter(|v| tp_vars.contains(v))
-            .collect()
+        let keys = left_schema.iter().copied();
+        (keys.filter(|v| tp_vars.contains(v)).collect(), inner_est)
     })
 }
 
@@ -4037,18 +3951,14 @@ fn build_sequential_triple_chain(
     let rwv_set: Option<HashSet<VarId>> =
         ctx.required_where_vars.map(|v| v.iter().copied().collect());
 
-    // Drives the hash-join cost model; snapshots cardinality against `seen_vars`
-    // (the chain bound so far) before each pattern — see build_sequential_join_block.
-    // Both seed from the incoming LEFT operator: `seen_vars` from its bound schema
-    // (so the first probe is correctly costed as object-bound, not a full scan)
-    // and the driving estimate from its row estimate (e.g. a `WITH DISTINCT
-    // friend` subquery's ~producer size) — otherwise the first probe is weighed
-    // against 1 and a large object predicate falsely trips scan-ratio-too-high.
+    // Both start from the incoming LEFT operator: `seen_vars` from its bound
+    // schema, so the first step is weighed as bound and not as a full scan, and
+    // the chain from its row estimate.
     let mut seen_vars: HashSet<VarId> = bound_vars_from_operator(&operator);
-    let mut hash_planner = ctx.hash_planner(&operator);
+    let mut chain = ctx.chain(&operator);
     let mut dead_before_step = 0usize;
     for (k, pattern) in triples.iter().enumerate() {
-        hash_planner.before_step(pattern, &seen_vars);
+        chain.before_step(pattern, &seen_vars);
         seen_vars.extend(pattern.produced_vars());
         let live_vars = rwv_set.as_ref().map(|base| {
             let unplaced = Unplaced {
@@ -4073,7 +3983,7 @@ fn build_sequential_triple_chain(
                 emit,
                 ctx.group_by,
                 ctx.planning,
-                &hash_planner,
+                &chain,
             ),
             None => build_scan_or_join(
                 operator,
@@ -4084,10 +3994,10 @@ fn build_sequential_triple_chain(
                 emit,
                 ctx.group_by,
                 ctx.planning,
-                &hash_planner,
+                &chain,
             ),
         });
-        if let (Some(op), Some(estimate)) = (operator.as_mut(), hash_planner.step_estimate()) {
+        if let (Some(op), Some(estimate)) = (operator.as_mut(), chain.step()) {
             op.set_step_estimate(estimate);
         }
 
@@ -6092,7 +6002,7 @@ mod tests {
             EmitMask::ALL,
             &[],
             &crate::temporal_mode::PlanningContext::current(),
-            &HashJoinPlanner::new(None),
+            &ChainEstimate::new(None, None),
         );
 
         assert_eq!(op.schema(), &[VarId(0), VarId(1)]);
@@ -6113,7 +6023,7 @@ mod tests {
             EmitMask::ALL,
             &[],
             &crate::temporal_mode::PlanningContext::current(),
-            &HashJoinPlanner::new(None),
+            &ChainEstimate::new(None, None),
         );
         let second = build_scan_or_join(
             Some(first),
@@ -6124,7 +6034,7 @@ mod tests {
             EmitMask::ALL,
             &[],
             &crate::temporal_mode::PlanningContext::current(),
-            &HashJoinPlanner::new(None),
+            &ChainEstimate::new(None, None),
         );
 
         // Schema should include all vars from both patterns
@@ -7573,7 +7483,7 @@ mod tests {
     #[test]
     fn membership_lane_declines_small_driving_side() {
         let stats = knows_stats(100_000);
-        let planner = HashJoinPlanner::new(Some(&stats));
+        let planner = ChainEstimate::new(Some(&stats), None);
         let (left_schema, tp) = mutual_knows_right_triple();
         assert!(
             membership_join_key_vars(
@@ -7592,9 +7502,9 @@ mod tests {
     #[test]
     fn membership_lane_admits_large_driving_side() {
         let stats = knows_stats(100_000);
-        let planner = HashJoinPlanner::new(Some(&stats));
+        let planner = ChainEstimate::new(Some(&stats), None);
         let (left_schema, tp) = mutual_knows_right_triple();
-        let key_vars = membership_join_key_vars(
+        let (key_vars, _) = membership_join_key_vars(
             &left_schema,
             &tp,
             &PlanningContext::current(),
@@ -7614,7 +7524,7 @@ mod tests {
     #[test]
     fn membership_lane_admits_unknown_driving_side() {
         let stats = knows_stats(100_000);
-        let planner = HashJoinPlanner::new(Some(&stats));
+        let planner = ChainEstimate::new(Some(&stats), None);
         let (left_schema, tp) = mutual_knows_right_triple();
         assert!(membership_join_key_vars(
             &left_schema,
@@ -7658,7 +7568,7 @@ mod tests {
 
         let bounds = HashMap::new();
         let planning = PlanningContext::current();
-        let mut planner = HashJoinPlanner::new(Some(&stats)).with_left_estimate(None);
+        let mut planner = ChainEstimate::new(Some(&stats), None);
         let mut bound: HashSet<VarId> = HashSet::new();
         let mut op: Option<BoxedOperator> = None;
         for tp in [&product, &vendor_tp, &publisher_tp] {
@@ -7705,7 +7615,7 @@ mod tests {
     /// second probe's left says 300 while the statistics say the same 30 rows
     /// VALUES supplied. Reading the operator first admitted the lane on the
     /// ×10 heuristic and drained the whole 100k `:knows` extension for 30
-    /// driving rows — under the floor, and not what EXPLAIN's `driving-est`
+    /// driving rows — under the floor, and not what EXPLAIN's `input-rows`
     /// reported for the same step.
     #[test]
     fn membership_lane_prefers_planner_estimate_over_nested_loop_fanout() {
@@ -7729,7 +7639,7 @@ mod tests {
         let second = make_pattern(b, "knows", a);
         let bounds = HashMap::new();
         let planning = PlanningContext::current();
-        let mut planner = HashJoinPlanner::new(Some(&stats)).with_left_estimate(Some(30));
+        let mut planner = ChainEstimate::new(Some(&stats), Some(30));
         let mut bound: HashSet<VarId> = HashSet::new();
         bound.extend(seed.schema().iter().copied());
 
@@ -7761,7 +7671,7 @@ mod tests {
     #[test]
     fn membership_lane_declines_unbounded_build() {
         let stats = knows_stats(5_000_000);
-        let planner = HashJoinPlanner::new(Some(&stats));
+        let planner = ChainEstimate::new(Some(&stats), None);
         let (left_schema, tp) = mutual_knows_right_triple();
         assert!(membership_join_key_vars(
             &left_schema,

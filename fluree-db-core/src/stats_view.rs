@@ -130,6 +130,9 @@ pub struct StatsView {
     /// Inner predicate SID -> live `rdf:reifies` links whose triple term has
     /// it. `None` when the stats carry no link counts.
     pub links: Option<HashMap<Sid, u64>>,
+    /// Live `rdf:reifies` links the index does not hold yet, whatever their
+    /// inner predicate. `None` when not known.
+    pub unindexed_links: Option<u64>,
     /// Predicate SID -> live rows per object value, ledger-wide, for the
     /// predicates every graph of which holds a value table. Estimates only:
     /// the tables are the published index's, and novelty is not netted

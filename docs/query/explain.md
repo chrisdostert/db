@@ -260,15 +260,14 @@ the chosen physical operators.
 
 Each node has:
 
-- `op`: the operator (e.g. `ProjectOperator`, `HashJoinOperator`,
-  `PropertyJoinOperator`, `CyclicBgpOperator`, `NestedLoopJoinOperator`,
+- `op`: the operator (e.g. `ProjectOperator`, `PropertyJoinOperator`, `CyclicBgpOperator`, `NestedLoopJoinOperator`,
   `DatasetOperator`, a count or other fast-path operator).
 - `est-rows`: the operator's own build-time estimate, when it exposes one. It
   is a local heuristic (a nested-loop join reports ten times its left input's),
   not the planner's estimate for the step; that is `details.estimate`.
 - `details.estimate`, on the operator of each join step: the planner's running
   estimate where it chose the step's physical join. `input-rows` is the rows
-  estimated to enter the step, the size a hash join is weighed against;
+  estimated to enter the step;
   `pattern-rows` the step's pattern estimated with the variables bound before
   it (rows per entering row, or absolute for the first step), as the physical
   join choice reads it. Join ordering ranks on its own estimate, which can use
@@ -279,17 +278,6 @@ Each node has:
 - `details`: operator-specific attributes (e.g. a scan's `pattern` and planned
   `index-hint`; a `PropertyJoinOperator`'s fused `predicates`).
 - `children`: child edges, each `{ "rel": ..., "node": { ... } }`.
-
-For an object→subject join, the node carries the planner's hash-join decision,
-so you can see **whether** a hash join was chosen and **why**:
-
-- `hash-join-chosen`: `true` on a `HashJoinOperator`, `false` on a
-  `NestedLoopJoinOperator` that was a hash-join candidate but lost.
-- `hash-join-reason`: `forced-on` / `forced-off` (the `FLUREE_HASH_JOIN` env),
-  `cost-wins`, `probe-too-small`, `scan-ratio-too-high`, `no-probe-stats`, or
-  `subject-driven-forward-join`.
-- `probe-count`, `driving-est`, `scan-ratio`: the cost inputs the planner
-  weighed (present when statistics are available).
 
 For eligible fixed-predicate triangle/square BGPs, the physical plan may show
 `CyclicBgpOperator`. This is a conservative fast path for cyclic joins that
@@ -366,8 +354,7 @@ Example — a same-subject star collapses to a single fused operator:
 ```
 
 **Planned vs. actual.** `physical` is the *planned* tree. A few decisions are
-finalized only at execution `open()` and are **not** reflected here: the
-multi-graph hash-join → nested-loop downgrade, whether a fast path takes its
+finalized only at execution `open()` and are **not** reflected here: whether a fast path takes its
 fallback, and the exact index permutation (SPOT/POST/OPST/PSOT) a scan chooses.
 [Explain Analyze](#explain-analyze) runs the query and shows which nodes
 executed (a `fallback` that did not run means its fast path answered) and what
@@ -535,10 +522,8 @@ comparing each step's `details.estimate.output-rows` with its `actual.rows`:
 3. Look at the time. `inclusive-ms.total` includes the node's children, so the
    time a step itself spent is its total minus its children's. A wrong
    estimate that costs little time is not worth chasing.
-4. If the estimate decided the plan, look for its trace in `physical`: a
-   `hash-join-reason` such as `probe-too-small` (see
-   [The `physical` plan](#the-physical-plan)) or a start order that put the
-   misestimated step early.
+4. If the estimate decided the plan, look for its trace in `physical`: a start
+   order that put the misestimated step early.
 
 `rows-per-open` matters for a node under a nested-loop join or a subquery:
 its `rows` add up over every open, so compare the estimate with the rows per

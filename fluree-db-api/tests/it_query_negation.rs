@@ -1298,33 +1298,39 @@ async fn optional_exists_reuses_partial_keys_across_batches() {
         );
 
         if indexed {
-            // Expressions in the inner body deliberately keep the seeded
-            // fallback. This FILTER preserves this fixture's expected answer.
-            let filtered = query.replace(
-                "?x ex:worksFor ?org }",
-                "?x ex:worksFor ?org FILTER(?x != ex:nobody) }",
-            );
-            let (spans, guard) = span_capture::init_test_tracing();
-            let result = fluree
-                .query(&view, QueryInput::Sparql(&filtered))
-                .await
-                .expect("filtered body");
-            drop(guard);
-            assert_eq!(
-                normalize_rows(&result.to_jsonld(&view.snapshot).unwrap()),
-                expected
-            );
-            assert!(spans
-                .find_events("semijoin partial-key lookup built")
-                .is_empty());
-            let probes = spans.find_events("semijoin partial-key probes");
-            assert_eq!(
-                probes
-                    .iter()
-                    .map(|e| e.fields["correlated_rows"].parse::<usize>().unwrap())
-                    .sum::<usize>(),
-                PEOPLE / 2
-            );
+            // A condition of the body's own only drops solutions: one lookup
+            // answers for every row. A value computed there is seeded per row.
+            // Neither changes this fixture's expected answer.
+            for (body, correlated) in [
+                ("FILTER(?x != ex:nobody)", 0),
+                ("BIND(1 AS ?one)", PEOPLE / 2),
+            ] {
+                let with = query.replace(
+                    "?x ex:worksFor ?org }",
+                    &format!("?x ex:worksFor ?org {body} }}"),
+                );
+                let (spans, guard) = span_capture::init_test_tracing();
+                let result = fluree
+                    .query(&view, QueryInput::Sparql(&with))
+                    .await
+                    .expect(body);
+                drop(guard);
+                assert_eq!(
+                    normalize_rows(&result.to_jsonld(&view.snapshot).unwrap()),
+                    expected
+                );
+                let built = spans.find_events("semijoin partial-key lookup built");
+                assert_eq!(built.is_empty(), correlated > 0, "{body}");
+                let probes = spans.find_events("semijoin partial-key probes");
+                assert_eq!(
+                    probes
+                        .iter()
+                        .map(|e| e.fields["correlated_rows"].parse::<usize>().unwrap())
+                        .sum::<usize>(),
+                    correlated,
+                    "{body}"
+                );
+            }
         }
     }
 

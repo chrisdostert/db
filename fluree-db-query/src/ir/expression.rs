@@ -673,11 +673,32 @@ impl Expression {
     /// Whether this expression is a constant IRI, `IRI("…")`: what SPARQL
     /// `<iri>` / `ex:x` and JSON-LD `["iri", "…"]` lower to.
     pub fn is_constant_iri(&self) -> bool {
-        matches!(
-            self,
-            Expression::Call { func: Function::Iri, args }
-                if matches!(args.as_slice(), [Expression::Const(FlakeValue::String(_))])
-        )
+        self.constant_iri().is_some()
+    }
+
+    /// The IRI this expression is a constant for ([`Self::is_constant_iri`]).
+    pub fn constant_iri(&self) -> Option<&str> {
+        match self {
+            Expression::Call {
+                func: Function::Iri,
+                args,
+            } => match args.as_slice() {
+                [Expression::Const(FlakeValue::String(iri))] => Some(iri),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The tests a filter's top-level `&&`s join: a row passes when all hold.
+    pub fn conjuncts(&self) -> Vec<&Expression> {
+        match self {
+            Expression::Call {
+                func: Function::And,
+                args,
+            } => args.iter().flat_map(Expression::conjuncts).collect(),
+            one => vec![one],
+        }
     }
 
     /// Whether each value of this expression, if it has one, names one term

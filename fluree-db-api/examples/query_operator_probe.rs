@@ -9,7 +9,6 @@
 //! `PROBE_DRAIN_BASELINE=1` removes that LIMIT to compare throughput planning.
 //! `PROBE_GROUP_BASELINE=1` uses COUNT(?fof) for grouped COUNT(*) cases: ?fof is
 //! always bound, so results agree while consumption stays on the row path.
-//! `FLUREE_HASH_JOIN=1` forces eligible hash joins; inspect `PROBE_PLANS` as well.
 //! Measures query execution (without response serialization), with one warmup.
 
 use std::collections::{BTreeMap, BTreeSet};

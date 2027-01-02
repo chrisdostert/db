@@ -42,7 +42,7 @@ fn map_is_empty(m: &Map<String, Value>) -> bool {
 /// One node in the planned physical plan.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanNode {
-    /// Operator name (e.g. `"HashJoinOperator"`, `"DatasetOperator"`).
+    /// Operator name (e.g. `"NestedLoopJoinOperator"`, `"DatasetOperator"`).
     pub op: String,
     /// Build-time cardinality estimate, when the operator exposes one.
     #[serde(rename = "est-rows", skip_serializing_if = "Option::is_none")]
@@ -106,8 +106,8 @@ impl<'a> PlanChild<'a> {
 /// The planner's estimate for one join step, recorded where the step's
 /// physical join is chosen, for `EXPLAIN` only: nothing reads it back.
 ///
-/// `input_rows` is the running estimate of the rows entering the step (the
-/// size a hash join is weighed against); `pattern_rows` the step's pattern
+/// `input_rows` is the running estimate of the rows entering the step;
+/// `pattern_rows` the step's pattern
 /// estimated with the variables bound before it (rows per entering row, or
 /// absolute for the first step), as the physical join choice reads it (join
 /// ordering ranks on its own estimate, which may use more); `output_rows`

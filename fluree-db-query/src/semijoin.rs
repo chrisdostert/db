@@ -48,7 +48,7 @@ const SEEDED_BUILD_MAX_ROWS: usize = 64 * 1024;
 /// A seeded key costs an index lookup where the unseeded build costs a scan
 /// row: seeding wins while the outer side is under this fraction of the
 /// inner relation.
-const SEEDED_KEY_COST: f64 = 16.0;
+pub(crate) const SEEDED_KEY_COST: f64 = 16.0;
 
 /// Approximate retained key storage, shared by the base and projected sets.
 /// Counts the tuple and its cells; excludes table slack and shared payloads.
@@ -139,8 +139,8 @@ pub struct SemijoinOperator {
     seeded: bool,
     /// Outer keys seeded so far, across chunks.
     seeded_keys: usize,
-    /// Planner estimates of the outer and inner row counts, when stats exist.
-    estimates: Option<(f64, f64)>,
+    /// The rows the inner body reads unseeded, when stats exist.
+    inner_rows: Option<f64>,
     /// Column indices of key_vars within child.schema(), computed in `open()`.
     key_col_indices: Vec<usize>,
     /// Stats for nested query building.
@@ -181,7 +181,7 @@ impl SemijoinOperator {
             child_exhausted: false,
             seeded: false,
             seeded_keys: 0,
-            estimates: None,
+            inner_rows: None,
             norm: None,
             key_col_indices: Vec::new(),
             stats,
@@ -308,39 +308,29 @@ impl SemijoinOperator {
 }
 
 impl SemijoinOperator {
-    /// Planner estimates of the outer side's and the inner body's row counts,
-    /// which choose between seeded and unseeded builds.
-    pub fn with_estimates(mut self, outer_rows: f64, inner_rows: f64) -> Self {
-        self.estimates = Some((outer_rows, inner_rows));
+    /// The rows the inner body reads when nothing seeds it, which the keys
+    /// counted so far are weighed against.
+    pub fn with_inner_rows(mut self, inner_rows: Option<f64>) -> Self {
+        self.inner_rows = inner_rows;
         self
     }
 
     /// Seed only triples that bind every key (a seeded solution of them is a
-    /// solution of the unseeded body), and only an outer side small against the
-    /// body. An estimate of the outer side may be off by any factor (sub-selects
-    /// multiply), so a body larger than one chunk of keys is worth seeding looks
-    /// at the first chunk before it is read whole. Without estimates too.
+    /// solution of the unseeded body), and only where one key looked up is
+    /// cheaper than the body read whole. How many keys there are is counted as
+    /// they come, never estimated: sub-selects multiply, and an estimate of
+    /// them may be off by any factor.
     fn seeds(&self) -> bool {
-        self.partial_keys_safe
-            && self.estimates.is_none_or(|(outer, inner)| {
-                outer.min(SEEDED_BUILD_MAX_KEYS as f64) * SEEDED_KEY_COST < inner
-            })
+        self.partial_keys_safe && self.inner_rows.is_none_or(|inner| SEEDED_KEY_COST < inner)
     }
 
-    /// Seeding is no longer cheaper than an unseeded build: its keys have passed
-    /// that point, or the outer side goes on past the first chunk, and is
-    /// estimated to pass it or has no estimate.
+    /// The keys so far would have cost as much looked up as the body read
+    /// whole, so it is read whole now: whatever is still to come, both together
+    /// cost at most twice the better of the two. Where the body's size is not
+    /// known, once the outer side goes on past the first chunk.
     fn seeding_outgrown(&self) -> bool {
-        match self.estimates {
-            Some((outer, inner)) => {
-                let keys = self.seeded_keys as f64;
-                let expected = if self.child_exhausted {
-                    keys
-                } else {
-                    keys.max(outer)
-                };
-                expected * SEEDED_KEY_COST >= inner
-            }
+        match self.inner_rows {
+            Some(inner) => self.seeded_keys as f64 * SEEDED_KEY_COST >= inner,
             None => !self.child_exhausted,
         }
     }
@@ -946,10 +936,9 @@ mod tests {
     }
 
     /// Triples, joined or in alternatives, seed their build from the outer keys
-    /// (unbound keys included), a chunk at a time, unless the outer side goes on
-    /// past a chunk and is estimated large against the body, or seeded keys outgrow
-    /// that estimate; another body shape, or one smaller than a chunk is worth,
-    /// builds the whole body before the outer side is read.
+    /// (unbound keys included), a chunk at a time, until the keys counted would
+    /// have cost what the whole body does; another body shape, or one no larger
+    /// than a lookup is worth, builds the whole body before the outer side is read.
     #[tokio::test]
     async fn build_is_seeded_per_chunk_for_a_small_outer_side_over_triples() {
         let snapshot = LedgerSnapshot::genesis("test:main");
@@ -978,26 +967,25 @@ mod tests {
             rows: vec![],
         };
         let keys = SEEDED_BUILD_MAX_KEYS as u64;
-        let few = Some((10.0, 1e6));
-        // (outer rows, body, estimates, seeded once open, seeded keys at the end)
-        for (n, body, estimates, seeded, seeded_keys) in [
+        // (outer rows, body, the body's rows, seeded once open, seeded keys at the end)
+        for (n, body, inner_rows, seeded, seeded_keys) in [
             (keys, triple(), None, true, keys),
             (keys, either(vec![triple(), triple()]), None, true, keys),
             // Not every alternative binds every key.
             (2, either(vec![triple(), other_triple()]), None, false, 0),
-            // Without estimates, an outer side past one chunk builds unseeded.
+            // With no size for the body, an outer side past one chunk builds unseeded.
             (3 * keys, triple(), None, false, keys + 256),
-            (3 * keys, triple(), few, true, 3 * keys),
-            (3 * keys, triple(), Some((1e6, 1e6)), false, keys + 256),
-            // However large the outer side was estimated, one chunk holds it.
-            (2, triple(), Some((1e12, 1e6)), true, 2),
-            // The whole body costs less than a chunk of lookups could.
-            (2, triple(), Some((1e12, 1e3)), false, 0),
-            // Seeding stops once its keys reach 1/16 of the body's estimate.
+            (3 * keys, triple(), Some(1e6), true, 3 * keys),
+            (2, triple(), Some(1e3), true, 2),
+            // The whole body costs no more than one lookup.
+            (2, triple(), Some(SEEDED_KEY_COST), false, 0),
+            // The first chunk's keys already cost what the body does.
+            (keys, triple(), Some(1e4), false, keys),
+            // Seeding stops once its keys reach 1/16 of the body's rows.
             (
                 3 * keys,
                 triple(),
-                Some((10.0, 32.0 * keys as f64)),
+                Some(32.0 * keys as f64),
                 true,
                 2 * (keys + 256),
             ),
@@ -1011,9 +999,9 @@ mod tests {
                 None,
                 PlanningContext::current(),
             );
-            op.estimates = estimates;
+            op.inner_rows = inner_rows;
             op.open(&ctx).await.unwrap();
-            assert_eq!(op.seeded, seeded, "{n} keys, {estimates:?}");
+            assert_eq!(op.seeded, seeded, "{n} keys, {inner_rows:?}");
             let mut replayed = 0;
             while let Some(batch) = op.next_child_batch(&ctx).await.unwrap() {
                 replayed += batch.len();
@@ -1021,7 +1009,7 @@ mod tests {
             assert_eq!(replayed as u64, n, "every outer row is replayed");
             assert_eq!(
                 op.seeded_keys as u64, seeded_keys,
-                "{n} keys, {estimates:?}"
+                "{n} keys, {inner_rows:?}"
             );
             assert_eq!(op.buffered_bytes, 0);
             op.close();

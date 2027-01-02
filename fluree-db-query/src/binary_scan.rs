@@ -3165,10 +3165,7 @@ impl Operator for BinaryScanOperator {
                         // The context's own overlay is this scan's graph's.
                         Some(ot)
                             if self.g_id == ctx.binary_g_id
-                                && matches!(
-                                    ctx.active_graphs(),
-                                    crate::dataset::ActiveGraphs::Single
-                                )
+                                && ctx.reads_its_own_graph()
                                 && predicate_novelty_all_of_type(
                                     ctx,
                                     store_ref,
@@ -3392,6 +3389,14 @@ impl Operator for BinaryScanOperator {
                     range_max_okey.unwrap_or(u64::MAX),
                 )
             });
+
+        // No interned term has an inner predicate the index does not hold.
+        let of_unindexed = (self.object_bounds.as_ref())
+            .and_then(|b| b.term_predicate.as_ref())
+            .is_some_and(|p| store_ref.sid_to_p_id(p).is_none());
+        if of_unindexed {
+            return self.open_overlay_only_fallback(ctx, &s_sid, &p_sid).await;
+        }
 
         // Inner-subject / inner-object bounds on a term variable: encode
         // them once here and compare each handle's dictionary key in the

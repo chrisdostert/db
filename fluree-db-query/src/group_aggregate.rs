@@ -1550,7 +1550,7 @@ impl Operator for GroupAggregateOperator {
                     // high-cardinality GROUP BY that grew `groups` past the budget on a
                     // prior batch surfaces a typed `MemoryBudgetExceeded` before OOM.
                     // (SUM/COUNT rollups have few groups so this never trips for them —
-                    // their OOM is the join build, guarded in hash_join.rs.)
+                    // their memory is the join build's, guarded there.)
                     ctx.checkpoint()?;
                     let batch = match self.child.next_batch(ctx).await? {
                         Some(b) => b,

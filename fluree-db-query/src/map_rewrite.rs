@@ -149,7 +149,7 @@ where
     let Pattern::Filter(expr) = &patterns[filter] else {
         return None;
     };
-    let tests = conjuncts(expr);
+    let tests = expr.conjuncts();
     tests.iter().enumerate().find_map(|(i, test)| {
         let (args, bind, test) = map_test(patterns, test)?;
         let (triple, pattern) = [(0, 1), (1, 0)]
@@ -188,17 +188,6 @@ where
             rest,
         })
     })
-}
-
-/// The tests a filter's top-level `&&`s join: a row passes when all hold.
-fn conjuncts(expr: &Expression) -> Vec<&Expression> {
-    match expr {
-        Expression::Call {
-            func: Function::And,
-            args,
-        } => args.iter().flat_map(conjuncts).collect(),
-        one => vec![one],
-    }
 }
 
 /// The two geometries `expr` tests, the BIND its distance is from, and the test.

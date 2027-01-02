@@ -723,6 +723,9 @@ pub async fn prepare_execution_with_config(
                 None => rewritten_patterns,
             };
 
+            let rewritten_patterns =
+                crate::known_keys::filters_to_values(rewritten_patterns, &encode);
+
             let before_dedup = rewritten_patterns.len();
             let rewritten_patterns = dedup_exact_triples(rewritten_patterns);
             if rewritten_patterns.len() != before_dedup {

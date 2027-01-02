@@ -1634,6 +1634,21 @@ impl<'a> ExecutionContext<'a> {
         }
     }
 
+    /// Whether the one graph this scope reads is read through this context's
+    /// own index, overlay and time, so that a lane taking them from the context
+    /// reads that graph: with no dataset always, and in a dataset of one ledger
+    /// where the active graph is one loaded with the query's.
+    pub(crate) fn reads_its_own_graph(&self) -> bool {
+        match self.active_graphs() {
+            ActiveGraphs::Single => true,
+            ActiveGraphs::Many(graphs) => {
+                !self.stamps_provenance()
+                    && matches!(graphs.as_slice(), [graph]
+                        if graph.g_id == self.binary_g_id && self.reads_state_of(graph))
+            }
+        }
+    }
+
     /// The graphs a property path or shortest path traverses as one graph.
     ///
     /// That is the single active graph, or every member of a multi-graph

@@ -32,7 +32,7 @@ enum Lane {
     PropertyJoin,
     SubjectProbe,
     ObjectProbe,
-    HashJoin,
+    PairProbe,
 }
 
 enum Query {
@@ -148,7 +148,7 @@ async fn novelty_only_terms_compare_equal_across_representations() {
                 r"{P}SELECT ?r WHERE {{ ?r ex:kind ?k . VALUES ?k {{ ex:Fee ex:Receipt }} FILTER(sameTerm(?r, ex:new)) }}"
             )),
             expected: json!([["ex:new"]]),
-            lane: Lane::ObjectProbe,
+            lane: Lane::PairProbe,
         },
         Case {
             name: "sameTerm of a novelty-only subject and a constant (JSON-LD)",
@@ -162,7 +162,7 @@ async fn novelty_only_terms_compare_equal_across_representations() {
                 ]
             })),
             expected: json!([["ex:new"]]),
-            lane: Lane::ObjectProbe,
+            lane: Lane::PairProbe,
         },
         Case {
             name: "DISTINCT over a novelty-only subject in two representations",
@@ -229,9 +229,9 @@ async fn assert_cases(fluree: &fluree_db_api::Fluree, ledger_id: &str, cases: &[
             Lane::ObjectProbe => !spans
                 .find_spans("join_flush_batched_object_binary")
                 .is_empty(),
-            Lane::HashJoin => explain(fluree, &view, &case.query)
-                .await
-                .contains("HashJoinOperator"),
+            Lane::PairProbe => !spans
+                .find_spans("join_flush_batched_pair_binary")
+                .is_empty(),
         };
         if !engaged {
             failures.push(format!(
@@ -289,15 +289,15 @@ async fn blank_node_subjects_compare_equal_across_representations() {
 
     let cases = vec![
         Case {
-            name: "hash join keyed on a blank node",
+            name: "join keyed on a blank node",
             query: Query::Sparql(format!(
                 r"{P}SELECT (COUNT(*) AS ?n) WHERE {{ VALUES ?k {{ ex:Person ex:Other }} ?x a ?k . ?a ex:knows ?x }}"
             )),
             expected: json!([[1000]]),
-            lane: Lane::HashJoin,
+            lane: Lane::ObjectProbe,
         },
         Case {
-            name: "hash join keyed on a blank node (JSON-LD)",
+            name: "join keyed on a blank node (JSON-LD)",
             query: Query::JsonLd(json!({
                 "@context": ctx(),
                 "select": ["(as (count *) ?n)"],
@@ -308,7 +308,7 @@ async fn blank_node_subjects_compare_equal_across_representations() {
                 ]
             })),
             expected: json!([[1000]]),
-            lane: Lane::HashJoin,
+            lane: Lane::ObjectProbe,
         },
         Case {
             name: "COUNT(DISTINCT) over a blank node in two representations",

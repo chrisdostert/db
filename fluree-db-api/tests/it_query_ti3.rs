@@ -248,8 +248,7 @@ async fn decimal_join_keeps_equal_overflow_integers() {
     }
 }
 
-/// TI3_PROBE and TI3_NOISE control predicate sizes. FLUREE_HASH_JOIN is the
-/// existing diagnostic override; leave unset for the planner's own decision.
+/// TI3_PROBE and TI3_NOISE control predicate sizes.
 #[tokio::test]
 #[ignore = "local TI3 scaling probe"]
 async fn ti3_local_scaling() {

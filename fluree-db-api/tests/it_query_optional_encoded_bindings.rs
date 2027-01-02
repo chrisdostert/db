@@ -921,7 +921,7 @@ async fn update_where_optional_over_encoded_values() {
             .expect("delete document");
         let label = format!("{state:?} / UPDATE reverse OPTIONAL");
         failures.bound_lookup(&store, before, "name: \"subjectOf\"", Slot::O, &label);
-        failures.object_probe(&store, before, update_where_probe(state), &label);
+        failures.object_probe(&store, before, Probe::Fires, &label);
         let links = sparql(
             &fluree,
             &handle,
@@ -973,17 +973,6 @@ async fn update_where_optional_over_encoded_values() {
         );
     }
     failures.assert_none();
-}
-
-/// The bound-object lane inside an UPDATE's WHERE: a transaction evaluates
-/// its WHERE over a one-member dataset, which the batched probe lanes'
-/// shared admission declines once novelty is pending. The per-row lookups
-/// answer then, bound as the test's other checks require.
-fn update_where_probe(state: State) -> Probe {
-    match state {
-        State::Fresh | State::Drained => Probe::Fires,
-        State::Novelty => Probe::Declines,
-    }
 }
 
 /// Cypher's OPTIONAL MATCH over a reverse edge is the same correlated OPTIONAL.
@@ -5384,7 +5373,7 @@ async fn update_template_from_a_novelty_minted_optional_value() {
                 .await
                 .expect("SPARQL update");
         }
-        failures.object_probe(&store, before, update_where_probe(State::Novelty), label);
+        failures.object_probe(&store, before, Probe::Fires, label);
         let links = sparql(
             &fluree,
             &handle,

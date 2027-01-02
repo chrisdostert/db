@@ -139,6 +139,14 @@ pub(crate) fn build_stats_view(
     // the persisted indexed stats, which is correct since policy overlays don't
     // produce new statistical flakes.
     let novelty = db.overlay.as_any().downcast_ref::<Novelty>();
+    let links = |stats: &IndexStats| -> u64 {
+        let properties = stats.properties.iter().flatten();
+        properties
+            .filter(|p| fluree_db_core::is_rdf_reifies(&Sid::new(p.sid.0, &p.sid.1)))
+            .map(|p| p.count)
+            .sum()
+    };
+    let indexed_links = links(&indexed);
     let mut stats = if let Some(novelty) = novelty {
         let lookup = BinaryStoreStatsLookup {
             store: binary_store.map(std::convert::AsRef::as_ref),
@@ -245,6 +253,7 @@ pub(crate) fn build_stats_view(
     }
 
     let mut view = StatsView::from_db_stats_with_namespaces(&stats, db.snapshot);
+    view.unindexed_links = novelty.map(|_| links(&stats).saturating_sub(indexed_links));
     view.value_counts = binary_store.and_then(|store| value_counts_for_root(db.snapshot, store));
     if let Some(source) =
         binary_store.and_then(|store| types_per_subject_edge_for_root(db.snapshot, store))

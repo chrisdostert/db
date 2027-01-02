@@ -79,8 +79,8 @@ Seven design choices account for most of Fluree's performance:
 4. **A cost model based on statistics.** HLL-derived per-predicate statistics
    drive selectivity estimates. Cost constants that depend on one another are
    covered by tests.
-5. **Specialized physical operators.** Hash join, property join, semijoin, and
-   cyclic BGP operators each replace a nested-loop pattern that degrades on a
+5. **Specialized physical operators.** Property join, semijoin, and cyclic BGP
+   operators each replace a nested-loop pattern that degrades on a
    particular shape. Operators also limit their work to what the consuming
    operator requires.
 6. **Fast-path operators** that fuse scan and aggregate. Each checks its
@@ -122,8 +122,8 @@ apply to all of them:
   [environment variables that disable them](../troubleshooting/debugging-queries.md#isolating-an-optimizer-change)
   for comparison.
 - **Resource limits still apply.** Specialized operators check cancellation and
-  fuel. Several operators that hold intermediate state, including the hash-join
-  build, the streaming `GROUP BY` aggregate, `MINUS`, the semijoin and buffered
+  fuel. Several operators that hold intermediate state, including the
+  streaming `GROUP BY` aggregate, `MINUS`, the semijoin and buffered
   subquery rows, charge that memory against the query's budget.
 - **Changes are measured and gated.** Each change is justified with before/after
   measurements and a result check in its pull request. Criterion benchmarks in
@@ -303,7 +303,8 @@ at a time:
   written before them, since their result depends on what those bind.
 
 When two sources have the same estimate, the planner prefers one that lets a
-pending selective FILTER run, then one that unlocks a larger hash-joinable scan,
+pending selective FILTER run, then one that lets a larger predicate be
+looked up by its object,
 and finally the pattern written first, so planning is deterministic.
 
 Greedy placement keeps planning cost small relative to execution, even for large
@@ -391,26 +392,12 @@ condition. All but the VALUES star seeds run before the patterns are reordered:
   matching per-key aggregate, both share one grouped scan. Recognition is narrow;
   see [Limits](#limits-and-deliberate-trade-offs).
 
-### Coupled cost constants
-
-Estimator constants are not independent. `DISTINCT_SUBQUERY_PRODUCER_SELECTIVITY`
-also seeds the driving-side estimate for a downstream hash join, so it must stay
-large enough that `probe_count / driving_est` stays within `HASH_JOIN_MAX_SCAN_RATIO`.
-Otherwise the planner would choose an order that relies on a hash join the
-hash-join gate then rejects. The test
-`hash_join::tests::producer_seed_clears_scan_ratio_cap` asserts this relationship
-and fails if either constant changes in a way that breaks it.
-
-Relationships of this kind are maintained as tested invariants, so the cost
-model can be changed without silently invalidating decisions elsewhere.
-
 ### Inspecting plans
 
 Planner decisions are reported by [explain plans](../query/explain.md): the
 planned index hint where the planner sets one (the final permutation is chosen
 when the scan is built and is not shown), whether statistics or fallbacks were
-used, estimated row counts per node, hash-join selection and the reason an
-alternative was rejected, and whether patterns were reordered. Under root policy,
+used, estimated row counts per node, the physical operators chosen, and whether patterns were reordered. Under root policy,
 EXPLAIN plans with the same statistics as execution. Under a non-root policy it
 hides statistics, so the order and estimates it shows are heuristic and can
 differ from the plan that runs. To compare with the
@@ -426,17 +413,11 @@ In the pooled tree only the subject lane batches, and only where the indexed row
 are the whole answer; other shapes bind row by row.
 The planner selects a specialized operator when the shape warrants it.
 
-**`HashJoinOperator`** ([`hash_join.rs`](../../fluree-db-query/src/hash_join.rs))
-addresses object-to-subject joins between a small selective side and a large
-predicate scan. Driving from the selective side turns the large pattern into a
-right scan with a bound object. The nested-loop join answers that from the
-predicate's POST partition, reading each leaf at most once and searching it for
-each driving object. The hash join instead builds a table from the small side and
-probes it with one scan of the large predicate's partition. It is chosen when
-statistics show the probe predicate is no more than `HASH_JOIN_MAX_SCAN_RATIO`
-times the driving side's estimate and has at least 50,000 rows, or at least 1,000
-when the driving side is small (up to 20,000 rows) or medium (up to 250,000, and
-no smaller than the probe).
+An object-to-subject join between a small selective side and a large predicate
+needs no operator of its own: the object lane reads the predicate's POST
+partition in order, each leaf at most once and only where a driving object
+falls. That is never more than one scan of the partition, so no estimate has to
+choose between looking up and scanning.
 
 **`PropertyJoinOperator`** evaluates same-subject multi-predicate stars anchored
 by a bound object or a range filter (`?s a :Person ; :name ?n ; :email ?e`) as a
@@ -520,10 +501,7 @@ work that cannot affect the result. These mechanisms change how much is
 produced before the consumer is satisfied, not which rows the query returns.
 
 **Row goals.** For a join block with no sort or aggregation, a small
-`LIMIT + OFFSET` is treated as a hint about startup cost. The planner prefers a
-streaming nested-loop join to building a large hash table first (EXPLAIN reports
-the rejected hash join as `small-row-goal`), and probe windows start small and
-grow geometrically. A short join chain keeps its greedy starting pattern rather than
+`LIMIT + OFFSET` is treated as a hint about startup cost. Probe windows start small and grow geometrically. A short join chain keeps its greedy starting pattern rather than
 the start estimated to produce the fewest rows over the whole chain, since only
 the first rows matter. `PropertyJoinOperator` similarly reads a bound-object anchor
 in growing chunks and emits each chunk's rows before reading the next, so an
@@ -810,7 +788,7 @@ The materials needed to reproduce these results are in
 | Binary wire formats, cursors, decode, leaflet cache | [`fluree-db-binary-index`](../../fluree-db-binary-index/) |
 | Planner, estimation, reordering | [`fluree-db-query/src/planner.rs`](../../fluree-db-query/src/planner.rs) |
 | WHERE planning, operator tree build | [`fluree-db-query/src/execute/where_plan.rs`](../../fluree-db-query/src/execute/where_plan.rs) |
-| Join operators | `join.rs`, `hash_join.rs`, `property_join.rs`, `semijoin.rs`, `cyclic_bgp.rs` |
+| Join operators | `join.rs`, `property_join.rs`, `semijoin.rs`, `cyclic_bgp.rs` |
 | Aggregate rewrites | `aggregate_complement_fold.rs` |
 | Fast paths | `fluree-db-query/src/fast_*.rs` |
 | Count planner | `count_plan.rs`, `count_plan_exec.rs` |

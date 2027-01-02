@@ -588,14 +588,13 @@ impl Operator for SubqueryOperator {
     }
 
     fn estimated_rows(&self) -> Option<usize> {
-        // The subquery's OWN output estimate seeds the downstream object→subject
-        // hash join's driving estimate so a `(message HAS_CREATOR friend)` probe
-        // is costed against the ~producer size, not 1 — but ONLY for shapes whose
+        // The subquery's OWN output estimate seeds the chain estimate of the
+        // joins above it, so each is weighed against the ~producer size, not 1
+        // — but ONLY for shapes whose
         // output is reliably bounded (scalar aggregate, anchored `WITH DISTINCT`
         // producer, or explicit LIMIT). For an arbitrary subquery the estimate is
         // just body cardinality, which is fine for join ordering but too
-        // unreliable to perturb the hash-join cost model, so we keep the
-        // conservative `None` the operator returned before.
+        // unreliable to weigh a join against, so that is `None`.
         if self.optional {
             // At least a row for each of the parent's.
             return self.child.estimated_rows();

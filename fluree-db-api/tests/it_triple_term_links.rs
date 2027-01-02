@@ -1575,10 +1575,6 @@ fn link_counts(ledger: &LedgerState) -> Option<Vec<(String, u64)>> {
     Some(links.iter().map(|l| (l.sid.1.clone(), l.count)).collect())
 }
 
-/// What the planner adds to an indexed count for links the index has yet to
-/// take in.
-const UNINDEXED: i64 = 100;
-
 /// The link scan's planner estimate, read from the explain plan.
 async fn link_scan_estimate(fluree: &fluree_db_api::Fluree, ledger: &LedgerState) -> i64 {
     let db = fluree_db_api::GraphDb::from_ledger_state(ledger);
@@ -1621,7 +1617,7 @@ async fn link_counts_follow_every_build() {
                     ex:alice ex:knows ex:bob ~ ex:claim1 .\n";
     let (fluree, ledger) = import(&[("a.ttl", CLAIMS), ("b.ttl", restated)], alias).await;
     assert_eq!(link_counts(&ledger), expected(3));
-    assert_eq!(link_scan_estimate(&fluree, &ledger).await, 3 + UNINDEXED);
+    assert_eq!(link_scan_estimate(&fluree, &ledger).await, 3);
     fluree
         .reindex(alias, fluree_db_api::ReindexOptions::default())
         .await
@@ -1649,13 +1645,16 @@ async fn link_counts_follow_every_build() {
             // +2 knows (claim9, bob knows erin), -1 knows (the cascaded
             // retract), and an age re-point that keeps age at one.
             let ledger = change_claims_without_indexing(&fluree, ledger).await;
+            // Until they are indexed, a scan reads the links of every
+            // predicate that are not.
+            assert!(link_scan_estimate(&fluree, &ledger).await > 4);
             let t = ledger.t();
             support::trigger_index_and_wait(&handle, ledger_id, t).await;
             support::wait_for_index_application(&fluree, ledger_id, t).await;
             let ledger = fluree.ledger(ledger_id).await.expect("reload");
             assert_eq!(ledger.index_t(), t);
             assert_eq!(link_counts(&ledger), expected(4));
-            assert_eq!(link_scan_estimate(&fluree, &ledger).await, 4 + UNINDEXED);
+            assert_eq!(link_scan_estimate(&fluree, &ledger).await, 4);
         })
         .await;
 }

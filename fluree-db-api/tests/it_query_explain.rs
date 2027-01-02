@@ -6,50 +6,10 @@ mod support;
 
 use fluree_db_api::FlureeBuilder;
 use serde_json::json;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use support::{genesis_ledger, graphdb_from_ledger};
-
-/// Serializes `FLUREE_HASH_JOIN` access across this file's tests and restores the
-/// prior value on drop. `HashJoinPlanner` reads this var at plan time, so a test
-/// that forces the hash join must not run while another builds a plan, and must not
-/// leak the override on panic. Every plan-building test holds one for its duration;
-/// `acquire()` starts each test in the default (AUTO) mode.
-struct HashJoinEnv {
-    _guard: MutexGuard<'static, ()>,
-    prev: Option<String>,
-}
-
-impl HashJoinEnv {
-    fn acquire() -> Self {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let guard = LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = std::env::var("FLUREE_HASH_JOIN").ok();
-        std::env::remove_var("FLUREE_HASH_JOIN");
-        Self {
-            _guard: guard,
-            prev,
-        }
-    }
-    fn force_on(&self) {
-        std::env::set_var("FLUREE_HASH_JOIN", "1");
-    }
-}
-
-impl Drop for HashJoinEnv {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => std::env::set_var("FLUREE_HASH_JOIN", v),
-            None => std::env::remove_var("FLUREE_HASH_JOIN"),
-        }
-    }
-}
 
 #[tokio::test]
 async fn explain_unindexed_plans_from_novelty_stats() {
-    let _env = HashJoinEnv::acquire();
     // Never indexed: execution plans from the statistics of the unindexed
     // writes, and so does EXPLAIN.
     let fluree = FlureeBuilder::memory().build_memory();
@@ -83,7 +43,6 @@ async fn explain_unindexed_plans_from_novelty_stats() {
 
 #[tokio::test]
 async fn explain_sparql_unindexed_plans_from_novelty_stats() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "no-stats-sparql:main").await;
 
@@ -116,7 +75,6 @@ async fn explain_sparql_unindexed_plans_from_novelty_stats() {
 
 #[tokio::test]
 async fn explain_physical_plan_present_and_concretely_named() {
-    let _env = HashJoinEnv::acquire();
     // plan.physical is built from the REAL operator tree (build-only, no exec).
     // Validate it is present and operators resolve to concrete names (the
     // default op_name() must see through dyn dispatch, not report "dyn Operator").
@@ -184,72 +142,7 @@ fn physical_find_op<'a>(node: &'a serde_json::Value, name: &str) -> Option<&'a s
 }
 
 #[tokio::test]
-async fn explain_physical_object_subject_join_shows_hash_join_decision() {
-    // 2-pattern object→subject join: `?b ex:knows ?x` with `?x` bound from
-    // `?a ex:knows ?x`. This is the exact shape the object→subject hash join
-    // targets. Default (no stats): the planner keeps the NestedLoop and records
-    // the rejected hash-join reason. FLUREE_HASH_JOIN=1: the hash join is chosen.
-    let env = HashJoinEnv::acquire(); // AUTO mode; restored (and serialized) via guard
-    let fluree = FlureeBuilder::memory().build_memory();
-    let ledger0 = genesis_ledger(&fluree, "physical-join:main").await;
-    let ledger = fluree
-        .insert(
-            ledger0,
-            &json!({
-                "@context": {"ex":"http://example.org/"},
-                "@id":"ex:alice",
-                "ex:knows": {"@id":"ex:bob"}
-            }),
-        )
-        .await
-        .expect("seed")
-        .ledger;
-
-    let sparql =
-        "PREFIX ex: <http://example.org/>\nSELECT ?a ?b WHERE { ?a ex:knows ?x . ?b ex:knows ?x }";
-    let db = graphdb_from_ledger(&ledger);
-
-    // Default (AUTO): nested-loop join, hash join evaluated and rejected.
-    let resp = fluree
-        .explain_sparql(&db, sparql)
-        .await
-        .expect("explain_sparql");
-    let physical = &resp["plan"]["physical"];
-    eprintln!(
-        "PHYSICAL(nl) = {}",
-        serde_json::to_string_pretty(physical).unwrap()
-    );
-    let nl = physical_find_op(physical, "NestedLoopJoinOperator")
-        .expect("expected a NestedLoopJoinOperator in physical plan");
-    assert_eq!(
-        nl["details"]["hash-join-chosen"], false,
-        "nested loop should record the rejected hash join"
-    );
-    assert!(
-        nl["details"]["hash-join-reason"].is_string(),
-        "nested loop should carry a hash-join reason"
-    );
-
-    // Forced: the object→subject hash join is selected.
-    env.force_on();
-    let resp_forced = fluree
-        .explain_sparql(&db, sparql)
-        .await
-        .expect("explain_sparql");
-    let physical_forced = &resp_forced["plan"]["physical"];
-    eprintln!(
-        "PHYSICAL(hash) = {}",
-        serde_json::to_string_pretty(physical_forced).unwrap()
-    );
-    let hj = physical_find_op(physical_forced, "HashJoinOperator")
-        .expect("expected a HashJoinOperator under FLUREE_HASH_JOIN=1");
-    assert_eq!(hj["details"]["hash-join-chosen"], true);
-    assert_eq!(hj["details"]["hash-join-reason"], "forced-on");
-}
-
-#[tokio::test]
 async fn explain_logical_estimates_are_bound_var_aware() {
-    let _env = HashJoinEnv::acquire();
     // `?s ex:p ?o . ?o ex:q ?x`: the second triple's subject ?o is bound by the
     // first, so its logical estimate must be the (selective) bound-subject estimate,
     // not a full predicate scan as if no earlier variable were bound: three `ex:p`
@@ -293,7 +186,6 @@ async fn explain_logical_estimates_are_bound_var_aware() {
 
 #[tokio::test]
 async fn explain_physical_plan_surfaces_fast_path() {
-    let _env = HashJoinEnv::acquire();
     // A COUNT(*) over a predicate is answered by a metadata fast path. The
     // planner selects it at build time, so plan.physical names the fast-path
     // operator (label-tagged) — the signal the pattern-level views cannot give.
@@ -336,7 +228,6 @@ async fn explain_physical_plan_surfaces_fast_path() {
 
 #[tokio::test]
 async fn explain_physical_expands_subquery_inner_plan() {
-    let _env = HashJoinEnv::acquire();
     // BSBM-BI queries are subquery-based; the inner joins are where the time is.
     // The SubqueryOperator builds its subplan lazily, so explain rebuilds it
     // (build-only) and exposes it under a `SubqueryBody` node.
@@ -391,7 +282,6 @@ async fn explain_physical_expands_subquery_inner_plan() {
 
 #[tokio::test]
 async fn explain_logical_plan_preserves_compound_structure() {
-    let _env = HashJoinEnv::acquire();
     // The `logical` plan view is the compound-aware reorder_patterns order,
     // available even without stats. Verify a triple + OPTIONAL render as a
     // `triple` node and an `optional` node containing its inner triple.
@@ -501,7 +391,6 @@ async fn chain_physical_plan(sparql: &str) -> serde_json::Value {
 /// the early-dedup insertion.
 #[tokio::test]
 async fn explain_chain_count_distinct_inserts_early_dedup() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT (COUNT(DISTINCT ?x) AS ?c)\n\
@@ -538,7 +427,6 @@ fn count_early_dedup_nodes(node: &serde_json::Value) -> usize {
 /// intermediate (BSBM Q5's label probe behind its deduplicated candidates).
 #[tokio::test]
 async fn explain_chain_dedups_only_where_a_live_var_dies() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT DISTINCT ?m ?x\n\
@@ -561,7 +449,6 @@ async fn explain_chain_dedups_only_where_a_live_var_dies() {
 /// same early dedup applies.
 #[tokio::test]
 async fn explain_chain_max_inserts_early_dedup() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT (MAX(?x) AS ?mx)\n\
@@ -578,7 +465,6 @@ async fn explain_chain_max_inserts_early_dedup() {
 /// inserted anywhere in the chain.
 #[tokio::test]
 async fn explain_chain_plain_count_no_early_dedup() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT (COUNT(?x) AS ?c)\n\
@@ -596,7 +482,6 @@ async fn explain_chain_plain_count_no_early_dedup() {
 /// early dedup (the sensitive one still observes multiplicity).
 #[tokio::test]
 async fn explain_chain_mixed_aggregates_no_early_dedup() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT (COUNT(DISTINCT ?x) AS ?c) (COUNT(?x) AS ?n)\n\
@@ -616,7 +501,6 @@ async fn explain_chain_mixed_aggregates_no_early_dedup() {
 /// one `DistinctOperator` may appear: the outer one above the aggregation.
 #[tokio::test]
 async fn explain_select_distinct_plain_count_only_outer_distinct() {
-    let _env = HashJoinEnv::acquire();
     let physical = chain_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT DISTINCT (COUNT(?x) AS ?c)\n\
@@ -667,7 +551,6 @@ async fn areas_physical_plan(sparql: &str) -> serde_json::Value {
 /// `AggregateOperator` pair (which stores every input row).
 #[tokio::test]
 async fn explain_grouped_select_expression_streams() {
-    let _env = HashJoinEnv::acquire();
     for aggregate in ["(COUNT(?e) AS ?n)", "(MIN(?e) AS ?m)"] {
         let physical = areas_physical_plan(&format!(
             "PREFIX ex: <http://example.org/>\n\
@@ -693,7 +576,6 @@ async fn explain_grouped_select_expression_streams() {
 /// dedup applies below it, exactly as for `SELECT ?a … GROUP BY ?a`.
 #[tokio::test]
 async fn explain_dedup_only_grouped_select_expression() {
-    let _env = HashJoinEnv::acquire();
     let physical = areas_physical_plan(
         "PREFIX ex: <http://example.org/>\n\
          SELECT (IF(?a = \"Net\", \"network\", \"other\") AS ?seg)\n\
@@ -762,7 +644,6 @@ fn assert_bind_seeds_every_scan(physical: &serde_json::Value, shape: &str) {
 
 #[tokio::test]
 async fn sparql_constant_iri_bind_seeds_the_triples_that_read_it() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = about_lang_ledger(&fluree, "bind-seed-sparql:main").await;
     let db = graphdb_from_ledger(&ledger);
@@ -814,7 +695,6 @@ async fn sparql_constant_iri_bind_seeds_the_triples_that_read_it() {
 
 #[tokio::test]
 async fn jsonld_constant_iri_bind_seeds_the_triples_that_read_it() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = about_lang_ledger(&fluree, "bind-seed-jsonld:main").await;
     let db = graphdb_from_ledger(&ledger);
@@ -856,7 +736,6 @@ async fn jsonld_constant_iri_bind_seeds_the_triples_that_read_it() {
 /// `xsd:double` ones, as `VALUES ?n { 1 }` does.
 #[tokio::test]
 async fn literal_bind_ahead_of_a_constant_iri_bind_still_compares_terms() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "bind-seed-literal-first:main").await;
     let ledger = fluree
@@ -910,7 +789,6 @@ async fn literal_bind_ahead_of_a_constant_iri_bind_still_compares_terms() {
 /// outer row.
 #[tokio::test]
 async fn constant_iri_bind_seed_keeps_bind_results() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger = about_lang_ledger(&fluree, "bind-seed-results:main").await;
     let db = graphdb_from_ledger(&ledger);
@@ -966,7 +844,6 @@ async fn constant_iri_bind_seed_keeps_bind_results() {
 /// so that one stays.
 #[tokio::test]
 async fn constant_iri_bind_leaves_a_star_its_property_join() {
-    let _env = HashJoinEnv::acquire();
     let fluree = FlureeBuilder::memory().build_memory();
     let ledger0 = genesis_ledger(&fluree, "bind-seed-star:main").await;
     let ledger = fluree

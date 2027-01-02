@@ -228,9 +228,9 @@ async fn bi_q4_shared_aggregate_bounds_work() {
         fuel.push(result.fuel.expect("tracked query fuel"));
     }
     // A work-count guard, not a wall-clock assertion. The observed reduction
-    // is approximately 9x; allow ample headroom for unrelated accounting changes.
+    // is a little over 2x.
     assert!(
-        fuel[0] * 4.0 < fuel[1],
+        fuel[0] * 1.5 < fuel[1],
         "shared and correlated fuel: {fuel:?}"
     );
 }

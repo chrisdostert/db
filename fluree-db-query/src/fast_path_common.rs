@@ -3607,7 +3607,7 @@ pub(crate) fn probe_lane_admission(
     if ctx.eager_materialization && output == LaneOutput::Encoded {
         return Some(ProbeLanePlan::Decline);
     }
-    if !matches!(ctx.active_graphs(), crate::dataset::ActiveGraphs::Single) {
+    if !ctx.reads_its_own_graph() {
         return Some(ProbeLanePlan::Decline);
     }
     None
@@ -3620,7 +3620,7 @@ pub(crate) fn probe_lane_admission(
 pub(crate) fn pooled_probe_lane(ctx: &ExecutionContext<'_>, pred_sids: &[&Sid]) -> ProbeLanePlan {
     let ok = !ctx.is_history_range()
         && !ctx.eager_materialization
-        && matches!(ctx.active_graphs(), crate::dataset::ActiveGraphs::Single)
+        && ctx.reads_its_own_graph()
         && ctx.overlay_free_single_graph()
         && ctx
             .binary_store()

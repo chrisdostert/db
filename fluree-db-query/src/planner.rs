@@ -41,10 +41,6 @@ pub enum PatternType {
 const HIGHLY_SELECTIVE: f64 = 1.0;
 /// Medium selectivity - fallback for bound-subject patterns
 const MODERATELY_SELECTIVE: f64 = 10.0;
-/// Links a pinned scan is taken to read in novelty, whose number the statistics
-/// don't hold: more than a lookup of a known subject's own terms finds, however
-/// few links of the predicate are indexed.
-const UNINDEXED_LINKS: f64 = 100.0;
 /// Fallback for bound-object patterns (`?s <p> <o>`).
 ///
 /// With no statistics, we still treat a bound object as more selective than a
@@ -70,16 +66,10 @@ const ANCHORED_PROPERTY_PATH_SELECTIVITY: f64 = 100.0;
 /// pushes the producer behind unrelated sources in join ordering. Estimate such
 /// an anchored producer at this small bounded value so it is placed first and
 /// binds its output before consumers are ranked.
-///
-/// Tuned above the pure-ordering minimum: it ALSO seeds the object→subject
-/// hash-join driving estimate for a downstream consumer (a `(message
-/// HAS_CREATOR friend)` probe), so it must stay realistic enough that
-/// `probe_count / driving_est` clears [`hash_join`'s scan-ratio cap](crate::hash_join)
-/// — too small (e.g. 100) re-rejects the very hash join this ordering unlocks.
-/// That coupling is asserted by `hash_join::tests::producer_seed_clears_scan_ratio_cap`,
-/// which fails if either this value or `HASH_JOIN_MAX_SCAN_RATIO` drifts below
-/// the targeted probe size.
 pub(crate) const DISTINCT_SUBQUERY_PRODUCER_SELECTIVITY: f64 = 500.0;
+/// Largest requested prefix that prefers startup latency over throughput: what
+/// the smallest batched probe window already answers.
+const ROW_GOAL_MAX: usize = crate::operator::flush::MIN_FLUSH;
 /// Full scan - all variables unbound
 const FULL_SCAN: f64 = 1e12;
 
@@ -331,7 +321,7 @@ fn class_count(stats: &StatsView, class: &Term) -> Option<u64> {
 ///
 /// Bound-subject / bound-object fan-out is kept FRACTIONAL (floored at 1.0, never
 /// rounded up): it is a per-row multiplier that seed ranking compares across
-/// patterns and the hash-join cost model multiplies along a chain. Rounding it up
+/// patterns and the chain estimate multiplies along a chain. Rounding it up
 /// erased the distinction between a 1.004-per-subject predicate and a
 /// 1.96-per-subject one, so a star join over both tied and kept source order — and
 /// with HLL-estimated NDV the ratio for a one-value-per-subject predicate lands
@@ -451,8 +441,7 @@ pub(crate) fn estimate_triple_row_count(
             // object-pinned wildcard is a reverse OPST probe bounded by the
             // node's in-degree, not a world scan. Cypher's untyped
             // relationship `(a)-[r]->(n {…})` lowers to exactly this shape;
-            // scoring it FULL_SCAN poisoned every downstream driving-set
-            // estimate (hash joins rejected with driving-est 1e12) and made
+            // scoring it FULL_SCAN poisoned every downstream estimate and made
             // reorder treat the whole chain as hopeless.
             //
             // The statistics bound that in-degree: what links lead to a node,
@@ -1236,7 +1225,7 @@ fn subquery_body_has_constant_anchor(patterns: &[Pattern]) -> bool {
 }
 
 /// Estimate a subquery's OUTPUT cardinality (what join ordering and the
-/// hash-join driving estimate care about) — NOT the size of its internal scan.
+/// chain estimate care about) — NOT the size of its internal scan.
 ///
 /// - A scalar aggregate (implicit `GROUP BY`) emits exactly one row.
 /// - A `DISTINCT` producer of a single var anchored by a constant in its body
@@ -1249,7 +1238,7 @@ fn subquery_body_has_constant_anchor(patterns: &[Pattern]) -> bool {
 /// is acceptable. The operator cost model takes the narrower
 /// [`subquery_output_estimate_is_bounded`] gate before trusting this value (see
 /// `SubqueryOperator::estimated_rows`), so an arbitrary subquery's body-cardinality
-/// guess does not perturb downstream hash-join decisions.
+/// guess does not perturb downstream join choices.
 pub(crate) fn estimate_subquery_output(sq: &SubqueryPattern, stats: Option<&StatsView>) -> f64 {
     let rows = match &sq.grouping {
         Some(Grouping::Implicit { .. }) => HIGHLY_SELECTIVE,
@@ -1268,19 +1257,19 @@ pub(crate) fn estimate_subquery_output(sq: &SubqueryPattern, stats: Option<&Stat
 }
 
 /// Is [`estimate_subquery_output`] reliable enough to feed the operator cost
-/// model (`SubqueryOperator::estimated_rows`, which seeds the downstream
-/// hash-join driving estimate)?
+/// model (`SubqueryOperator::estimated_rows`, which seeds the chain
+/// estimate of the joins above it)?
 ///
 /// True only for shapes whose output is bounded INDEPENDENT of body
 /// cardinality:
 /// - a scalar aggregate (implicit `GROUP BY`) — exactly one row;
-/// - an anchored `DISTINCT` single-var producer — the intended hash-join seed;
+/// - an anchored `DISTINCT` single-var producer — the intended seed;
 /// - any subquery with an explicit `LIMIT` — a hard cap.
 ///
 /// For everything else (a plain row-per-solution subquery, or an explicit
 /// `GROUP BY` whose distinct-key count we cannot estimate) the value is just the
 /// body cardinality — a fine upper bound for join *ordering* but too unreliable
-/// to perturb hash-join cost decisions, so the operator keeps the conservative
+/// to perturb join choices, so the operator keeps the conservative
 /// `None`.
 pub(crate) fn subquery_output_estimate_is_bounded(sq: &SubqueryPattern) -> bool {
     matches!(&sq.grouping, Some(Grouping::Implicit { .. }))
@@ -1939,8 +1928,9 @@ impl RankedPattern {
 /// term a filter pins to inner predicate `pin` reads only that predicate's
 /// handle interval: its live links, not every link.
 ///
-/// It also reads the links of every predicate in novelty, which no statistics
-/// count ([`UNINDEXED_LINKS`]).
+/// It also reads the links of every predicate in novelty
+/// ([`StatsView::unindexed_links`]); where those are not counted, it may read
+/// every link.
 fn estimate_pinned(
     pattern: &Pattern,
     pin: Option<&Sid>,
@@ -1949,9 +1939,9 @@ fn estimate_pinned(
 ) -> PatternEstimate {
     if let (Some(pin), Some(stats), Pattern::Triple(tp)) = (pin, stats, pattern) {
         if classify_pattern(tp, bound_vars) == PatternType::PropertyScan {
-            if let Some(links) = stats.link_count(pin) {
+            if let (Some(links), Some(unindexed)) = (stats.link_count(pin), stats.unindexed_links) {
                 return PatternEstimate::Source {
-                    row_count: links as f64 + UNINDEXED_LINKS,
+                    row_count: links.saturating_add(unindexed) as f64,
                 };
             }
         }
@@ -2591,7 +2581,7 @@ pub(crate) fn reorder_patterns_greedy(
 /// [`reorder_patterns_with_seed`] for a plan that needs only its first
 /// `row_goal` rows ([`crate::temporal_mode::PlanningContext::row_goal`]). A
 /// goal small enough to prefer startup latency
-/// ([`crate::hash_join::ROW_GOAL_MAX`]) keeps the greedy start: the seed
+/// ([`ROW_GOAL_MAX`]) keeps the greedy start: the seed
 /// look-ahead weighs every row the plan produces, not the first ones.
 pub fn reorder_patterns_for_goal(
     patterns: &[Pattern],
@@ -2600,7 +2590,7 @@ pub fn reorder_patterns_for_goal(
     row_goal: Option<usize>,
 ) -> Vec<Pattern> {
     let greedy = reorder_greedy(patterns, stats, seed);
-    let small_goal = row_goal.is_some_and(|goal| goal <= crate::hash_join::ROW_GOAL_MAX);
+    let small_goal = row_goal.is_some_and(|goal| goal <= ROW_GOAL_MAX);
     match stats {
         Some(stats) if seed.schema.is_empty() && !small_goal => {
             look_ahead_seed(patterns, greedy, stats)
@@ -2734,7 +2724,7 @@ fn beats_today(rows: f64, today: f64) -> bool {
 /// The estimated rows each step of `order` produces, summed: each step's
 /// [`corrected_step_rows`] where it applies, elsewhere the running estimate
 /// the physical join choice weighs it against
-/// ([`crate::hash_join::HashJoinPlanner`]).
+/// ([`crate::chain_estimate::ChainEstimate`]).
 fn chain_rows(order: &[Pattern], stats: &StatsView) -> f64 {
     let mut bound = HashSet::new();
     let mut reached = Reached::default();
@@ -2961,6 +2951,7 @@ fn reorder_greedy(
     // `?product`-establishing offer scan look like a consumer of the subquery,
     // deferring it behind a lookup keyed by `?product` and blowing the plan up.
     let linked = subqueries_linked_to(patterns, seed, stats);
+    let in_hand = vars_in_hand(patterns, seed);
     let subquery_output_vars: HashSet<VarId> = patterns
         .iter()
         .enumerate()
@@ -2968,6 +2959,10 @@ fn reorder_greedy(
             Pattern::Subquery(sq) if subquery_correlation_vars(sq, patterns, i).is_empty() => {
                 let mut outputs = subquery_pipeline_output_vars(sq, patterns, i);
                 outputs.retain(|v| !linked.get(&i).is_some_and(|keys| keys.contains(v)));
+                // Nor is what is in hand already: the sub-SELECT is joined by
+                // it, and what it leads to need not wait.
+                let own = subquery_join_keys(sq).unwrap_or_default();
+                outputs.retain(|v| !(own.contains(v) && in_hand.contains(v)));
                 Some(outputs)
             }
             _ => None,
@@ -3435,13 +3430,13 @@ fn release_barrier_blocker(
 
 /// Tie-break signal for join ordering: if the candidate source is placed (binding
 /// its produced vars), the largest probe-predicate count that would become an
-/// object→subject hash join — a remaining triple `?s <p> ?o` whose object `?o` the
-/// candidate binds while the subject `?s` stays new. Driving from such a start keeps
-/// that high-cardinality predicate a single contiguous hash-probe scan instead of a
+/// object→subject lookup — a remaining triple `?s <p> ?o` whose object `?o` the
+/// candidate binds while the subject `?s` stays new. Driving from such a start reads
+/// only that high-cardinality predicate's rows for the objects in hand, instead of a
 /// forward join over a large intermediate, so among equally-selective starts we
-/// prefer the one unlocking the biggest such scan. Returns `0` when nothing is
+/// prefer the one unlocking the biggest such lookup. Returns `0` when nothing is
 /// unlocked or stats are absent, so it only ever breaks exact row-count ties.
-fn unlocked_object_hash_scan(
+fn unlocked_object_lookup(
     candidate: usize,
     remaining: &[RankedPattern],
     bound_vars: &HashSet<VarId>,
@@ -3888,8 +3883,8 @@ fn rank_seed_candidates(
         })
         // 4. Equal-cardinality only: keep the larger predicate hash-able.
         .then_with(|| {
-            let bi = unlocked_object_hash_scan(i, remaining, bound_vars, stats);
-            let bj = unlocked_object_hash_scan(j, remaining, bound_vars, stats);
+            let bi = unlocked_object_lookup(i, remaining, bound_vars, stats);
+            let bj = unlocked_object_lookup(j, remaining, bound_vars, stats);
             bj.cmp(&bi)
         })
         // 5. Stable: original position.
@@ -4380,6 +4375,22 @@ fn subquery_join_keys(sq: &SubqueryPattern) -> Option<HashSet<VarId>> {
     })
 }
 
+/// What is known before anything is read: what the seed binds on every row, and
+/// what a `VALUES` does that no OPTIONAL before it holds back.
+fn vars_in_hand(patterns: &[Pattern], seed: &SeedVars) -> HashSet<VarId> {
+    let mut in_hand = seed.bound_in_every_row.clone();
+    for (i, p) in patterns.iter().enumerate() {
+        if let Pattern::Values { vars, .. } = p {
+            if values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
+                .is_empty()
+            {
+                in_hand.extend(must_bind_vars(p, BindTargets::Bound));
+            }
+        }
+    }
+    in_hand
+}
+
 /// The sub-SELECTs that what is in hand leads to, each with the variables it
 /// is led to by: from the rows of a `VALUES`, or of the seed, through triples
 /// either way, to a variable the sub-SELECT binds on every row.
@@ -4413,16 +4424,7 @@ fn subqueries_linked_to(
     if keys.is_empty() {
         return HashMap::new();
     }
-    let mut in_hand = seed.bound_in_every_row.clone();
-    for (i, p) in patterns.iter().enumerate() {
-        if let Pattern::Values { vars, .. } = p {
-            if values_optional_barrier_indices(vars, &patterns[..i], &seed.bound_in_every_row)
-                .is_empty()
-            {
-                in_hand.extend(vars.iter().copied());
-            }
-        }
-    }
+    let in_hand = vars_in_hand(patterns, seed);
     // What each variable is reached by, and in how many rows for one in hand:
     // the one of fewest next.
     let mut reached: HashMap<VarId, (f64, &TriplePattern)> = HashMap::new();
@@ -5067,7 +5069,7 @@ mod tests {
             Ref::Sid(sid("kind")),
             "4,000 makers in JP outrun the kind's chain"
         );
-        let small_goal = crate::hash_join::ROW_GOAL_MAX;
+        let small_goal = ROW_GOAL_MAX;
         let first_for_goal = |goal| match &reorder_patterns_for_goal(
             &patterns,
             Some(&with_counts(10, 50)),
@@ -6581,7 +6583,7 @@ mod tests {
             binders: Vec::new(),
         }];
         assert_eq!(
-            unlocked_object_hash_scan(0, &remaining, &bound, Some(&stats)),
+            unlocked_object_lookup(0, &remaining, &bound, Some(&stats)),
             100_000
         );
         assert!(unlocks_deferred_filter(&remaining[1], &bound, &deferred));
@@ -7016,13 +7018,13 @@ mod tests {
     }
 
     #[test]
-    fn reorder_bowtie_drives_the_side_that_unlocks_the_bigger_hash_join() {
+    fn reorder_bowtie_drives_the_side_that_unlocks_the_bigger_lookup() {
         // BSBM-BI F2 shape, written producer/DE-first:
         //   ?product producer ?producer . ?producer country DE .
         //   ?review reviewFor ?product . ?review reviewer ?reviewer . ?reviewer country US .
         // Both country filters tie on estimate (same predicate). The tie-break must
         // drive from the US side, because that makes the 2.85M-row rev:reviewer join
-        // an object→subject hash join; DE-first only unlocks the 285K producer join
+        // an object→subject lookup; DE-first only unlocks the 285K producer join
         // and leaves the reviewer chain as forward joins (the 110s→2.38s case).
         let product = VarId(0);
         let producer = VarId(1);
@@ -7065,7 +7067,7 @@ mod tests {
         assert_eq!(
             first.o.as_sid().map(|s| &*s.name),
             Some("US"),
-            "tie-break should drive the side that unlocks the 2.85M rev:reviewer hash join, got {ordered:?}"
+            "tie-break should drive the side that unlocks the 2.85M rev:reviewer lookup, got {ordered:?}"
         );
         // ...and rev:reviewer is placed before producer (US chain first).
         let pred_order: Vec<&str> = ordered
@@ -10220,10 +10222,10 @@ mod tests {
     // --- which subquery shapes feed the operator cost model -------------------
     //
     // `subquery_output_estimate_is_bounded` gates `SubqueryOperator::estimated_rows`
-    // (which seeds the downstream hash-join driving estimate). Only reliably
+    // (which seeds the chain estimate of the joins above it). Only reliably
     // bounded shapes may return `Some`; an arbitrary subquery keeps the
-    // conservative `None` so its body-cardinality guess cannot perturb hash-join
-    // decisions for unrelated queries.
+    // conservative `None` so its body-cardinality guess cannot perturb join
+    // choices for unrelated queries.
 
     use crate::ir::{AggregateFn, AggregateSpec};
 
@@ -10260,7 +10262,7 @@ mod tests {
 
     #[test]
     fn anchored_distinct_producer_is_bounded() {
-        // `WITH DISTINCT ?x` over an anchored body — the intended hash-join seed.
+        // `WITH DISTINCT ?x` over an anchored body — the intended seed.
         let sq = SubqueryPattern::new(vec![VarId(0)], vec![value_anchor(VarId(0))]).with_distinct();
         assert!(subquery_output_estimate_is_bounded(&sq));
     }
@@ -10345,15 +10347,17 @@ mod tests {
         assert_eq!(first(&stats), Ref::Sid(Sid::new(100, "type")));
 
         stats.links = Some(HashMap::from([(part_of.clone(), 120_000)]));
+        stats.unindexed_links = Some(70);
         assert_eq!(first(&stats), Ref::Sid(reifies));
         let pins = link_pins(&patterns);
         assert_eq!(
             estimate_in_group(&patterns[2], &pins, &HashSet::new(), Some(&stats)).row_count(),
-            120_000.0 + UNINDEXED_LINKS
+            120_070.0
         );
-        // An index with few of the links says nothing of those yet to be
-        // indexed: what a known subject states is read first.
+        // Few links are the predicate's, but a scan for them reads all the
+        // index does not hold: what a known subject states is read first.
         stats.links = Some(HashMap::from([(part_of.clone(), 5)]));
+        stats.unindexed_links = Some(1_000);
         let known = Pattern::Triple(TriplePattern::new(
             Ref::Sid(Sid::new(100, "known")),
             Ref::Var(VarId(8)),
