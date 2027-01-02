@@ -576,6 +576,40 @@ pub fn eval_str_after<R: RowAccess>(
     }
 }
 
+/// An XPath `fn:replace` replacement as the regex engine reads it: `$1` is the
+/// first group whatever follows it (`$1Street`; the engine would seek a group
+/// named `1Street`), of as many digits as name one of the `groups`, and `\$`
+/// and `\\` are themselves.
+fn replacement_of(text: &str, groups: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        match c {
+            '\\' if matches!(rest.peek(), Some('$' | '\\')) => match rest.next() {
+                Some('$') => out.push_str("$$"),
+                _ => out.push('\\'),
+            },
+            '$' => {
+                let Some(mut group) = rest.peek().and_then(|d| d.to_digit(10)) else {
+                    out.push_str("$$");
+                    continue;
+                };
+                rest.next();
+                while let Some(more) = rest.peek().and_then(|d| d.to_digit(10)) {
+                    if (group * 10 + more) as usize > groups {
+                        break;
+                    }
+                    group = group * 10 + more;
+                    rest.next();
+                }
+                out.push_str(&format!("${{{group}}}"));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn eval_replace<R: RowAccess>(
     args: &[Expression],
     row: &R,
@@ -614,7 +648,8 @@ pub fn eval_replace<R: RowAccess>(
             if let Some(ctx) = ctx {
                 ctx.tracker.consume_fuel(1)?;
             }
-            let replaced = re.replace_all(s, r).into_owned();
+            let r = replacement_of(r, re.captures_len() - 1);
+            let replaced = re.replace_all(s, r.as_str()).into_owned();
             Ok(Some(string_with_lang(&replaced, lang)))
         }
         _ => Ok(None),
@@ -976,6 +1011,18 @@ mod tests {
             Sid::new(2, "string"),
         )];
         Batch::new(schema, vec![col]).unwrap()
+    }
+
+    #[test]
+    fn a_group_ends_where_no_more_digits_name_one() {
+        let re = regex::Regex::new("(^| )St( |$)").unwrap();
+        let written = |with: &str| {
+            re.replace_all("Hale St", replacement_of(with, 2).as_str())
+                .into_owned()
+        };
+        assert_eq!(written("$1Street$2"), "Hale Street");
+        assert_eq!(written("$12"), "Hale 2");
+        assert_eq!(written("\\$1 $"), "Hale$1 $");
     }
 
     #[test]
