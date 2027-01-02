@@ -1555,6 +1555,53 @@ async fn vector_sync_after_a_drop_rebuilds_from_what_the_ledger_holds() {
     assert!(!idx.contains(ledger_id, "http://example.org/doc1"));
 }
 
+/// An index whose head says another format, as another version left it, is
+/// built anew by the next sync, and its files go in their time.
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn vector_sync_builds_anew_an_index_it_cannot_read() {
+    use fluree_db_core::{ContentKind, ContentStore};
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "vector/format:main";
+    let ledger = support::genesis_ledger(&fluree, ledger_id).await;
+    let doc = json!({
+        "@context": { "ex": "http://example.org/" },
+        "@id": "ex:doc1", "@type": "ex:Doc",
+        "ex:embedding": { "@value": [0.5, 0.5, 0.0], "@type": "@vector" }
+    });
+    fluree.insert(ledger, &doc).await.unwrap();
+    let query = json!({
+        "@context": { "ex": "http://example.org/" },
+        "where": [{ "@id": "?x", "@type": "ex:Doc" }],
+        "select": { "?x": ["@id", "ex:embedding"] }
+    });
+    let config = VectorCreateConfig::new("format-test", ledger_id, query, "ex:embedding", 3);
+    let created = fluree.create_vector_index(config).await.unwrap();
+    let gs = &created.graph_source_id;
+
+    let store = fluree.graph_source_store(gs).unwrap();
+    let record = fluree.nameservice().lookup_graph_source(gs).await.unwrap();
+    let record = record.unwrap();
+    let head = store.get(record.index_id.as_ref().unwrap()).await.unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    head["format"] = json!(0);
+    let bytes = serde_json::to_vec(&head).unwrap();
+    let other = store.put(ContentKind::IndexRoot, &bytes).await.unwrap();
+    let (name, branch) = gs.split_once(':').unwrap();
+    fluree
+        .publisher()
+        .unwrap()
+        .publish_graph_source_index_allow_equal(name, branch, &other, record.index_t, &[])
+        .await
+        .unwrap();
+    assert!(fluree.load_vector_index(gs).await.is_err());
+
+    let synced = fluree.sync_vector_index(gs).await.unwrap();
+    assert!(synced.was_full_resync);
+    let index = fluree.load_vector_index(gs).await.unwrap();
+    assert!(index.contains(ledger_id, "http://example.org/doc1"));
+}
+
 /// An index is read once: a search, and a sync, then need only what later
 /// syncs changed, in the instance that syncs and in one beside it. Every
 /// file the index was read from is deleted, so neither could read it again.

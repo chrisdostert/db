@@ -1,16 +1,18 @@
 //! Exact nearest neighbors, whatever the number of vectors.
 //!
-//! A search reads one byte a dimension of every vector, which bounds each
-//! one's score: its codes' product, give or take what rounding to a byte can
-//! have changed. Those whose bound reaches the `k`th best are then scored in
-//! full. So its results are those of scoring every vector in full, always; a
-//! graph over the vectors instead loses what lies apart from the rest once
-//! much of the index is near copies (a sender's mails).
+//! A search reads four bits a dimension of every vector, which bound each
+//! one's score: its codes' product, give or take what the rounding may have
+//! changed ([`SURE`]). Those whose bound reaches the `k`th best are then
+//! scored in full, however many they are. So its results are those of scoring
+//! every vector in full; a graph over the vectors, or a shortlist of a fixed
+//! length, instead loses what lies apart from the rest once much of the index
+//! is near copies (a sender's mails).
 //!
 //! The codes are all a search needs to begin, so an index read from storage
 //! has them first: a vector in full is [`Row`] of a file until it is read,
 //! and a search says which ones it needs.
 
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -66,14 +68,23 @@ pub(crate) enum Full<V> {
 /// How many vectors a search reads in full before it looks whether it needs more.
 const READ_FIRST: usize = 512;
 
-/// Vectors by key, each also as one byte a dimension.
+/// How many standard deviations a score by codes is taken to be off by, at
+/// most. What rounding takes from a vector points anywhere across it, so along
+/// a query it is normal, and as large as chance has it in so many dimensions
+/// (as RaBitQ bounds it, arxiv.org/abs/2409.09913): of a hundred thousand
+/// searches, one may miss one of its results.
+const SURE: f32 = 5.0;
+
+/// The codes of a vector, two to a byte.
+pub(crate) const fn coded(dimensions: usize) -> usize {
+    dimensions.div_ceil(2)
+}
+
+/// Vectors by place, each also as four bits a dimension.
 pub(crate) struct ExactVectors {
     dimensions: usize,
     metric: DistanceMetric,
-    keys: Vec<u64>,
-    /// Each key's place: the vector there is in block `place / BLOCK`.
-    places: HashMap<u64, usize>,
-    /// Every block full but the last.
+    /// Every block full but the last: the vector at `place` is in `place / BLOCK`.
     blocks: Vec<Block>,
 }
 
@@ -84,17 +95,17 @@ struct Block {
     full: Filed<f32>,
     /// Where each is that is not read yet; empty once all are here.
     away: Vec<Option<Row>>,
-    /// A byte a dimension of each, end to end.
-    codes: Filed<i8>,
+    /// Each one's [`coded`] bytes, end to end.
+    codes: Filed<u8>,
     rounded: Vec<Rounded>,
 }
 
 /// What a vector's codes leave out.
 #[derive(Clone, Copy)]
 pub(crate) struct Rounded {
-    /// A code's worth.
+    /// What the codes' product with a query is multiplied by to be the vector's.
     pub(crate) scale: f32,
-    /// The length of what rounding took from the vector.
+    /// The length of what that leaves out, which is square to the vector.
     pub(crate) error: f32,
     /// The vector's length.
     pub(crate) length: f32,
@@ -112,8 +123,8 @@ impl Block {
         }
     }
 
-    fn push(&mut self, full: Full<&[f32]>, codes: &[i8], rounded: Rounded) {
-        let (d, before) = (codes.len(), self.rounded.len());
+    fn push(&mut self, d: usize, full: Full<&[f32]>, codes: &[u8], rounded: Rounded) {
+        let before = self.rounded.len();
         match full {
             Full::Here(vector) => {
                 self.hold_full(d);
@@ -135,10 +146,10 @@ impl Block {
     }
 
     /// Take the last one out.
-    fn pop(&mut self, d: usize) -> (Full<Vec<f32>>, Vec<i8>, Rounded) {
+    fn pop(&mut self, d: usize) -> (Full<Vec<f32>>, Vec<u8>, Rounded) {
         let rounded = self.rounded.pop().expect("it holds one");
         let from = self.rounded.len() * d;
-        let codes = self.codes.split_off(from);
+        let codes = self.codes.split_off(self.rounded.len() * coded(d));
         let row = self.away.pop().flatten();
         let full = if self.full.is_empty() {
             vec![]
@@ -150,8 +161,7 @@ impl Block {
     }
 
     /// Put one in the place of the `i`th.
-    fn put(&mut self, i: usize, (full, codes, rounded): (Full<Vec<f32>>, Vec<i8>, Rounded)) {
-        let d = codes.len();
+    fn put(&mut self, i: usize, (full, codes, rounded): (Full<Vec<f32>>, Vec<u8>, Rounded)) {
         match full {
             Full::Here(vector) => self.put_full(i, &vector),
             Full::Away(row) => {
@@ -159,7 +169,7 @@ impl Block {
                 self.away[i] = Some(row);
             }
         }
-        self.codes.write(i * d, &codes);
+        self.codes.write(i * codes.len(), &codes);
         self.rounded[i] = rounded;
     }
 
@@ -209,21 +219,71 @@ pub(crate) struct Wanted {
     pub(crate) rows: Vec<Row>,
 }
 
-/// A vector as codes, written to `codes`.
-pub(crate) fn round(vector: &[f32], codes: &mut [i8]) -> Rounded {
+/// A code is one of sixteen steps, each named by the odd number in its middle:
+/// -15, -13 … 15.
+fn step(code: u8) -> i8 {
+    2 * code as i8 - 15
+}
+
+/// How many dimensions' codes are together: the first half's are the low four
+/// bits of their bytes, the second half's the high.
+const TOGETHER: usize = 64;
+
+/// Where the code of dimension `i` of `d` is: its byte, and how far up in it.
+fn code_at(i: usize, d: usize) -> (usize, u32) {
+    let (from, i) = (i - i % TOGETHER, i % TOGETHER);
+    let half = coded(TOGETHER.min(d - from));
+    (from / 2 + i % half, 4 * (i / half) as u32)
+}
+
+/// A vector as codes, written to `codes`, [`coded`] zeros.
+pub(crate) fn round(vector: &[f32], codes: &mut [u8]) -> Rounded {
+    let squared = dot(vector, vector);
     let most = vector.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-    let scale = if most > 0.0 { most / 127.0 } else { 1.0 };
-    let mut error = 0.0;
-    for (code, x) in codes.iter_mut().zip(vector) {
-        let nearest = (x / scale).round();
-        *code = nearest as i8;
-        error += (x - nearest * scale).powi(2);
+    let code = |x: f32, step: f32| ((x / step).floor() + 8.0).clamp(0.0, 15.0) as u8;
+    // How long a step is to be: a few that cut off the largest numbers, the
+    // rest then nearer, and the one that leaves the codes nearest the vector.
+    let (mut nearest, mut best, mut along) = (0.0, 0.0, 0.0);
+    for tenths in 4..=10 {
+        let each = most * tenths as f32 / 80.0;
+        let (mut with, mut own) = (0.0f32, 0.0f32);
+        for x in vector {
+            let s = f32::from(step(code(*x, each)));
+            with += s * x;
+            own += s * s;
+        }
+        let near = with * with / own;
+        if near > nearest {
+            (nearest, best, along) = (near, each, with);
+        }
+    }
+    if nearest == 0.0 {
+        return Rounded {
+            scale: 0.0,
+            error: 0.0,
+            length: squared.sqrt(),
+        };
+    }
+    for (i, x) in vector.iter().enumerate() {
+        let (byte, up) = code_at(i, vector.len());
+        codes[byte] |= code(*x, best) << up;
     }
     Rounded {
-        scale,
-        error: error.sqrt(),
-        length: dot(vector, vector).sqrt(),
+        scale: squared / along,
+        error: (squared * (squared / nearest - 1.0).max(0.0)).sqrt(),
+        length: squared.sqrt(),
     }
+}
+
+/// A query as a byte a dimension: the codes, one's worth, and the length of
+/// what rounding took from it.
+fn round_query(query: &[f32]) -> (Vec<i8>, f32, f32) {
+    let most = query.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let scale = if most > 0.0 { most / 127.0 } else { 1.0 };
+    let codes: Vec<i8> = query.iter().map(|x| (x / scale).round() as i8).collect();
+    let off = query.iter().zip(&codes);
+    let error: f32 = off.map(|(x, c)| (x - f32::from(*c) * scale).powi(2)).sum();
+    (codes, scale, error.sqrt())
 }
 
 /// `a · b`, sixteen lanes at a time.
@@ -245,56 +305,67 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline(always)]
-fn dot_codes_in_lanes(a: &[i8], b: &[i8]) -> i64 {
-    a.chunks(64)
-        .zip(b.chunks(64))
-        .map(|(x, y)| {
-            i64::from(
-                x.iter()
-                    .zip(y)
-                    .map(|(x, y)| i32::from(*x) * i32::from(*y))
-                    .sum::<i32>(),
-            )
-        })
-        .sum()
+fn dot_codes_in_lanes(query: &[i8], codes: &[u8]) -> i32 {
+    let whole = query.chunks_exact(TOGETHER);
+    let rest = whole.remainder();
+    let mut sum = 0;
+    for (q, c) in whole.zip(codes.chunks_exact(TOGETHER / 2)) {
+        let mut steps = [0i8; TOGETHER];
+        let (low, high) = steps.split_at_mut(TOGETHER / 2);
+        for ((low, high), c) in low.iter_mut().zip(high).zip(c) {
+            *low = step(c & 15);
+            *high = step(c >> 4);
+        }
+        let each = q.iter().zip(&steps);
+        sum += each
+            .map(|(q, s)| i32::from(*q) * i32::from(*s))
+            .sum::<i32>();
+    }
+    let codes = &codes[(query.len() - rest.len()) / 2..];
+    for (i, q) in rest.iter().enumerate() {
+        let (byte, up) = code_at(i, rest.len());
+        sum += i32::from(*q) * i32::from(step(codes[byte] >> up & 15));
+    }
+    sum
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn dot_codes_dotprod(a: &[i8], b: &[i8]) -> i64 {
-    dot_codes_in_lanes(a, b)
+unsafe fn dot_codes_dotprod(query: &[i8], codes: &[u8]) -> i32 {
+    dot_codes_in_lanes(query, codes)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn dot_codes_avx2(a: &[i8], b: &[i8]) -> i64 {
-    dot_codes_in_lanes(a, b)
+unsafe fn dot_codes_avx2(query: &[i8], codes: &[u8]) -> i32 {
+    dot_codes_in_lanes(query, codes)
 }
 
-/// The codes' `a · b`, by the widest instructions this processor has.
-fn dot_codes(a: &[i8], b: &[i8]) -> i64 {
+/// A query's codes by a vector's, by the widest instructions this processor has.
+fn dot_codes(query: &[i8], codes: &[u8]) -> i32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: the processor has the instructions.
-        return unsafe { dot_codes_dotprod(a, b) };
+        return unsafe { dot_codes_dotprod(query, codes) };
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has the instructions.
-        return unsafe { dot_codes_avx2(a, b) };
+        return unsafe { dot_codes_avx2(query, codes) };
     }
-    dot_codes_in_lanes(a, b)
+    dot_codes_in_lanes(query, codes)
 }
 
-/// A vector's score and its key.
-type Scored = (f32, u64);
+/// A vector's score and its place.
+type Scored = (f32, usize);
 
-/// Best first; of equals, by key.
-fn best_first(a: &Scored, b: &Scored) -> std::cmp::Ordering {
-    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
-}
-
-fn best(mut scored: Vec<Scored>, k: usize) -> Vec<Scored> {
+/// The `k` best, best first; of equals, as `of_equals` has their places.
+fn best(
+    mut scored: Vec<Scored>,
+    k: usize,
+    of_equals: impl Fn(usize, usize) -> Ordering,
+) -> Vec<Scored> {
+    let best_first = |a: &Scored, b: &Scored| b.0.total_cmp(&a.0).then_with(|| of_equals(a.1, b.1));
     if k < scored.len() {
         scored.select_nth_unstable_by(k, best_first);
         scored.truncate(k);
@@ -308,20 +379,20 @@ impl ExactVectors {
         Self {
             dimensions,
             metric,
-            keys: vec![],
-            places: HashMap::new(),
             blocks: vec![],
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.keys.len()
+        let before = self.blocks.len().saturating_sub(1) * BLOCK;
+        self.blocks.last().map_or(0, |b| before + b.rounded.len())
     }
 
-    /// The memory it holds and the system cannot take back, about: its keys,
-    /// what their codes leave out, and the last block's vectors.
+    /// The memory it holds and the system cannot take back, about: what
+    /// their codes leave out, and the last block's vectors.
     pub(crate) fn bytes(&self) -> usize {
-        self.len() * 64 + self.len() % BLOCK * 5 * self.dimensions
+        self.len() * size_of::<Rounded>()
+            + self.len() % BLOCK * (4 * self.dimensions + coded(self.dimensions))
     }
 
     /// The vector in full at `place`.
@@ -333,12 +404,9 @@ impl ExactVectors {
         }
     }
 
-    /// Every key and its vector, as compared.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, Full<&[f32]>)> {
-        self.keys
-            .iter()
-            .enumerate()
-            .map(|(place, key)| (*key, self.at(place)))
+    /// Every vector, as compared, in their places' order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Full<&[f32]>> {
+        (0..self.len()).map(|place| self.at(place))
     }
 
     /// The vectors away of the next block with any, from the `from`th on.
@@ -397,45 +465,36 @@ impl ExactVectors {
         }
     }
 
-    /// `key`'s vector, as compared, of the index's dimensions; one it holds is replaced.
-    pub(crate) fn add(&mut self, key: u64, vector: &[f32]) {
-        let mut codes = vec![0; self.dimensions];
+    /// A vector, as compared, of the index's dimensions, after the rest.
+    pub(crate) fn push(&mut self, vector: &[f32]) {
+        let mut codes = vec![0; coded(self.dimensions)];
         let rounded = round(vector, &mut codes);
-        self.add_as(key, Full::Here(vector), &codes, rounded);
+        self.push_as(Full::Here(vector), &codes, rounded);
     }
 
-    /// [`Self::add`], its codes known, wherever it is in full.
-    pub(crate) fn add_as(&mut self, key: u64, full: Full<&[f32]>, codes: &[i8], rounded: Rounded) {
-        self.remove(key);
-        if self.keys.len().is_multiple_of(BLOCK) {
+    /// [`Self::push`], its codes known, wherever it is in full.
+    pub(crate) fn push_as(&mut self, full: Full<&[f32]>, codes: &[u8], rounded: Rounded) {
+        if self.len().is_multiple_of(BLOCK) {
             self.blocks.push(Block::default());
         }
         let block = self.blocks.last_mut().expect("one was pushed");
-        block.push(full, codes, rounded);
+        block.push(self.dimensions, full, codes, rounded);
         if block.rounded.len() == BLOCK {
             block.codes.settle(Read::Whole);
             block.settle();
         }
-        self.places.insert(key, self.keys.len());
-        self.keys.push(key);
     }
 
-    /// Forget `key`'s vector: the last one takes its place.
-    pub(crate) fn remove(&mut self, key: u64) {
-        let Some(place) = self.places.remove(&key) else {
-            return;
-        };
-        let d = self.dimensions;
-        let last = self.keys.len() - 1;
-        self.keys.swap_remove(place);
+    /// Forget the vector at `place`: the last one takes its place.
+    pub(crate) fn swap_remove(&mut self, place: usize) {
+        let last = self.len() - 1;
         let block = self.blocks.last_mut().expect("it holds one");
-        let moved = block.pop(d);
+        let moved = block.pop(self.dimensions);
         if last.is_multiple_of(BLOCK) {
             self.blocks.pop();
         }
         if place != last {
             self.blocks[place / BLOCK].put(place % BLOCK, moved);
-            self.places.insert(self.keys[place], place);
         }
     }
 
@@ -464,10 +523,11 @@ impl ExactVectors {
             },
         };
         let length = self.blocks[place / BLOCK].rounded[place % BLOCK].length;
-        Ok((self.scored(product, length), self.keys[place]))
+        Ok((self.scored(product, length), place))
     }
 
-    /// The `k` nearest `query`, best first: each key and its distance, a
+    /// The `k` nearest `query`, best first, of equals as `of_equals` has
+    /// their places: each one's place and its distance, a
     /// cosine's one less the similarity, a dot product's negated, a Euclidean
     /// one's squared. Or the vectors it needs in full first, besides those
     /// here and `fetched`.
@@ -476,15 +536,18 @@ impl ExactVectors {
         query: &[f32],
         k: usize,
         fetched: &Fetched,
-    ) -> std::result::Result<Vec<(u64, f32)>, Vec<Row>> {
+        of_equals: impl Fn(usize, usize) -> Ordering,
+    ) -> std::result::Result<Vec<(usize, f32)>, Vec<Row>> {
         let k = k.min(self.len());
         if k == 0 {
             return Ok(vec![]);
         }
         let d = self.dimensions;
         let query = self.as_compared(query);
-        let mut codes = vec![0; d];
-        let q = round(&query, &mut codes);
+        let (codes, worth, error) = round_query(&query);
+        let length = dot(&query, &query).sqrt();
+        // Of two lengths' product, what chance leaves of it, or all there is.
+        let chance = (SURE / (d.max(2) as f32 - 1.0).sqrt()).min(1.0);
         // What summing `d` products in single precision may be off by, of the lengths' product.
         let summed = (d as f32 / 8.0 + 32.0) * f32::EPSILON;
 
@@ -496,19 +559,19 @@ impl ExactVectors {
             .map(|block| {
                 let mut highest = Vec::with_capacity(block.rounded.len());
                 let mut lowest = Vec::with_capacity(block.rounded.len());
-                for (v, its) in block.rounded.iter().zip(block.codes.chunks_exact(d)) {
-                    let product = dot_codes(&codes, its) as f32 * q.scale * v.scale;
-                    let off = (q.length + q.error) * v.error
-                        + q.error * v.length
-                        + summed * (q.length + q.error) * (v.length + v.error);
+                for (v, its) in block.rounded.iter().zip(block.codes.chunks_exact(coded(d))) {
+                    let product = dot_codes(&codes, its) as f32 * worth * v.scale;
+                    let held = v.length + v.error;
+                    let off = chance * (length * v.error + error * held)
+                        + summed * (length + error) * held;
                     highest.push(self.scored(product + off, v.length));
                     lowest.push((self.scored(product - off, v.length), 0));
                 }
-                (highest, best(lowest, k))
+                (highest, best(lowest, k, |_, _| Ordering::Equal))
             })
             .collect();
         let floors: Vec<_> = bounds.iter().flat_map(|(_, l)| l.iter().copied()).collect();
-        let floor = best(floors, k)[k - 1].0;
+        let floor = best(floors, k, |_, _| Ordering::Equal)[k - 1].0;
 
         let mut near: Vec<(f32, usize)> = bounds
             .iter()
@@ -539,20 +602,20 @@ impl ExactVectors {
                 return Err(needed);
             }
             found.extend(scored);
-            found = best(found, k);
+            found = best(found, k, &of_equals);
             if found.len() == k {
                 let floor = found[k - 1].0;
                 near.retain(|(highest, _)| *highest >= floor);
             }
             next *= 2;
         }
-        let nearest = found.into_iter().map(|(score, key)| {
+        let nearest = found.into_iter().map(|(score, place)| {
             let distance = match self.metric {
                 DistanceMetric::Cosine => 1.0 - score,
                 DistanceMetric::Dot => -score,
-                DistanceMetric::Euclidean => (q.length * q.length - score).max(0.0),
+                DistanceMetric::Euclidean => (length * length - score).max(0.0),
             };
-            (key, distance)
+            (place, distance)
         });
         Ok(nearest.collect())
     }
@@ -563,26 +626,53 @@ mod tests {
     use super::*;
     use rand::{rngs::StdRng, Rng, SeedableRng};
 
+    /// An index, and the key of the vector at each place.
+    struct Keyed(ExactVectors, Vec<u64>);
+
+    impl Keyed {
+        fn add(&mut self, key: u64, vector: &[f32]) {
+            self.remove(key);
+            self.0.push(vector);
+            self.1.push(key);
+        }
+
+        fn remove(&mut self, key: u64) {
+            if let Some(place) = self.1.iter().position(|k| *k == key) {
+                self.0.swap_remove(place);
+                self.1.swap_remove(place);
+            }
+        }
+
+        fn search(
+            &self,
+            query: &[f32],
+            k: usize,
+            fetched: &Fetched,
+        ) -> std::result::Result<Vec<(u64, f32)>, Vec<Row>> {
+            let found = self.0.search(query, k, fetched, |a, b| a.cmp(&b))?;
+            Ok(found.into_iter().map(|(p, d)| (self.1[p], d)).collect())
+        }
+    }
+
     /// A search of an index with every vector here.
-    fn search(index: &ExactVectors, query: &[f32], k: usize) -> Vec<(u64, f32)> {
+    fn search(index: &Keyed, query: &[f32], k: usize) -> Vec<(u64, f32)> {
         index.search(query, k, &Fetched::new()).unwrap()
     }
 
     /// The nearest by scoring every vector in full, as the search scores them.
-    fn by_all(index: &ExactVectors, query: &[f32], k: usize) -> Vec<u64> {
+    fn by_all(Keyed(index, keys): &Keyed, query: &[f32], k: usize) -> Vec<u64> {
         let query = index.as_compared(query);
         let all = (0..index.len())
             .map(|p| index.in_full(&query, p, &Fetched::new()).unwrap())
             .collect();
-        best(all, k).into_iter().map(|(_, key)| key).collect()
+        best(all, k, |a, b| a.cmp(&b))
+            .into_iter()
+            .map(|(_, place)| keys[place])
+            .collect()
     }
 
     /// `n` vectors, most of them near copies of a few, the rest apart; and queries near each kind.
-    fn vectors(
-        n: usize,
-        dimensions: usize,
-        metric: DistanceMetric,
-    ) -> (ExactVectors, Vec<Vec<f32>>) {
+    fn vectors(n: usize, dimensions: usize, metric: DistanceMetric) -> (Keyed, Vec<Vec<f32>>) {
         let mut rng = StdRng::seed_from_u64(7);
         let mut around = |center: &[f32], by: f32| -> Vec<f32> {
             center
@@ -592,7 +682,7 @@ mod tests {
         };
         let origin = vec![0.0; dimensions];
         let copied: Vec<Vec<f32>> = (0..20).map(|_| around(&origin, 1.0)).collect();
-        let mut index = ExactVectors::new(dimensions, metric);
+        let mut index = Keyed(ExactVectors::new(dimensions, metric), vec![]);
         let mut queries = vec![];
         for i in 0..n {
             let v = if i % 50 == 0 {
@@ -603,7 +693,7 @@ mod tests {
             if i % (n / 20).max(1) == 0 {
                 queries.push(around(&v, 0.5));
             }
-            index.add(i as u64, &index.as_compared(&v));
+            index.add(i as u64, &index.0.as_compared(&v));
         }
         (index, queries)
     }
@@ -642,7 +732,7 @@ mod tests {
             index.remove(key);
         }
         index.remove(1_000_000);
-        index.add(7, &index.as_compared(&queries[0]));
+        index.add(7, &index.0.as_compared(&queries[0]));
         assert_eq!(search(&index, &queries[0], 1)[0].0, 7);
         for q in &queries {
             let found: Vec<u64> = search(&index, q, 20)
@@ -655,15 +745,15 @@ mod tests {
         for key in 0..BLOCK as u64 + 500 {
             index.remove(key);
         }
-        assert!(search(&index, &queries[0], 5).is_empty() && index.blocks.is_empty());
+        assert!(search(&index, &queries[0], 5).is_empty() && index.0.blocks.is_empty());
     }
 
     #[test]
     fn a_vector_of_no_length_and_none_at_all() {
-        let mut index = ExactVectors::new(3, DistanceMetric::Cosine);
+        let mut index = Keyed(ExactVectors::new(3, DistanceMetric::Cosine), vec![]);
         assert!(search(&index, &[1.0, 0.0, 0.0], 5).is_empty());
         index.add(1, &[0.0, 0.0, 0.0]);
-        index.add(2, &index.as_compared(&[2.0, 0.0, 0.0]));
+        index.add(2, &index.0.as_compared(&[2.0, 0.0, 0.0]));
         let found = search(&index, &[1.0, 0.0, 0.0], 5);
         assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [2, 1]);
         assert!(found[0].1.abs() < 1e-6);
@@ -679,25 +769,24 @@ mod tests {
             id: ContentId::new(fluree_db_core::ContentKind::GraphSourceSnapshot, b"f"),
             at: 0,
         });
-        let in_file: Vec<Vec<f32>> = all.iter().map(|(_, v)| here(v).to_vec()).collect();
+        let in_file: Vec<Vec<f32>> = all.0.iter().map(|v| here(v).to_vec()).collect();
         let (mut away, mut same) = (all, vectors(0, d, DistanceMetric::Cosine).0);
-        away.blocks.clear();
-        away.places.clear();
-        for (key, v) in std::mem::take(&mut away.keys).into_iter().zip(&in_file) {
-            let mut codes = vec![0; d];
+        away.0.blocks.clear();
+        for (key, v) in away.1.iter().zip(&in_file) {
+            let mut codes = vec![0; coded(d)];
             let rounded = round(v, &mut codes);
             let row = Row {
                 file: file.clone(),
-                row: key as u32,
+                row: *key as u32,
             };
-            away.add_as(key, Full::Away(row), &codes, rounded);
-            same.add(key, v);
+            away.0.push_as(Full::Away(row), &codes, rounded);
+            same.add(*key, v);
         }
         let read = |rows: &[Row]| -> Vec<Vec<f32>> {
             let each = rows.iter().map(|r| in_file[r.row as usize].clone());
             each.collect()
         };
-        let check = |away: &ExactVectors, same: &ExactVectors| {
+        let check = |away: &Keyed, same: &Keyed| {
             for q in &queries {
                 let mut fetched = Fetched::new();
                 let found = loop {
@@ -715,8 +804,8 @@ mod tests {
         check(&away, &same);
         // The first block is read as it changes: some moved out of the last
         // into it, some gone, some new, some replaced.
-        let wanted = away.wanted(0).unwrap();
-        let change = |index: &mut ExactVectors| {
+        let wanted = away.0.wanted(0).unwrap();
+        let change = |index: &mut Keyed| {
             (0..500).step_by(3).for_each(|key| index.remove(key));
             (0..300).for_each(|i| index.add(900_000 + i, &in_file[i as usize + 40]));
             (1_000..1_040).for_each(|key| index.add(key, &in_file[key as usize + 7]));
@@ -724,17 +813,20 @@ mod tests {
         change(&mut away);
         change(&mut same);
         check(&away, &same);
-        away.read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
+        away.0
+            .read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
         check(&away, &same);
         let mut from = 0;
-        while let Some(wanted) = away.wanted(from).or_else(|| away.wanted(0)) {
-            from = away.read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
+        while let Some(wanted) = away.0.wanted(from).or_else(|| away.0.wanted(0)) {
+            from = away
+                .0
+                .read(&wanted, Vectors::of(read(&wanted.rows).concat(), d));
         }
         check(&away, &same);
-        assert!(away.blocks.iter().all(|b| b.away.is_empty()));
-        let full = |index: &ExactVectors| -> Vec<(u64, Vec<f32>)> {
-            let each = index.iter().map(|(key, v)| (key, here(v).to_vec()));
-            each.collect()
+        assert!(away.0.blocks.iter().all(|b| b.away.is_empty()));
+        let full = |index: &Keyed| -> Vec<(u64, Vec<f32>)> {
+            let each = index.1.iter().zip(index.0.iter());
+            each.map(|(key, v)| (*key, here(v).to_vec())).collect()
         };
         assert_eq!(full(&away), full(&same));
     }

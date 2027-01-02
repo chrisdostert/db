@@ -1,247 +1,20 @@
 //! Vector Index Implementation
 //!
 //! This module implements the core `VectorIndex` struct over its vectors
-//! with IRI mapping and collision handling for stable point IDs.
+//! and the documents they are of.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::bm25::index::{GraphSourceWatermark, PropertyDeps};
 
 use super::super::DistanceMetric;
 use super::error::{Result, VectorError};
 use super::exact::{ExactVectors, Fetched, Full, Rounded, Row, Vectors, Wanted};
+use super::names::Names;
 use super::stored::Saved;
-
-/// High bit mask for distinguishing collision overflow IDs from hash IDs.
-/// Hash IDs have high bit cleared (0..2^63), collision IDs have it set (2^63..2^64).
-const COLLISION_ID_HIGH_BIT: u64 = 1 << 63;
-
-/// Type alias for collision overflow map: (ledger_alias, iri) -> assigned_id
-type CollisionMap = BTreeMap<(Arc<str>, Arc<str>), u64>;
-
-/// Compute stable point ID from ledger alias and IRI.
-///
-/// Uses SHA-256 truncated to u64 for stability across Rust versions and platforms.
-/// The high bit is always cleared to reserve the upper half of the ID space
-/// for collision overflow IDs.
-fn compute_point_id(ledger_alias: &str, iri: &str) -> u64 {
-    let mut hasher = Sha256::new();
-    hasher.update(ledger_alias.as_bytes());
-    hasher.update(b"\0"); // separator
-    hasher.update(iri.as_bytes());
-    let hash = hasher.finalize();
-
-    // Take first 8 bytes as little-endian u64, then clear high bit
-    let bytes: [u8; 8] = hash[0..8]
-        .try_into()
-        .expect("SHA-256 produces at least 8 bytes");
-    u64::from_le_bytes(bytes) & !COLLISION_ID_HIGH_BIT
-}
-
-/// Point ID assignment with collision handling.
-///
-/// Uses SHA-256 hash of (ledger_alias, iri) as primary strategy.
-/// On collision (rare but possible), assigns overflow IDs from the high-bit range.
-///
-/// ID space partitioning:
-/// - Hash IDs: 0..2^63-1 (high bit cleared)
-/// - Collision overflow IDs: 2^63..2^64-1 (high bit set)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PointIdAssigner {
-    /// Primary IDs: point_id -> (ledger_alias, iri)
-    primary: BTreeMap<u64, (Arc<str>, Arc<str>)>,
-    /// Collision overflow: (ledger_alias, iri) -> assigned_id
-    /// Uses BTreeMap for deterministic serialization order.
-    #[serde(with = "collision_map_serde")]
-    collisions: CollisionMap,
-    /// Next collision ID to assign (starts at 2^63, the collision range)
-    next_collision_id: u64,
-}
-
-/// Custom serialization for collision map since tuples as keys don't serialize well
-mod collision_map_serde {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    struct CollisionEntry {
-        ledger_alias: Arc<str>,
-        iri: Arc<str>,
-        id: u64,
-    }
-
-    pub fn serialize<S>(map: &CollisionMap, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        // BTreeMap iteration is already sorted, so this is deterministic
-        let entries: Vec<CollisionEntry> = map
-            .iter()
-            .map(|((ledger, iri), id)| CollisionEntry {
-                ledger_alias: ledger.clone(),
-                iri: iri.clone(),
-                id: *id,
-            })
-            .collect();
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> std::result::Result<CollisionMap, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let entries: Vec<CollisionEntry> = Vec::deserialize(deserializer)?;
-        Ok(entries
-            .into_iter()
-            .map(|e| ((e.ledger_alias, e.iri), e.id))
-            .collect())
-    }
-}
-
-impl PointIdAssigner {
-    /// Create a new empty assigner.
-    pub fn new() -> Self {
-        Self {
-            primary: BTreeMap::new(),
-            collisions: BTreeMap::new(),
-            // Start collision IDs at the high-bit range (2^63)
-            next_collision_id: COLLISION_ID_HIGH_BIT,
-        }
-    }
-
-    /// Create from snapshot data.
-    pub fn from_snapshot(
-        primary: BTreeMap<u64, (Arc<str>, Arc<str>)>,
-        collisions: CollisionMap,
-    ) -> Self {
-        // Derive next_collision_id from existing overflow IDs
-        // If there are existing collisions, continue from max+1
-        // Otherwise start at the high-bit boundary
-        let next_collision_id = collisions
-            .values()
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(COLLISION_ID_HIGH_BIT);
-        Self {
-            primary,
-            collisions,
-            next_collision_id,
-        }
-    }
-
-    /// Assign a point ID for the given (ledger_alias, iri) pair.
-    ///
-    /// Returns the same ID for the same input across calls.
-    pub fn assign(&mut self, ledger_alias: &str, iri: &str) -> u64 {
-        let hash_id = compute_point_id(ledger_alias, iri);
-
-        if let Some((existing_ledger, existing_iri)) = self.primary.get(&hash_id) {
-            if existing_ledger.as_ref() == ledger_alias && existing_iri.as_ref() == iri {
-                return hash_id; // Already assigned this exact pair
-            }
-            // Collision! Check if we already have an overflow ID
-            let key = (Arc::from(ledger_alias), Arc::from(iri));
-            if let Some(&id) = self.collisions.get(&key) {
-                return id;
-            }
-            // Assign new overflow ID
-            let id = self.next_collision_id;
-            self.next_collision_id += 1;
-            self.collisions.insert(key, id);
-            id
-        } else {
-            // No collision, use hash ID
-            self.primary
-                .insert(hash_id, (Arc::from(ledger_alias), Arc::from(iri)));
-            hash_id
-        }
-    }
-
-    /// Look up the (ledger_alias, iri) for a point ID.
-    pub fn get(&self, point_id: u64) -> Option<(&str, &str)> {
-        // Check primary map first
-        if let Some((ledger, iri)) = self.primary.get(&point_id) {
-            return Some((ledger.as_ref(), iri.as_ref()));
-        }
-        // Check collision overflow (linear scan, but collisions are rare)
-        for ((ledger, iri), &id) in &self.collisions {
-            if id == point_id {
-                return Some((ledger.as_ref(), iri.as_ref()));
-            }
-        }
-        None
-    }
-
-    /// Get the point ID for a (ledger_alias, iri) pair if it exists.
-    pub fn get_id(&self, ledger_alias: &str, iri: &str) -> Option<u64> {
-        let hash_id = compute_point_id(ledger_alias, iri);
-
-        if let Some((existing_ledger, existing_iri)) = self.primary.get(&hash_id) {
-            if existing_ledger.as_ref() == ledger_alias && existing_iri.as_ref() == iri {
-                return Some(hash_id);
-            }
-        }
-        // Check collision overflow
-        let key = (Arc::from(ledger_alias), Arc::from(iri));
-        self.collisions.get(&key).copied()
-    }
-
-    /// Remove a point ID assignment.
-    pub fn remove(&mut self, ledger_alias: &str, iri: &str) -> Option<u64> {
-        let hash_id = compute_point_id(ledger_alias, iri);
-
-        if let Some((existing_ledger, existing_iri)) = self.primary.get(&hash_id) {
-            if existing_ledger.as_ref() == ledger_alias && existing_iri.as_ref() == iri {
-                self.primary.remove(&hash_id);
-                return Some(hash_id);
-            }
-        }
-        // Check collision overflow
-        let key = (Arc::from(ledger_alias), Arc::from(iri));
-        self.collisions.remove(&key)
-    }
-
-    /// Number of assigned IDs.
-    pub fn len(&self) -> usize {
-        self.primary.len() + self.collisions.len()
-    }
-
-    /// Check if empty.
-    pub fn is_empty(&self) -> bool {
-        self.primary.is_empty() && self.collisions.is_empty()
-    }
-
-    /// Get the primary IRI map (for serialization).
-    pub fn primary_map(&self) -> &BTreeMap<u64, (Arc<str>, Arc<str>)> {
-        &self.primary
-    }
-
-    /// Get the collision map (for serialization).
-    pub fn collision_map(&self) -> &CollisionMap {
-        &self.collisions
-    }
-
-    /// Iterate over all (ledger_alias, iri) pairs, including those in collisions.
-    ///
-    /// This is used for full resyncs to ensure no entries are missed.
-    pub fn all_entries(&self) -> impl Iterator<Item = (&str, &str)> {
-        let primary_iter = self
-            .primary
-            .values()
-            .map(|(ledger, iri)| (ledger.as_ref(), iri.as_ref()));
-
-        let collision_iter = self
-            .collisions
-            .keys()
-            .map(|(ledger, iri)| (ledger.as_ref(), iri.as_ref()));
-
-        primary_iter.chain(collision_iter)
-    }
-}
 
 /// How much of what its indexing query answers a new index has so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,8 +56,6 @@ impl VectorIndexMetadata {
 /// Result from a vector search operation.
 #[derive(Debug, Clone)]
 pub struct VectorSearchResult {
-    /// Point ID in the index
-    pub point_id: u64,
     /// Document IRI
     pub iri: Arc<str>,
     /// Source ledger alias
@@ -336,8 +107,8 @@ impl VectorPropertyDeps {
 pub struct VectorIndex {
     /// The vectors
     inner: ExactVectors,
-    /// Point ID assigner (handles IRI mapping and collisions)
-    id_assigner: PointIdAssigner,
+    /// The document at each one's place
+    names: Names,
     /// Index metadata
     pub metadata: VectorIndexMetadata,
     /// Multi-ledger watermarks
@@ -379,7 +150,7 @@ impl std::fmt::Debug for VectorIndex {
             .field("metadata", &self.metadata)
             .field("watermark", &self.watermark)
             .field("property_deps", &self.property_deps)
-            .field("id_assigner_len", &self.id_assigner.len())
+            .field("documents", &self.len())
             .finish()
     }
 }
@@ -389,7 +160,7 @@ impl VectorIndex {
     pub fn new(dimensions: usize, metric: DistanceMetric) -> Result<Self> {
         Ok(Self {
             inner: ExactVectors::new(dimensions, metric),
-            id_assigner: PointIdAssigner::new(),
+            names: Names::default(),
             metadata: VectorIndexMetadata::new(dimensions, metric, 0),
             watermark: GraphSourceWatermark::new(),
             property_deps: VectorPropertyDeps::default(),
@@ -397,46 +168,26 @@ impl VectorIndex {
         })
     }
 
-    /// Add a vector to the index.
-    ///
-    /// Returns the assigned point ID.
-    pub fn add(&mut self, ledger_alias: &str, iri: &str, vector: &[f32]) -> Result<u64> {
-        // Validate dimensions
-        if vector.len() != self.metadata.dimensions {
-            return Err(VectorError::DimensionMismatch {
-                expected: self.metadata.dimensions,
-                actual: vector.len(),
-            });
+    /// Add a vector to the index, unless it has the document's already.
+    pub fn add(&mut self, ledger_alias: &str, iri: &str, vector: &[f32]) -> Result<()> {
+        let vector = self.as_compared(vector)?;
+        if !self.contains(ledger_alias, iri) {
+            self.inner.push(&vector);
+            self.names.push((ledger_alias, iri));
+            self.metadata.vector_count = self.len();
         }
-
-        // Check if document already exists - if so, skip (idempotent add)
-        // A future enhancement could support update-in-place semantics
-        if let Some(existing_id) = self.id_assigner.get_id(ledger_alias, iri) {
-            return Ok(existing_id);
-        }
-
-        let point_id = self.id_assigner.assign(ledger_alias, iri);
-
-        self.inner.add(point_id, &self.inner.as_compared(vector));
-
-        self.metadata.vector_count = self.id_assigner.len();
-
-        Ok(point_id)
+        Ok(())
     }
 
-    /// Remove a vector from the index.
-    ///
-    /// Returns true if the vector was found and removed.
-    pub fn remove(&mut self, ledger_alias: &str, iri: &str) -> Result<bool> {
-        let Some(point_id) = self.id_assigner.remove(ledger_alias, iri) else {
-            return Ok(false);
+    /// Remove a document's vector from the index, and say whether it had one.
+    pub fn remove(&mut self, ledger_alias: &str, iri: &str) -> bool {
+        let Some(place) = self.names.place((ledger_alias, iri)) else {
+            return false;
         };
-
-        self.inner.remove(point_id);
-
-        self.metadata.vector_count = self.id_assigner.len();
-
-        Ok(true)
+        self.inner.swap_remove(place);
+        self.names.swap_remove(place);
+        self.metadata.vector_count = self.len();
+        true
     }
 
     /// `vector` as the index compares it.
@@ -453,19 +204,13 @@ impl VectorIndex {
     /// Make `changes`.
     pub fn apply(&mut self, changes: VectorChanges) {
         for ((ledger, iri), vector) in changes.of {
-            match vector {
-                Some(vector) => {
-                    let point_id = self.id_assigner.assign(&ledger, &iri);
-                    self.inner.add(point_id, &vector);
-                }
-                None => {
-                    if let Some(point_id) = self.id_assigner.remove(&ledger, &iri) {
-                        self.inner.remove(point_id);
-                    }
-                }
+            self.remove(&ledger, &iri);
+            if let Some(vector) = vector {
+                self.inner.push(&vector);
+                self.names.push((&ledger, &iri));
             }
         }
-        self.metadata.vector_count = self.id_assigner.len();
+        self.metadata.vector_count = self.len();
         if let Some(built) = changes.built {
             self.metadata.built = built;
         }
@@ -475,13 +220,14 @@ impl VectorIndex {
     /// a file.
     pub(crate) fn add_away(
         &mut self,
-        (ledger, iri): (&str, &str),
+        document: (&str, &str),
         row: Row,
-        codes: &[i8],
+        codes: &[u8],
         rounded: Rounded,
     ) {
-        let point_id = self.id_assigner.assign(ledger, iri);
-        self.inner.add_as(point_id, Full::Away(row), codes, rounded);
+        self.remove(document.0, document.1);
+        self.inner.push_as(Full::Away(row), codes, rounded);
+        self.names.push(document);
     }
 
     /// The vectors in full of the next block with any not read yet, from the
@@ -497,14 +243,13 @@ impl VectorIndex {
 
     /// Every document (its ledger and IRI) and its vector, as compared.
     pub(crate) fn documents(&self) -> impl Iterator<Item = ((&str, &str), Full<&[f32]>)> {
-        self.inner
-            .iter()
-            .filter_map(|(key, vector)| Some((self.id_assigner.get(key)?, vector)))
+        let each = self.inner.iter().enumerate();
+        each.map(|(place, vector)| (self.names.at(place), vector))
     }
 
-    /// The memory it needs, about: its vectors', and each document's names.
+    /// The memory it needs, about: its vectors', and its documents' names.
     pub fn bytes(&self) -> usize {
-        self.inner.bytes() + self.len() * 192
+        self.inner.bytes() + self.names.bytes()
     }
 
     /// Search for similar vectors, of an index whose vectors are all here: one
@@ -533,29 +278,20 @@ impl VectorIndex {
             });
         }
 
-        let matches = match self.inner.search(query, limit, fetched) {
+        let by_name = |a, b| self.names.at(a).cmp(&self.names.at(b));
+        let matches = match self.inner.search(query, limit, fetched, by_name) {
             Ok(matches) => matches,
             Err(needed) => return Ok(Err(needed)),
         };
-        let mut results = Vec::with_capacity(matches.len());
-
-        for (key, distance) in &matches {
-            let Some((ledger_alias, iri)) = self.id_assigner.get(*key) else {
-                continue; // Skip orphaned points
-            };
-
-            // Normalize score: always "higher is better"
-            let score = self.normalize_score(*distance);
-
-            results.push(VectorSearchResult {
-                point_id: *key,
+        let found = matches.into_iter().map(|(place, distance)| {
+            let (ledger_alias, iri) = self.names.at(place);
+            VectorSearchResult {
                 iri: Arc::from(iri),
                 ledger_alias: Arc::from(ledger_alias),
-                score,
-            });
-        }
-
-        Ok(Ok(results))
+                score: self.normalize_score(distance),
+            }
+        });
+        Ok(Ok(found.collect()))
     }
 
     /// Normalize distance to similarity score (higher is better).
@@ -576,22 +312,17 @@ impl VectorIndex {
 
     /// Check if a document exists in the index.
     pub fn contains(&self, ledger_alias: &str, iri: &str) -> bool {
-        self.id_assigner.get_id(ledger_alias, iri).is_some()
-    }
-
-    /// Get the IRI for a point ID.
-    pub fn get_iri(&self, point_id: u64) -> Option<(&str, &str)> {
-        self.id_assigner.get(point_id)
+        self.names.place((ledger_alias, iri)).is_some()
     }
 
     /// Number of vectors in the index.
     pub fn len(&self) -> usize {
-        self.id_assigner.len()
+        self.names.len()
     }
 
     /// Check if the index is empty.
     pub fn is_empty(&self) -> bool {
-        self.id_assigner.is_empty()
+        self.names.len() == 0
     }
 
     /// Get the index dimensions.
@@ -608,171 +339,6 @@ impl VectorIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_point_id_stable() {
-        let id1 = compute_point_id("ledger:main", "http://example.org/doc1");
-        let id2 = compute_point_id("ledger:main", "http://example.org/doc1");
-        assert_eq!(id1, id2);
-
-        let id3 = compute_point_id("ledger:main", "http://example.org/doc2");
-        assert_ne!(id1, id3);
-
-        let id4 = compute_point_id("other:main", "http://example.org/doc1");
-        assert_ne!(id1, id4);
-    }
-
-    #[test]
-    fn test_point_id_assigner_basic() {
-        let mut assigner = PointIdAssigner::new();
-
-        let id1 = assigner.assign("ledger:main", "http://example.org/doc1");
-        let id2 = assigner.assign("ledger:main", "http://example.org/doc1");
-        assert_eq!(id1, id2);
-
-        let id3 = assigner.assign("ledger:main", "http://example.org/doc2");
-        assert_ne!(id1, id3);
-
-        assert_eq!(assigner.len(), 2);
-
-        // Lookup
-        let (ledger, iri) = assigner.get(id1).unwrap();
-        assert_eq!(ledger, "ledger:main");
-        assert_eq!(iri, "http://example.org/doc1");
-
-        // Get ID
-        assert_eq!(
-            assigner.get_id("ledger:main", "http://example.org/doc1"),
-            Some(id1)
-        );
-        assert_eq!(
-            assigner.get_id("ledger:main", "http://example.org/unknown"),
-            None
-        );
-
-        // Remove
-        let removed = assigner.remove("ledger:main", "http://example.org/doc1");
-        assert_eq!(removed, Some(id1));
-        assert_eq!(assigner.len(), 1);
-        assert!(assigner.get(id1).is_none());
-    }
-
-    #[test]
-    fn test_point_id_assigner_from_snapshot() {
-        let mut primary = BTreeMap::new();
-        primary.insert(
-            123,
-            (
-                Arc::from("ledger:main"),
-                Arc::from("http://example.org/doc1"),
-            ),
-        );
-
-        let mut collisions = BTreeMap::new();
-        collisions.insert(
-            (
-                Arc::from("ledger:main"),
-                Arc::from("http://example.org/collided"),
-            ),
-            COLLISION_ID_HIGH_BIT + 5,
-        );
-
-        let assigner = PointIdAssigner::from_snapshot(primary, collisions);
-
-        // next_collision_id should be derived from max collision ID
-        assert_eq!(assigner.next_collision_id, COLLISION_ID_HIGH_BIT + 6);
-        assert_eq!(assigner.len(), 2);
-    }
-
-    #[test]
-    fn test_point_id_hash_stability() {
-        // This test ensures that the hash function produces stable results.
-        // These values should never change across Rust versions or rebuilds.
-        let id1 = compute_point_id("ledger:main", "http://example.org/doc1");
-        let id2 = compute_point_id("ledger:main", "http://example.org/doc1");
-
-        // Same input should always produce same output
-        assert_eq!(id1, id2);
-
-        // High bit should always be clear for hash IDs
-        assert_eq!(
-            id1 & COLLISION_ID_HIGH_BIT,
-            0,
-            "hash ID should have high bit cleared"
-        );
-
-        // Different inputs should produce different hashes (with overwhelming probability)
-        let id3 = compute_point_id("ledger:main", "http://example.org/doc2");
-        assert_ne!(id1, id3);
-    }
-
-    #[test]
-    fn test_collision_id_space() {
-        let mut assigner = PointIdAssigner::new();
-
-        // Create a scenario where we force a collision by inserting two different
-        // (ledger, iri) pairs that hash to the same value.
-        // We do this by directly manipulating the primary map.
-        let fake_hash_id = compute_point_id("ledger:main", "http://example.org/original");
-
-        // Insert the original entry
-        let id1 = assigner.assign("ledger:main", "http://example.org/original");
-        assert_eq!(id1, fake_hash_id);
-        assert_eq!(
-            id1 & COLLISION_ID_HIGH_BIT,
-            0,
-            "primary ID should have high bit cleared"
-        );
-
-        // Now manually create a collision scenario by pre-populating primary with
-        // a different entry at a hash we're about to generate
-        let collider_hash = compute_point_id("ledger:other", "http://example.org/collider");
-
-        // First assign something to that hash slot
-        let id2 = assigner.assign("ledger:other", "http://example.org/collider");
-        assert_eq!(id2, collider_hash);
-
-        // The assigner should handle its internal state correctly
-        assert_eq!(assigner.len(), 2);
-    }
-
-    #[test]
-    fn test_all_entries_includes_collisions() {
-        let mut primary = BTreeMap::new();
-        primary.insert(
-            100,
-            (
-                Arc::from("ledger:main"),
-                Arc::from("http://example.org/doc1"),
-            ),
-        );
-        primary.insert(
-            200,
-            (
-                Arc::from("ledger:main"),
-                Arc::from("http://example.org/doc2"),
-            ),
-        );
-
-        let mut collisions = BTreeMap::new();
-        collisions.insert(
-            (
-                Arc::from("ledger:main"),
-                Arc::from("http://example.org/collided"),
-            ),
-            COLLISION_ID_HIGH_BIT,
-        );
-
-        let assigner = PointIdAssigner::from_snapshot(primary, collisions);
-
-        let all: Vec<_> = assigner.all_entries().collect();
-        assert_eq!(all.len(), 3);
-
-        // Check that all entries are present
-        assert!(all.contains(&("ledger:main", "http://example.org/doc1")));
-        assert!(all.contains(&("ledger:main", "http://example.org/doc2")));
-        assert!(all.contains(&("ledger:main", "http://example.org/collided")));
-    }
 
     #[test]
     fn test_vector_index_new() {
@@ -857,17 +423,13 @@ mod tests {
 
         assert_eq!(index.len(), 2);
 
-        let removed = index
-            .remove("ledger:main", "http://example.org/doc1")
-            .unwrap();
+        let removed = index.remove("ledger:main", "http://example.org/doc1");
         assert!(removed);
         assert_eq!(index.len(), 1);
         assert!(!index.contains("ledger:main", "http://example.org/doc1"));
 
         // Remove non-existent
-        let removed = index
-            .remove("ledger:main", "http://example.org/doc1")
-            .unwrap();
+        let removed = index.remove("ledger:main", "http://example.org/doc1");
         assert!(!removed);
     }
 

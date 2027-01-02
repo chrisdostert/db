@@ -322,7 +322,7 @@ mod tests {
     async fn those_searched_longest_ago_go_and_never_the_one_in_use() {
         let index = || {
             let mut index = VectorIndex::new(1_024, DistanceMetric::Dot).unwrap();
-            for i in 0..100 {
+            for i in 0..120 {
                 index
                     .add("l:main", &format!("d{i}"), &[1.0; 1_024])
                     .unwrap();

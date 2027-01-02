@@ -10,7 +10,7 @@
 //! whole, a new line of files: one that only grows never is.
 //!
 //! A segment has its documents' names and their vectors' codes (`exact`)
-//! first, a quarter of it, and its vectors in full after them. An index is
+//! first, a ninth of it, and its vectors in full after them. An index is
 //! read by the first part: that is all a search needs to begin. The vectors
 //! in full are read behind it ([`rows`]), and by a search, a save too, those
 //! it needs before.
@@ -35,14 +35,14 @@ use futures::{future::BoxFuture, stream, stream::BoxStream, FutureExt, StreamExt
 use serde::{Deserialize, Serialize};
 
 use super::error::{Result, VectorError};
-use super::exact::{round, File, Full, Rounded, Row, Vectors};
+use super::exact::{coded, round, File, Full, Rounded, Row, Vectors};
 use super::index::{
     Built, ChangesOf, Document, VectorChanges, VectorIndex, VectorIndexMetadata, VectorPropertyDeps,
 };
 use crate::bm25::index::GraphSourceWatermark;
 
 /// The files' format.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// The most documents in a segment.
 const SEGMENT: usize = if cfg!(test) { 256 } else { 4_096 };
 /// Segments read at a time. They are written one by one: a write costs the
@@ -183,7 +183,7 @@ impl VectorIndex {
     ) -> Result<Saved> {
         let before = match (&self.saved, over) {
             (Some(saved), _) => Some(saved.clone()),
-            (None, Some(over)) => Some(match read_head(store, over).await {
+            (None, Some(over)) => Some(match read_any_head(store, over).await {
                 Ok(head) => saved_of(over, head),
                 // Built anew to replace one that cannot be read.
                 Err(VectorError::InvalidFormat(_)) => Saved {
@@ -391,7 +391,7 @@ impl VectorIndex {
 
 /// The segments the head `id` names, each a [`ContentKind::GraphSourceSnapshot`].
 pub async fn segments_of(store: &dyn ContentStore, id: &ContentId) -> Result<Vec<ContentId>> {
-    Ok(read_head(store, id)
+    Ok(read_any_head(store, id)
         .await?
         .segments
         .into_iter()
@@ -402,7 +402,7 @@ pub async fn segments_of(store: &dyn ContentStore, id: &ContentId) -> Result<Vec
 /// Every file the head `id` names, itself among them: what is released when
 /// its index is dropped.
 pub async fn every_file_of(store: &dyn ContentStore, id: &ContentId) -> Result<Vec<ContentId>> {
-    let head = read_head(store, id).await?;
+    let head = read_any_head(store, id).await?;
     let segments = head.segments.into_iter().map(|s| s.id);
     let retired = head.retired.into_iter().map(|r| r.id);
     Ok(segments.chain(retired).chain([id.clone()]).collect())
@@ -427,10 +427,15 @@ fn storage(e: fluree_db_core::Error) -> VectorError {
     VectorError::Storage(e.to_string())
 }
 
-async fn read_head(store: &dyn ContentStore, id: &ContentId) -> Result<Head> {
+/// The head `id`, of whatever format: the files it names are its own.
+async fn read_any_head(store: &dyn ContentStore, id: &ContentId) -> Result<Head> {
     let bytes = store.get(id).await.map_err(storage)?;
-    let head: Head = serde_json::from_slice(&bytes)
-        .map_err(|e| VectorError::InvalidFormat(format!("head: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| VectorError::InvalidFormat(format!("head: {e}")))
+}
+
+/// The head `id`, whose files are read as this format has them.
+async fn read_head(store: &dyn ContentStore, id: &ContentId) -> Result<Head> {
+    let head = read_any_head(store, id).await?;
     if head.format != FORMAT {
         return Err(VectorError::InvalidFormat(format!(
             "format {}, not {FORMAT}",
@@ -525,12 +530,12 @@ async fn write(
     let length =
         u32::try_from(all.len()).map_err(|e| VectorError::SerializeError(e.to_string()))?;
     let held = vectors().count();
-    let front = 4 + all.len() + held * (ROUNDED + dimensions);
+    let front = 4 + all.len() + held * (ROUNDED + coded(dimensions));
     let mut bytes = Vec::with_capacity(front + 4 * held * dimensions);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&all);
-    let mut codes = vec![0i8; held * dimensions];
-    for (vector, codes) in vectors().zip(codes.chunks_exact_mut(dimensions)) {
+    let mut codes = vec![0u8; held * coded(dimensions)];
+    for (vector, codes) in vectors().zip(codes.chunks_exact_mut(coded(dimensions))) {
         let its = round(vector, codes);
         bytes.extend(
             [its.scale, its.error, its.length]
@@ -538,7 +543,7 @@ async fn write(
                 .concat(),
         );
     }
-    bytes.extend_from_slice(bytemuck::cast_slice(&codes));
+    bytes.extend_from_slice(&codes);
     debug_assert_eq!(bytes.len(), front);
     for vector in vectors() {
         bytes.extend(vector.iter().flat_map(|x| x.to_le_bytes()));
@@ -623,16 +628,17 @@ impl Front {
     /// Make `index` what this segment says, over those before it.
     fn add_to(&self, index: &mut VectorIndex) -> Result<()> {
         let (Documents { held, gone, .. }, rest) = documents_of(&self.file.id, &self.bytes)?;
-        if rest.len() != held.len() * (ROUNDED + self.dimensions) {
+        if rest.len() != held.len() * (ROUNDED + coded(self.dimensions)) {
             return Err(torn(&self.file.id));
         }
         for (ledger, iri) in gone {
-            index.remove(ledger, iri)?;
+            index.remove(ledger, iri);
         }
         let (rounded, codes) = rest.split_at(held.len() * ROUNDED);
-        let codes: &[i8] = bytemuck::cast_slice(codes);
         let its = numbers(rounded).collect::<Vec<_>>();
-        let each = its.chunks_exact(3).zip(codes.chunks_exact(self.dimensions));
+        let each = its
+            .chunks_exact(3)
+            .zip(codes.chunks_exact(coded(self.dimensions)));
         for ((row, document), (its, codes)) in (0..).zip(held).zip(each) {
             let file = self.file.clone();
             let rounded = Rounded {
@@ -693,10 +699,10 @@ async fn read(
 ) -> Result<VectorChanges> {
     let bytes = store.get(id).await.map_err(storage)?;
     let (Documents { held, gone, .. }, rest) = documents_of(id, &bytes)?;
-    if rest.len() != held.len() * (ROUNDED + 5 * dimensions) {
+    if rest.len() != held.len() * (ROUNDED + coded(dimensions) + 4 * dimensions) {
         return Err(torn(id));
     }
-    let vectors = &rest[held.len() * (ROUNDED + dimensions)..];
+    let vectors = &rest[held.len() * (ROUNDED + coded(dimensions))..];
     // A segment's documents share their ledgers' names.
     let mut names: BTreeMap<&str, Arc<str>> = BTreeMap::new();
     let mut named = |(ledger, iri)| {
@@ -740,6 +746,26 @@ mod tests {
         let mut w = GraphSourceWatermark::new();
         w.update("l:main", t);
         w
+    }
+
+    /// An index another version wrote is not read, and the one built in its
+    /// place retires its files.
+    #[tokio::test]
+    async fn one_of_another_format_goes_with_all_its_files() {
+        let store = MemoryContentStore::new();
+        let mut index = VectorIndex::new(D, DistanceMetric::Cosine).unwrap();
+        index.add("l:main", "d", &[1.0; D]).unwrap();
+        let none = VectorChanges::default();
+        let old = index.save(&none, at(0), None, &store).await.unwrap();
+        let mut head = read_head(&store, old.head()).await.unwrap();
+        head.format -= 1;
+        let bytes = serde_json::to_vec(&head).unwrap();
+        let id = store.put(ContentKind::IndexRoot, &bytes).await.unwrap();
+        let read = VectorIndex::load(&store, &id).await;
+        assert!(matches!(read, Err(VectorError::InvalidFormat(_))));
+        let new = index.save(&none, at(0), Some(&id), &store).await.unwrap();
+        let retired: Vec<_> = new.saved.retired.iter().map(|r| &r.id).collect();
+        assert_eq!(retired, [&head.segments[0].id, &id]);
     }
 
     /// Many updates, of every kind: the files, an index that follows each
