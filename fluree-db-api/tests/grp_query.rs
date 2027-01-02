@@ -45,6 +45,8 @@ mod it_query_datatype;
 mod it_query_explain_native;
 #[path = "it_query_expression_semantics.rs"]
 mod it_query_expression_semantics;
+#[path = "it_query_extension_function.rs"]
+mod it_query_extension_function;
 #[path = "it_query_filter_scope.rs"]
 mod it_query_filter_scope;
 #[path = "it_query_fuel_bound_object.rs"]

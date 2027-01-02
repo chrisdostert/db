@@ -4,15 +4,15 @@
 
 use crate::binding::RowAccess;
 use crate::context::ExecutionContext;
-use crate::error::{QueryError, Result};
+use crate::error::Result;
 use crate::ir::{Expression, Function};
 
 use super::value::ComparableValue;
 use crate::ir::{ArithmeticOp, CompareOp};
 
 use super::{
-    arithmetic, cast, conditional, datetime, fluree, fulltext, geo, hash, list, logical, metadata,
-    numeric, path, rdf, string, types, uuid, vector,
+    arithmetic, cast, conditional, datetime, extension, fluree, fulltext, geo, hash, list, logical,
+    metadata, numeric, path, rdf, string, types, uuid, vector,
 };
 
 impl Function {
@@ -243,10 +243,8 @@ impl Function {
             | Function::Keys
             | Function::Properties => Ok(None),
 
-            // Unknown function
-            Function::Custom(name) => Err(QueryError::InvalidFilter(format!(
-                "Unknown function: {name}"
-            ))),
+            // The application's own, by its IRI
+            Function::Custom(name) => extension::eval_extension(name, args, row, ctx),
         }
     }
 

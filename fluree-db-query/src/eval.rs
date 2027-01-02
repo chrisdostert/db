@@ -20,6 +20,7 @@ mod compare;
 mod conditional;
 mod datetime;
 mod dispatch;
+mod extension;
 mod fluree;
 pub(crate) mod fulltext;
 pub(crate) use fulltext::clear_novelty_texts;
@@ -43,6 +44,7 @@ mod value;
 mod vector;
 pub mod vector_math;
 
+pub use extension::{register, TextFunction};
 pub use metadata::cypher_name_from_iri;
 
 pub(crate) use helpers::build_regex_with_flags;
