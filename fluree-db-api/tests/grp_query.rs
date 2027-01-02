@@ -107,3 +107,5 @@ mod it_service_cross_ledger_iri;
 mod it_union_fact_identity;
 #[path = "it_unordered_output_order.rs"]
 mod it_unordered_output_order;
+
+mod it_query_paths_from_known;
