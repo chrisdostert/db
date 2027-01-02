@@ -7395,7 +7395,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_existence_admits_id_typed_ref_constants_only() {
+    fn batched_existence_admits_typed_constants_but_refs_typed_as_literals() {
         use fluree_db_core::{DatatypeConstraint, FlakeValue};
         let bound_subject = vec![BindInstruction {
             position: PatternPosition::Subject,
@@ -7415,22 +7415,33 @@ mod tests {
             &reifies_pred
         ));
 
-        // Any other explicit datatype still needs the per-row scan's filter.
+        // A ref is of no literal's datatype, which the probe does not test.
+        let mut typed_ref = reifies_pred.clone();
+        typed_ref.dtc = Some(DatatypeConstraint::Explicit(Sid::new(
+            fluree_vocab::namespaces::XSD,
+            "integer",
+        )));
+        assert!(!is_batched_subject_exists_eligible(
+            &bound_subject,
+            &typed_ref
+        ));
+
+        // A literal's datatype the probe tests with its value
+        // (`probe_object_passes`): `@id` is none's, and so matches none.
         let mut typed_literal = reifies_pred.clone();
         typed_literal.o = Term::Value(FlakeValue::Long(1));
         typed_literal.dtc = Some(DatatypeConstraint::Explicit(Sid::new(
             fluree_vocab::namespaces::XSD,
             "integer",
         )));
-        assert!(!is_batched_subject_exists_eligible(
+        assert!(is_batched_subject_exists_eligible(
             &bound_subject,
             &typed_literal
         ));
 
-        // An `@id` tag on a literal constant is not a ref comparison.
         let mut id_tagged_literal = reifies_pred.clone();
         id_tagged_literal.o = Term::Value(FlakeValue::Long(1));
-        assert!(!is_batched_subject_exists_eligible(
+        assert!(is_batched_subject_exists_eligible(
             &bound_subject,
             &id_tagged_literal
         ));
