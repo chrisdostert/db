@@ -13,7 +13,7 @@
 //! **Partial-binding correctness:** An Unbound key stays free inside EXISTS.
 //! For a body made entirely of triple patterns, project the built keys onto
 //! the outer row's bound variables and probe that smaller set. Cache a bounded
-//! number of these projections per execution. Expressions, compound patterns,
+//! number of these projections per execution. Other compound patterns
 //! and Poisoned keys retain seeded evaluation via [`any_solution`].
 
 use crate::binding::{Batch, Binding};
@@ -56,26 +56,31 @@ fn key_entry_bytes(width: usize) -> usize {
     std::mem::size_of::<CompositeGroupKey>() + width * std::mem::size_of::<GroupKeyOwned>()
 }
 
-/// The variables every solution of `patterns` binds, when they are triples
-/// alone, joined and in alternatives: `GRAPH <iri>` only chooses where its
-/// triples are read, and a reified triple is a link's triple, its term's
-/// components and the predicate a filter pins of it. `None` for any other body.
-fn bound_by_triples(patterns: &[Pattern]) -> Option<FxHashSet<VarId>> {
+/// The variables every solution of `patterns` binds, when they are triples,
+/// joined and in alternatives, and conditions on them: `GRAPH <iri>` only
+/// chooses where its triples are read, and a condition (`FILTER`, `EXISTS`,
+/// `NOT EXISTS`) only drops solutions, so those of a key are the same whether
+/// the key is given first or looked for among all. `None` for any other body,
+/// and where a condition tests one of `keys` its own group does not bind: it
+/// is unbound there unless given.
+fn bound_by_triples(patterns: &[Pattern], keys: &[VarId]) -> Option<FxHashSet<VarId>> {
     let mut bound = FxHashSet::default();
+    let mut tested = Vec::new();
     for pattern in patterns {
         bound.extend(match pattern {
             Pattern::Triple(_) | Pattern::TermComponents(_) => {
                 pattern.produced_vars().into_iter().collect()
             }
-            Pattern::Filter(on) if crate::planner::term_predicate_pin(on).is_some() => {
+            Pattern::Filter(_) | Pattern::Exists(_) | Pattern::NotExists(_) => {
+                tested.extend(pattern.referenced_vars());
                 FxHashSet::default()
             }
             Pattern::Graph {
                 name: GraphName::Iri(_),
                 patterns,
-            } => bound_by_triples(patterns)?,
+            } => bound_by_triples(patterns, keys)?,
             Pattern::Union(branches) => {
-                let mut branches = branches.iter().map(|b| bound_by_triples(b));
+                let mut branches = branches.iter().map(|b| bound_by_triples(b, keys));
                 let first = branches.next()??;
                 branches.try_fold(first, |mut all, branch| {
                     let branch = branch?;
@@ -86,7 +91,8 @@ fn bound_by_triples(patterns: &[Pattern]) -> Option<FxHashSet<VarId>> {
             _ => return None,
         });
     }
-    (!patterns.is_empty()).then_some(bound)
+    let given = |v: &VarId| keys.contains(v) && !bound.contains(v);
+    (!patterns.is_empty() && !tested.iter().any(given)).then_some(bound)
 }
 
 /// The bodies whose solutions together are those of `patterns`: a `UNION`'s
@@ -128,8 +134,8 @@ pub struct SemijoinOperator {
     key_set_bytes: usize,
     /// The child returned `None` while buffering.
     child_exhausted: bool,
-    /// Builds are seeded per chunk of outer rows; otherwise one unseeded build
-    /// precedes opening the child, so the two never hold memory together.
+    /// Builds are seeded per chunk of outer rows. Where seeding is not worth a
+    /// look, one unseeded build precedes opening the child.
     seeded: bool,
     /// Outer keys seeded so far, across chunks.
     seeded_keys: usize,
@@ -157,7 +163,7 @@ impl SemijoinOperator {
         planning: PlanningContext,
     ) -> Self {
         let schema: Arc<[VarId]> = Arc::from(child.schema().to_vec().into_boxed_slice());
-        let partial_keys_safe = bound_by_triples(&inner_patterns)
+        let partial_keys_safe = bound_by_triples(&inner_patterns, &key_vars)
             .is_some_and(|bound| key_vars.iter().all(|key| bound.contains(key)));
         Self {
             child,
@@ -310,21 +316,31 @@ impl SemijoinOperator {
     }
 
     /// Seed only triples that bind every key (a seeded solution of them is a
-    /// solution of the unseeded body), and only an outer side estimated small
-    /// against the body. Without estimates, try: the first chunk decides.
+    /// solution of the unseeded body), and only an outer side small against the
+    /// body. An estimate of the outer side may be off by any factor (sub-selects
+    /// multiply), so a body larger than one chunk of keys is worth seeding looks
+    /// at the first chunk before it is read whole. Without estimates too.
     fn seeds(&self) -> bool {
         self.partial_keys_safe
-            && self
-                .estimates
-                .is_none_or(|(outer, inner)| outer * SEEDED_KEY_COST < inner)
+            && self.estimates.is_none_or(|(outer, inner)| {
+                outer.min(SEEDED_BUILD_MAX_KEYS as f64) * SEEDED_KEY_COST < inner
+            })
     }
 
-    /// Seeded keys have passed the point where an unseeded build is cheaper:
-    /// the outer estimate was low. Without estimates, seed only an outer side
-    /// one chunk holds.
+    /// Seeding is no longer cheaper than an unseeded build: its keys have passed
+    /// that point, or the outer side goes on past the first chunk, and is
+    /// estimated to pass it or has no estimate.
     fn seeding_outgrown(&self) -> bool {
         match self.estimates {
-            Some((_, inner)) => self.seeded_keys as f64 * SEEDED_KEY_COST >= inner,
+            Some((outer, inner)) => {
+                let keys = self.seeded_keys as f64;
+                let expected = if self.child_exhausted {
+                    keys
+                } else {
+                    keys.max(outer)
+                };
+                expected * SEEDED_KEY_COST >= inner
+            }
             None => !self.child_exhausted,
         }
     }
@@ -554,8 +570,8 @@ impl Operator for SemijoinOperator {
             self.child.open(ctx).await?;
             self.load_chunk(ctx).await?;
         } else {
-            // Build before opening the child, so state the child holds once
-            // open (a hash table, OPTIONAL buckets) never coexists with it.
+            // Build before opening the child, so what the child holds once open
+            // (a hash table, OPTIONAL buckets) never adds to what a build does.
             self.build(ctx, None).await?;
             self.child.open(ctx).await?;
         }
@@ -631,9 +647,10 @@ impl Operator for SemijoinOperator {
 mod tests {
     use super::*;
     use crate::ir::triple::{Ref, Term, TriplePattern};
+    use crate::ir::Expression;
     use crate::seed::BatchSeedOperator;
     use crate::var_registry::VarRegistry;
-    use fluree_db_core::{LedgerSnapshot, QueryCancellation};
+    use fluree_db_core::{FlakeValue, LedgerSnapshot, QueryCancellation};
 
     fn batch(rows: Vec<Vec<Binding>>) -> Batch {
         let schema = Arc::from(vec![VarId(0), VarId(1), VarId(2)].into_boxed_slice());
@@ -812,6 +829,54 @@ mod tests {
         }
     }
 
+    /// A condition only drops solutions, so a body with one is asked of its keys
+    /// as its triples alone are, unless it tests a key its own group leaves free.
+    #[test]
+    fn a_condition_keeps_a_body_of_triples_one() {
+        let keys = [VarId(0), VarId(1), VarId(2)];
+        let tests_key = || {
+            Pattern::Filter(Expression::eq(
+                Expression::Var(VarId(2)),
+                Expression::Const(FlakeValue::Long(1)),
+            ))
+        };
+        for (body, safe) in [
+            (vec![triple(), tests_key()], true),
+            (vec![triple(), Pattern::Exists(vec![other_triple()])], true),
+            (
+                vec![triple(), Pattern::NotExists(vec![other_triple()])],
+                true,
+            ),
+            (vec![Pattern::NotExists(vec![triple()])], false),
+            // `other_triple` binds no `?2`: its branch's condition finds it
+            // unbound, whatever is bound beside the branch.
+            (
+                vec![
+                    triple(),
+                    Pattern::Union(vec![vec![other_triple(), tests_key()]]),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    triple(),
+                    Pattern::Union(vec![vec![
+                        other_triple(),
+                        Pattern::NotExists(vec![triple()]),
+                    ]]),
+                ],
+                false,
+            ),
+        ] {
+            let bound = bound_by_triples(&body, &keys);
+            assert_eq!(
+                bound.is_some_and(|b| keys.iter().all(|k| b.contains(k))),
+                safe,
+                "{body:?}"
+            );
+        }
+    }
+
     #[test]
     fn projected_lookup_honors_memory_budget_and_cancellation() {
         let snapshot = LedgerSnapshot::genesis("test:main");
@@ -881,9 +946,10 @@ mod tests {
     }
 
     /// Triples, joined or in alternatives, seed their build from the outer keys
-    /// (unbound keys included), a chunk at a time, unless the outer side is estimated
-    /// large against the body or seeded keys outgrow that estimate; another
-    /// body shape builds the whole body before the outer side is read.
+    /// (unbound keys included), a chunk at a time, unless the outer side goes on
+    /// past a chunk and is estimated large against the body, or seeded keys outgrow
+    /// that estimate; another body shape, or one smaller than a chunk is worth,
+    /// builds the whole body before the outer side is read.
     #[tokio::test]
     async fn build_is_seeded_per_chunk_for_a_small_outer_side_over_triples() {
         let snapshot = LedgerSnapshot::genesis("test:main");
@@ -922,7 +988,11 @@ mod tests {
             // Without estimates, an outer side past one chunk builds unseeded.
             (3 * keys, triple(), None, false, keys + 256),
             (3 * keys, triple(), few, true, 3 * keys),
-            (3 * keys, triple(), Some((1e6, 1e6)), false, 0),
+            (3 * keys, triple(), Some((1e6, 1e6)), false, keys + 256),
+            // However large the outer side was estimated, one chunk holds it.
+            (2, triple(), Some((1e12, 1e6)), true, 2),
+            // The whole body costs less than a chunk of lookups could.
+            (2, triple(), Some((1e12, 1e3)), false, 0),
             // Seeding stops once its keys reach 1/16 of the body's estimate.
             (
                 3 * keys,

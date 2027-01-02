@@ -4019,3 +4019,52 @@ async fn a_union_branch_looks_up_only_its_subjects_links() {
         }
     }
 }
+
+/// Whether what a subject was said to be has been taken back, and nothing else
+/// is: a `NOT EXISTS` with a condition of its own looks up the subjects it is
+/// asked of, never every statement ever taken back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_condition_within_not_exists_looks_up_only_its_subjects_links() {
+    let fluree = FlureeBuilder::memory().build_memory();
+    let ledger_id = "it/triple-term-links:taken-back";
+    let claims: String = (0..3000)
+        .map(|i| format!("ex:s{i} a ex:Kind ~ ex:c{i} .\nex:c{i} ex:endedBy ex:run{i} .\n"))
+        .collect();
+    fluree
+        .insert_turtle(
+            support::genesis_ledger(&fluree, ledger_id).await,
+            &format!(
+                "VERSION \"1.2\"\n@prefix ex: <http://example.org/> .\n\
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n{claims}\
+                 ex:kept ex:p ex:o ; a ex:Kind .\n\
+                 ex:other ex:p ex:o ; a ex:Other . ex:was rdf:reifies <<( ex:other a ex:Kind )>> ; ex:endedBy ex:run .\n\
+                 ex:gone ex:p ex:o . ex:is rdf:reifies <<( ex:gone a ex:Kind )>> ; ex:endedBy ex:run .\n"
+            ),
+        )
+        .await
+        .expect("insert");
+    support::rebuild_and_publish_index(&fluree, ledger_id).await;
+    let ledger = fluree.ledger(ledger_id).await.expect("load");
+
+    let (store, _guard) = support::span_capture::init_test_tracing();
+    let got = run_link_query(
+        &fluree,
+        &ledger,
+        "SELECT ?s WHERE { VALUES ?s { ex:kept ex:other ex:gone } ?s ex:p ?o . \
+         FILTER NOT EXISTS { ?ended rdf:reifies <<( ?s rdf:type ?was )>> ; ex:endedBy ?by \
+         FILTER NOT EXISTS { ?s rdf:type ?is } } } ORDER BY ?s"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(got, strings(&[&["ex:kept"], &["ex:other"]]));
+    let builds = store.find_events("semijoin build");
+    assert!(builds.len() >= 2, "both are semijoins: {builds:?}");
+    for build in builds {
+        assert_eq!(
+            build.fields.get("seeded").map(String::as_str),
+            Some("true"),
+            "{:?}",
+            build.fields
+        );
+    }
+}
