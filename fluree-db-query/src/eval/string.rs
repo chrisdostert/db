@@ -10,7 +10,7 @@ use crate::context::ExecutionContext;
 use crate::error::{QueryError, Result};
 use crate::ir::Expression;
 use fluree_db_core::FlakeValue;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
@@ -712,6 +712,14 @@ pub fn eval_substr<R: RowAccess>(
     Ok(Some(string_with_lang(&result, lang)))
 }
 
+/// All but the unreserved characters of RFC 3986 §2.3, which
+/// `fn:encode-for-uri` leaves as they are (XPath and XQuery Functions §6.2).
+const RESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 pub fn eval_encode_for_uri<R: RowAccess>(
     args: &[Expression],
     row: &R,
@@ -721,7 +729,7 @@ pub fn eval_encode_for_uri<R: RowAccess>(
     match args[0].eval_to_comparable(row, ctx)? {
         Some(v) => match v.as_str() {
             Some(s) => Ok(Some(ComparableValue::String(Arc::from(
-                utf8_percent_encode(s, NON_ALPHANUMERIC).to_string(),
+                utf8_percent_encode(s, RESERVED).to_string(),
             )))),
             None => Err(QueryError::InvalidFilter(
                 "ENCODE_FOR_URI requires a string argument".to_string(),
@@ -968,6 +976,17 @@ mod tests {
             Sid::new(2, "string"),
         )];
         Batch::new(schema, vec![col]).unwrap()
+    }
+
+    #[test]
+    fn encode_for_uri_leaves_unreserved_characters() {
+        let schema: Arc<[VarId]> = Arc::from(vec![VarId(0)].into_boxed_slice());
+        let text = FlakeValue::String("a-b_c.d~e/f g\u{e9}".to_string());
+        let col = vec![Binding::lit(text, Sid::new(2, "string"))];
+        let batch = Batch::new(schema, vec![col]).unwrap();
+        let row = batch.row_view(0).unwrap();
+        let encoded = eval_encode_for_uri::<_>(&[Expression::Var(VarId(0))], &row, None).unwrap();
+        assert_eq!(encoded.unwrap().as_str(), Some("a-b_c.d~e%2Ff%20g%C3%A9"));
     }
 
     #[test]
